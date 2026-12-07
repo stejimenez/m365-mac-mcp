@@ -207,52 +207,54 @@ class ExcelWriterMixin:
         """Write a properly typed value to a specific cell."""
         entry = self._get_entry(workbook_id)
         workbook_id = entry["metadata"]["workbook_id"]
-        ws = self._get_sheet(entry, sheet_name)
         clean_cell = validate_cell_ref(cell)
-
-        wb = entry["workbook_object"]
         clean_value, inferred_fmt = self._coerce_excel_write_value(value)
         is_new_formula = isinstance(clean_value, str) and clean_value.startswith("=")
 
-        cell_obj = ws[clean_cell]
-        existing_val = cell_obj.value
-        existing_is_formula = isinstance(existing_val, str) and existing_val.startswith("=")
-        guard_mode = self.get_formula_guard_mode()
-        if existing_is_formula and not allow_formula_overwrite and guard_mode != "off":
-            if guard_mode == "strict" or not is_new_formula:
-                return self._formula_guard_response(
-                    guard_mode,
-                    [{
-                        "sheet": ws.title,
-                        "cell": clean_cell,
-                        "existing_formula": existing_val,
-                        "proposed_value": clean_value,
-                    }],
-                )
+        async with self._get_wb_lock(workbook_id):
+            ws = self._get_sheet(entry, sheet_name)
+            wb = entry["workbook_object"]
+            cell_obj = ws[clean_cell]
+            existing_val = cell_obj.value
+            existing_is_formula = isinstance(existing_val, str) and existing_val.startswith("=")
+            guard_mode = self.get_formula_guard_mode()
+            if existing_is_formula and not allow_formula_overwrite and guard_mode != "off":
+                if guard_mode == "strict" or not is_new_formula:
+                    return self._formula_guard_response(
+                        guard_mode,
+                        [{
+                            "sheet": ws.title,
+                            "cell": clean_cell,
+                            "existing_formula": existing_val,
+                            "proposed_value": clean_value,
+                        }],
+                    )
 
-        formula_warnings: List[str] = []
-        if is_new_formula:
-            clean_value = self._normalize_formula_sheet_refs(wb, clean_value)
-            formula_warnings = self._inspect_formula_sheet_refs(wb, clean_value, cell_ref=clean_cell)
-        cell_obj.value = clean_value
+            formula_warnings: List[str] = []
+            if is_new_formula:
+                clean_value = self._normalize_formula_sheet_refs(wb, clean_value)
+                formula_warnings = self._inspect_formula_sheet_refs(wb, clean_value, cell_ref=clean_cell)
+            cell_obj.value = clean_value
 
-        if number_format:
-            cell_obj.number_format = number_format
-        elif inferred_fmt and (not cell_obj.number_format or cell_obj.number_format == "General"):
-            cell_obj.number_format = inferred_fmt
-        if formatting:
-            self._apply_cell_formatting(cell_obj, formatting)
+            if number_format:
+                cell_obj.number_format = number_format
+            elif inferred_fmt and (not cell_obj.number_format or cell_obj.number_format == "General"):
+                cell_obj.number_format = inferred_fmt
+            if formatting:
+                self._apply_cell_formatting(cell_obj, formatting)
 
-        await self._save_working_copy(entry)
+            await self._save_working_copy(entry)
+            num_fmt_out = cell_obj.number_format
+            ws_title = ws.title
 
         result: Dict[str, Any] = {
             "status": "success",
             "workbook_id": workbook_id,
-            "sheet_name": ws.title,
+            "sheet_name": ws_title,
             "cell": clean_cell,
             "value": clean_value,
             "value_type": "formula" if is_new_formula else type(clean_value).__name__,
-            "number_format": cell_obj.number_format,
+            "number_format": num_fmt_out,
         }
         if existing_is_formula:
             result["formulas_updated"] = 1
@@ -277,60 +279,62 @@ class ExcelWriterMixin:
 
         entry = self._get_entry(workbook_id)
         workbook_id = entry["metadata"]["workbook_id"]
-        ws = self._get_sheet(entry, sheet_name)
         clean_start = validate_cell_ref(start_cell)
 
         col_letter, start_row = coordinate_from_string(clean_start)
         start_col = column_index_from_string(col_letter)
         max_cols = 0
 
-        wb = entry["workbook_object"]
+        async with self._get_wb_lock(workbook_id):
+            ws = self._get_sheet(entry, sheet_name)
+            wb = entry["workbook_object"]
 
-        # Atomic pre-write formula guard scan
-        guard_mode = self.get_formula_guard_mode()
-        if not allow_formula_overwrite and guard_mode != "off":
-            blocked: List[Dict[str, Any]] = []
+            # Atomic pre-write formula guard scan
+            guard_mode = self.get_formula_guard_mode()
+            if not allow_formula_overwrite and guard_mode != "off":
+                blocked: List[Dict[str, Any]] = []
+                for row_idx, row_data in enumerate(data):
+                    for col_idx, raw_val in enumerate(row_data):
+                        existing = ws.cell(row=start_row + row_idx, column=start_col + col_idx).value
+                        if isinstance(existing, str) and existing.startswith("="):
+                            clean_val, _ = self._coerce_excel_write_value(raw_val)
+                            new_is_fml = isinstance(clean_val, str) and clean_val.startswith("=")
+                            if guard_mode == "strict" or not new_is_fml:
+                                blocked.append({
+                                    "sheet": ws.title,
+                                    "cell": f"{get_column_letter(start_col + col_idx)}{start_row + row_idx}",
+                                    "existing_formula": existing,
+                                    "proposed_value": clean_val,
+                                })
+                if blocked:
+                    return self._formula_guard_response(guard_mode, blocked)
+
+            formula_warnings: List[str] = []
+            formulas_updated = 0
             for row_idx, row_data in enumerate(data):
+                max_cols = max(max_cols, len(row_data))
                 for col_idx, raw_val in enumerate(row_data):
-                    existing = ws.cell(row=start_row + row_idx, column=start_col + col_idx).value
-                    if isinstance(existing, str) and existing.startswith("="):
-                        clean_val, _ = self._coerce_excel_write_value(raw_val)
-                        new_is_fml = isinstance(clean_val, str) and clean_val.startswith("=")
-                        if guard_mode == "strict" or not new_is_fml:
-                            blocked.append({
-                                "sheet": ws.title,
-                                "cell": f"{get_column_letter(start_col + col_idx)}{start_row + row_idx}",
-                                "existing_formula": existing,
-                                "proposed_value": clean_val,
-                            })
-            if blocked:
-                return self._formula_guard_response(guard_mode, blocked)
+                    cell_obj = ws.cell(row=start_row + row_idx, column=start_col + col_idx)
+                    if isinstance(cell_obj.value, str) and cell_obj.value.startswith("="):
+                        formulas_updated += 1
+                    clean_val, inferred_fmt = self._coerce_excel_write_value(raw_val)
+                    if isinstance(clean_val, str) and clean_val.startswith("="):
+                        clean_val = self._normalize_formula_sheet_refs(wb, clean_val)
+                        formula_warnings.extend(
+                            self._inspect_formula_sheet_refs(wb, clean_val, cell_ref=cell_obj.coordinate)
+                        )
+                    cell_obj.value = clean_val
+                    if number_format and (row_idx > 0 or not header_formatting):
+                        cell_obj.number_format = number_format
+                    elif inferred_fmt and (not cell_obj.number_format or cell_obj.number_format == "General"):
+                        cell_obj.number_format = inferred_fmt
+                    if row_idx == 0 and header_formatting:
+                        self._apply_cell_formatting(cell_obj, header_formatting)
+                    elif formatting:
+                        self._apply_cell_formatting(cell_obj, formatting)
 
-        formula_warnings: List[str] = []
-        formulas_updated = 0
-        for row_idx, row_data in enumerate(data):
-            max_cols = max(max_cols, len(row_data))
-            for col_idx, raw_val in enumerate(row_data):
-                cell_obj = ws.cell(row=start_row + row_idx, column=start_col + col_idx)
-                if isinstance(cell_obj.value, str) and cell_obj.value.startswith("="):
-                    formulas_updated += 1
-                clean_val, inferred_fmt = self._coerce_excel_write_value(raw_val)
-                if isinstance(clean_val, str) and clean_val.startswith("="):
-                    clean_val = self._normalize_formula_sheet_refs(wb, clean_val)
-                    formula_warnings.extend(
-                        self._inspect_formula_sheet_refs(wb, clean_val, cell_ref=cell_obj.coordinate)
-                    )
-                cell_obj.value = clean_val
-                if number_format and (row_idx > 0 or not header_formatting):
-                    cell_obj.number_format = number_format
-                elif inferred_fmt and (not cell_obj.number_format or cell_obj.number_format == "General"):
-                    cell_obj.number_format = inferred_fmt
-                if row_idx == 0 and header_formatting:
-                    self._apply_cell_formatting(cell_obj, header_formatting)
-                elif formatting:
-                    self._apply_cell_formatting(cell_obj, formatting)
-
-        await self._save_working_copy(entry)
+            await self._save_working_copy(entry)
+            ws_title = ws.title
 
         end_row = start_row + len(data) - 1
         end_col = start_col + max(max_cols, 1) - 1
@@ -339,7 +343,7 @@ class ExcelWriterMixin:
         result: Dict[str, Any] = {
             "status": "success",
             "workbook_id": workbook_id,
-            "sheet_name": ws.title,
+            "sheet_name": ws_title,
             "range": f"{clean_start}:{end_cell}",
             "rows_written": len(data),
             "columns_written": max_cols,
@@ -364,7 +368,7 @@ class ExcelWriterMixin:
         )
         if explicit:
             return str(explicit).strip()
-        for key in ("start_cell", "range", "cell_range", "cell"):
+        for key in ("start_cell", "range", "cell_range", "cell", "cells", "range_ref"):
             raw = op.get(key)
             if raw and "!" in str(raw):
                 prefix = str(raw).rsplit("!", 1)[0].strip()
@@ -373,6 +377,45 @@ class ExcelWriterMixin:
                 if prefix:
                     return prefix
         return default_sheet_name
+
+    @classmethod
+    def _validate_batch_sheet_names(
+        cls,
+        operations: List[Dict[str, Any]],
+        default_sheet_name: Optional[str],
+        sheets_or_count: Any,
+    ) -> None:
+        """Reject batch operations missing 'sheet_name' in multi-sheet workbooks.
+
+        When a workbook has >1 sheet and an operation has no explicit sheet_name,
+        no 'Sheet!Cell' range prefix, and no top-level default, silently falling
+        through to _get_sheet(None) → wb.active is a silent data-corruption vector.
+        This guard rejects the entire batch before any mutations so the model can
+        self-correct in one turn.
+        """
+        if isinstance(sheets_or_count, int):
+            sheet_count = sheets_or_count
+            avail_hint = ""
+        else:
+            sheet_list = list(sheets_or_count)
+            sheet_count = len(sheet_list)
+            avail_hint = f" (available sheets: {sheet_list})"
+        if sheet_count <= 1:
+            return
+        missing_ops: List[int] = []
+        for idx, op in enumerate(operations):
+            if not isinstance(op, dict):
+                raise ValueError("Each item in operations must be a JSON object/dict")
+            if not cls._extract_batch_sheet_name(op, default_sheet_name=default_sheet_name):
+                missing_ops.append(idx)
+        if missing_ops:
+            raise ValueError(
+                f"batch_write_ranges: operation(s) at indices {missing_ops} are missing "
+                f"'sheet_name'{avail_hint}. In workbooks with >1 sheet, every operation must specify "
+                "'sheet_name' (or a 'Sheet!Cell' range prefix, or top-level sheet_name). "
+                "Example fix: add {'sheet_name': 'TargetSheet', 'range': 'A1:B5', 'data': [...]} "
+                "to each operation and retry."
+            )
 
     @staticmethod
     def _extract_batch_start_cell(op: Dict[str, Any]) -> str:
@@ -433,7 +476,7 @@ class ExcelWriterMixin:
                     target_is_horizontal = True
                 elif c1 == c2 and r2 > r1:
                     target_is_vertical = True
-            except Exception:
+            except ValueError:
                 pass
 
         # Flat 1D list of scalars -> wrap as horizontal row (or vertical column if target range is vertical)
@@ -545,8 +588,24 @@ class ExcelWriterMixin:
         workbook_id = self._resolve_workbook_id(workbook_id)
         entry = self._get_entry(workbook_id)
         workbook_id = entry["metadata"]["workbook_id"]
+        async with self._get_wb_lock(workbook_id):
+            return await self._batch_write_ranges_locked(
+                entry=entry,
+                workbook_id=workbook_id,
+                operations=operations,
+                allow_formula_overwrite=allow_formula_overwrite,
+                default_sheet=sheet_name,
+            )
+
+    async def _batch_write_ranges_locked(
+        self,
+        entry: Dict[str, Any],
+        workbook_id: str,
+        operations: List[Dict[str, Any]],
+        allow_formula_overwrite: bool,
+        default_sheet: Optional[str],
+    ) -> Dict[str, Any]:
         wb = entry["workbook_object"]
-        default_sheet = sheet_name
 
         # Universal normalization:
         # 1. Expand invented plural 'fill_formulas' lists cleanly.
@@ -555,7 +614,9 @@ class ExcelWriterMixin:
         #    so Python dict reprs are never written literally into Excel cells.
         normalized_ops: List[Dict[str, Any]] = []
         for op in operations:
-            if isinstance(op, dict) and "fill_formulas" in op:
+            if not isinstance(op, dict):
+                raise ValueError("Each item in operations must be a JSON object/dict")
+            if "fill_formulas" in op:
                 ff_list = op.get("fill_formulas")
                 if not isinstance(ff_list, list) or not ff_list or not all(isinstance(x, dict) for x in ff_list):
                     raise ValueError(
@@ -570,7 +631,7 @@ class ExcelWriterMixin:
                     if "formula" in expanded_op and "fill_formula" not in expanded_op:
                         expanded_op["fill_formula"] = expanded_op.pop("formula")
                     normalized_ops.append(expanded_op)
-            elif isinstance(op, dict) and isinstance(op.get("fill_formula"), dict):
+            elif isinstance(op.get("fill_formula"), dict):
                 ff_dict = op["fill_formula"]
                 fml_str = ff_dict.get("formula") or ff_dict.get("fill_formula") or ff_dict.get("expression")
                 if not fml_str or not isinstance(fml_str, str):
@@ -578,7 +639,10 @@ class ExcelWriterMixin:
                         "Dict 'fill_formula' must include a string 'formula' key "
                         "(e.g. {'range': 'C4:H4', 'fill_formula': '=C2*C3'})."
                     )
-                parent_sheet = self._extract_batch_sheet_name(op, default_sheet_name=default_sheet)
+                parent_sheet = self._extract_batch_sheet_name(
+                    ff_dict,
+                    default_sheet_name=self._extract_batch_sheet_name(op, default_sheet_name=default_sheet),
+                )
                 has_payload = any(op.get(k) is not None for k in ("data", "values", "value"))
                 if has_payload:
                     val_op = {k: v for k, v in op.items() if k != "fill_formula"}
@@ -587,12 +651,15 @@ class ExcelWriterMixin:
                     "range": ff_dict.get("range") or ff_dict.get("cell_range") or op.get("range") or op.get("cell_range") or op.get("start_cell") or op.get("cell"),
                     "fill_formula": fml_str,
                 }
-                if parent_sheet:
+                if parent_sheet and not self._extract_batch_sheet_name(ff_op):
                     ff_op["sheet_name"] = parent_sheet
                 normalized_ops.append(ff_op)
             else:
                 normalized_ops.append(op)
         operations = normalized_ops
+
+        # Multi-sheet sheet_name guard: reject after alias normalization and before any mutations
+        self._validate_batch_sheet_names(operations, default_sheet, list(wb.sheetnames))
 
         # Atomic pre-write formula guard scan across ALL operations before mutating any cell
         guard_mode = self.get_formula_guard_mode()
@@ -689,7 +756,7 @@ class ExcelWriterMixin:
                             f"({exp_rows}x{exp_cols}) but data was {len(data)}x{max_cols} -> "
                             f"spilled to '{actual_range}'.{hint_start}"
                         )
-                except Exception:
+                except ValueError:
                     pass
 
             res_item: Dict[str, Any] = {
@@ -751,46 +818,49 @@ class ExcelWriterMixin:
         """Write an Excel formula to a cell with optional number format."""
         entry = self._get_entry(workbook_id)
         workbook_id = entry["metadata"]["workbook_id"]
-        ws = self._get_sheet(entry, sheet_name)
         clean_cell = validate_cell_ref(cell)
-
-        wb = entry["workbook_object"]
         if not formula or not isinstance(formula, str):
             raise ValueError("formula must be a non-empty string")
-        normalized = formula if formula.startswith("=") else f"={formula}"
-        normalized = self._normalize_formula_sheet_refs(wb, normalized)
-        formula_warnings = self._inspect_formula_sheet_refs(wb, normalized, cell_ref=clean_cell)
 
-        cell_obj = ws[clean_cell]
-        existing_val = cell_obj.value
-        was_formula = isinstance(existing_val, str) and existing_val.startswith("=")
-        guard_mode = self.get_formula_guard_mode()
-        if was_formula and guard_mode == "strict" and not allow_formula_overwrite:
-            return self._formula_guard_response(
-                guard_mode,
-                [{
-                    "sheet_name": ws.title,
-                    "cell": clean_cell,
-                    "existing_formula": existing_val,
-                    "proposed_value": normalized,
-                }],
-            )
+        async with self._get_wb_lock(workbook_id):
+            ws = self._get_sheet(entry, sheet_name)
+            wb = entry["workbook_object"]
+            normalized = formula if formula.startswith("=") else f"={formula}"
+            normalized = self._normalize_formula_sheet_refs(wb, normalized)
+            formula_warnings = self._inspect_formula_sheet_refs(wb, normalized, cell_ref=clean_cell)
 
-        cell_obj.value = normalized
-        if number_format:
-            cell_obj.number_format = number_format
-        if formatting:
-            self._apply_cell_formatting(cell_obj, formatting)
+            cell_obj = ws[clean_cell]
+            existing_val = cell_obj.value
+            was_formula = isinstance(existing_val, str) and existing_val.startswith("=")
+            guard_mode = self.get_formula_guard_mode()
+            if was_formula and guard_mode == "strict" and not allow_formula_overwrite:
+                return self._formula_guard_response(
+                    guard_mode,
+                    [{
+                        "sheet": ws.title,
+                        "cell": clean_cell,
+                        "existing_formula": existing_val,
+                        "proposed_value": normalized,
+                    }],
+                )
 
-        await self._save_working_copy(entry)
+            cell_obj.value = normalized
+            if number_format:
+                cell_obj.number_format = number_format
+            if formatting:
+                self._apply_cell_formatting(cell_obj, formatting)
+
+            await self._save_working_copy(entry)
+            ws_title = ws.title
+            num_fmt_out = cell_obj.number_format
 
         result: Dict[str, Any] = {
             "status": "success",
             "workbook_id": workbook_id,
-            "sheet_name": ws.title,
+            "sheet_name": ws_title,
             "cell": clean_cell,
             "formula": normalized,
-            "number_format": cell_obj.number_format,
+            "number_format": num_fmt_out,
         }
         if was_formula:
             result["formulas_updated"] = 1
@@ -834,7 +904,8 @@ class ExcelWriterMixin:
                 escaped_sheet = sheet_name.replace("'", "''")
                 # Match unquoted sheet_name immediately followed by '!' and preceded by start or delimiter
                 pattern = re.compile(
-                    r"(^|[=(,+\-*/:; &<>^])" + re.escape(sheet_name) + r"!"
+                    r"(^|[=(,+\-*/:; &<>^])" + re.escape(sheet_name) + r"!",
+                    re.IGNORECASE,
                 )
                 seg = pattern.sub(rf"\1'{escaped_sheet}'!", seg)
             parts[idx] = seg
@@ -846,29 +917,22 @@ class ExcelWriterMixin:
         formula: str,
         cell_ref: Optional[str] = None,
     ) -> List[str]:
-        """Validate cross-sheet references in a formula and flag non-existent or external sheets.
-
-        Prevents unintended Excel external-link prompts when a formula references a misspelled
-        sheet name (e.g. `Balance_Sheet` when the workbook has `Balance Sheet`) or an accidental
-        `[Workbook.xlsx]` external prefix.
-        """
+        """Validate cross-sheet references in a formula and flag non-existent or external sheets."""
         if not formula or not formula.startswith("=") or "!" not in formula:
             return []
 
         warnings: List[str] = []
         existing = list(wb.sheetnames)
-        existing_set = set(existing)
+        existing_low = {n.lower() for n in existing}
         norm_lookup = {
             re.sub(r"[\s_\-]+", "", name).lower(): name for name in existing
         }
 
-        # Strip double-quoted string literals so "Sheet!A1" inside text is ignored
         stripped = re.sub(r'"(?:""|[^"])*"', '""', formula)
         loc = f" in {cell_ref}" if cell_ref else ""
 
-        # Find quoted ('Sheet Name'!) and unquoted (Sheet_Name!) sheet references before '!'
         ref_re = re.compile(
-            r"(?:'((?:''|[^'])+)'|([A-Za-z0-9_.\[\]]+))!"
+            r"(?:'((?:''|[^'])+)'|([A-Za-z0-9_.\[\]:]+))!"
         )
         seen: set[str] = set()
         for match in ref_re.finditer(stripped):
@@ -885,19 +949,26 @@ class ExcelWriterMixin:
                 )
                 continue
 
-            if raw_ref not in existing_set:
-                norm_key = re.sub(r"[\s_\-]+", "", raw_ref).lower()
-                suggestion = norm_lookup.get(norm_key)
-                if suggestion:
-                    quoted_sug = f"'{suggestion}'" if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", suggestion) else suggestion
-                    warnings.append(
-                        f"Formula{loc} references non-existent sheet '{raw_ref}' (may trigger an external link prompt). "
-                        f"Did you mean {quoted_sug}!?"
-                    )
-                else:
-                    warnings.append(
-                        f"Formula{loc} references non-existent sheet '{raw_ref}' (may trigger an external link prompt). "
-                        f"Available sheets: {existing}."
-                    )
+            # Support Excel 3D sheet ranges ('Jan:Mar'!B2 or Jan:Mar!B2)
+            endpoints = (
+                [p for p in raw_ref.split(":", 1) if p]
+                if ":" in raw_ref and raw_ref.lower() not in existing_low
+                else [raw_ref]
+            )
+            for ep in endpoints:
+                if ep.lower() not in existing_low:
+                    norm_key = re.sub(r"[\s_\-]+", "", ep).lower()
+                    suggestion = norm_lookup.get(norm_key)
+                    if suggestion:
+                        quoted_sug = f"'{suggestion}'" if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", suggestion) else suggestion
+                        warnings.append(
+                            f"Formula{loc} references non-existent sheet '{ep}' (may trigger an external link prompt). "
+                            f"Did you mean {quoted_sug}!?"
+                        )
+                    else:
+                        warnings.append(
+                            f"Formula{loc} references non-existent sheet '{ep}' (may trigger an external link prompt). "
+                            f"Available sheets: {existing}."
+                        )
 
         return warnings

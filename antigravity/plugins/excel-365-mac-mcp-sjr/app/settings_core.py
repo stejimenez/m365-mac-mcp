@@ -1,0 +1,455 @@
+"""
+Antigravity-only single-plugin configuration reader, validator, smart-pulldown
+discovery, and atomic 0600 writer for Sjr Excel 365 Mac MCP.
+
+Strictly manages excel-365-mac-mcp-sjr/mcp_config.json only.
+Never modifies Bionic, LM Studio, CLI configs, or the Office Mac MCP repository.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+from typing import Any
+from urllib.parse import unquote, urlparse
+import uuid
+
+VERSION = "3.0.0"
+PLUGIN_DIRNAME = "excel-365-mac-mcp-sjr"
+PLUGIN_DISPLAY_NAME = "Sjr Excel 365 Mac MCP"
+SERVER_KEY = "excel"
+
+VALID_MODES = ("frontier", "standard")
+ALLOWED_PROFILES = ("EXCEL,COMPACT", "EXCEL", "COMPACT", "EXCEL,WORD", "FULL")
+ALL_VALID_PROFILES = (
+    "EXCEL,COMPACT",
+    "EXCEL",
+    "WORD,POWERPOINT",
+    "WORD",
+    "POWERPOINT",
+    "COMPACT",
+    "EXCEL,WORD",
+    "FULL",
+)
+VALID_BACKGROUND_MODES = ("no_focus", "strict", "off")
+VALID_LIVE_SYNC = ("AUTO", "OFF")
+VALID_FORMULA_GUARD = ("literals_only", "strict", "off")
+VALID_BOOL_STRS = ("true", "false")
+VALID_LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR")
+VALID_UNBUFFERED = ("1", "0")
+
+MANAGED_ENV_KEYS = frozenset(
+    {
+        "PYTHONUNBUFFERED",
+        "M365_MCP_MODE",
+        "M365_MCP_PROFILE",
+        "M365_MCP_APPLESCRIPT_TIMEOUT",
+        "M365_MCP_GRANT_ACCESS_TIMEOUT",
+        "M365_MCP_BACKGROUND_MODE",
+        "M365_MCP_LOG_LEVEL",
+        "M365_MCP_DEBUG_LOG",
+        "M365_MCP_LIVE_SYNC",
+        "M365_MCP_FORMULA_GUARD",
+        "M365_MCP_ENABLE_APPLESCRIPT",
+        "M365_MCP_RESTRICT_WRITE_TO_PROJECT_DIR",
+        "M365_MCP_MAX_UNCOMPRESSED_MB",
+        "M365_MCP_MAX_WORKBOOKS",
+        "M365_MCP_TEMPLATES_DIR",
+        "M365_MCP_OUTPUT_DIR",
+        "M365_MCP_TEMP_DIR",
+        "M365_MCP_BLOCKED_DIRS",
+        "M365_MCP_TRANSPORT",
+    }
+)
+
+TOOL_COUNT_MAP: dict[tuple[str, str, str], int] = {
+    ("EXCEL,COMPACT", "frontier", "true"): 30,
+    ("EXCEL,COMPACT", "frontier", "false"): 22,
+    ("EXCEL,COMPACT", "standard", "true"): 25,
+    ("EXCEL,COMPACT", "standard", "false"): 17,
+    ("EXCEL", "frontier", "true"): 55,
+    ("EXCEL", "frontier", "false"): 38,
+    ("EXCEL", "standard", "true"): 50,
+    ("EXCEL", "standard", "false"): 33,
+    ("COMPACT", "frontier", "true"): 46,
+    ("COMPACT", "frontier", "false"): 30,
+    ("COMPACT", "standard", "true"): 41,
+    ("COMPACT", "standard", "false"): 25,
+    ("EXCEL,WORD", "frontier", "true"): 80,
+    ("EXCEL,WORD", "frontier", "false"): 55,
+    ("EXCEL,WORD", "standard", "true"): 75,
+    ("EXCEL,WORD", "standard", "false"): 50,
+    ("FULL", "frontier", "true"): 88,
+    ("FULL", "frontier", "false"): 63,
+    ("FULL", "standard", "true"): 83,
+    ("FULL", "standard", "false"): 58,
+}
+
+
+def _resolve_roots(
+    *,
+    home_dir: Path | None = None,
+    config_path: Path | None = None,
+    projects_dir: Path | None = None,
+) -> tuple[Path, Path, Path]:
+    home = (home_dir or Path.home()).expanduser().resolve()
+    cfg_root = home / ".gemini" / "config"
+    cfg_file = (
+        config_path
+        or (cfg_root / "plugins" / PLUGIN_DIRNAME / "mcp_config.json")
+    ).expanduser().resolve()
+    projs = (projects_dir or (cfg_root / "projects")).expanduser().resolve()
+    return home, cfg_file, projs
+
+
+def _canonical_profile(raw: str | None, default: str = "EXCEL,COMPACT") -> str:
+    cleaned = str(raw or "").strip().upper()
+    if not cleaned:
+        return default
+    alias_map = {
+        "XLS": "EXCEL",
+        "XLSX": "EXCEL",
+        "DOC": "WORD",
+        "DOCX": "WORD",
+        "PPT": "POWERPOINT",
+        "PPTX": "POWERPOINT",
+    }
+    tokens = [alias_map.get(t.strip(), t.strip()) for t in cleaned.replace(";", ",").split(",") if t.strip()]
+    if "FULL" in tokens:
+        return "FULL"
+    ordered: list[str] = []
+    for candidate in ("EXCEL", "WORD", "POWERPOINT", "COMPACT"):
+        if candidate in tokens and candidate not in ordered:
+            ordered.append(candidate)
+    joined = ",".join(ordered)
+    return joined if joined in ALL_VALID_PROFILES else default
+
+
+def _normalize_bool_str(raw: Any, default: str = "true") -> str:
+    s = str(raw if raw is not None else "").strip().lower()
+    if not s:
+        return default
+    if s in ("true", "1", "yes", "on"):
+        return "true"
+    if s in ("false", "0", "no", "off"):
+        return "false"
+    return default
+
+
+def _clean_num_str(raw: Any, default: str = "") -> str:
+    s = str(raw if raw is not None else "").strip()
+    if not s:
+        return default
+    try:
+        val = float(s)
+        return str(int(val)) if val.is_integer() else str(val)
+    except ValueError:
+        return default
+
+
+def estimate_tool_count(profile: str, mode: str, enable_applescript: str) -> int:
+    key = (
+        _canonical_profile(profile, "EXCEL,COMPACT"),
+        str(mode or "frontier").strip().lower(),
+        _normalize_bool_str(enable_applescript, "true"),
+    )
+    return TOOL_COUNT_MAP.get(key, 30)
+
+
+def _discover_antigravity_workspaces(projects_dir: Path) -> list[dict[str, str]]:
+    discovered: list[dict[str, str]] = []
+    seen: set[str] = set()
+    if not projects_dir.is_dir():
+        return discovered
+    for jf in sorted(projects_dir.glob("*.json")):
+        try:
+            data = json.loads(jf.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(data, dict):
+            continue
+        proj_name = str(data.get("name") or "").strip()
+        resources = ((data.get("projectResources") or {}).get("resources")) or []
+        if not isinstance(resources, list):
+            continue
+        for res in resources:
+            if not isinstance(res, dict):
+                continue
+            uri = str(res.get("folderUri") or ((res.get("gitFolder") or {}).get("folderUri")) or "").strip()
+            if not uri.startswith("file://"):
+                continue
+            fs_path = unquote(urlparse(uri).path).strip()
+            if not fs_path or fs_path in seen or fs_path.rstrip("/").endswith("/Projects/Office Mac MCP"):
+                continue
+            seen.add(fs_path)
+            label = f"Workspace: {proj_name} ({fs_path})" if proj_name else fs_path
+            discovered.append({"path": fs_path, "label": label})
+    discovered.sort(key=lambda item: (0 if "Stress Test" in item["label"] else 1, item["label"].lower()))
+    return discovered
+
+
+def read_settings(
+    *,
+    home_dir: Path | None = None,
+    config_path: Path | None = None,
+    projects_dir: Path | None = None,
+) -> dict[str, Any]:
+    home, cfg_file, projs = _resolve_roots(
+        home_dir=home_dir, config_path=config_path, projects_dir=projects_dir
+    )
+    runtime_dir = home / "runtimes" / "mcp-servers" / "office-mac-mcp"
+    discovery = {
+        "workspaces": _discover_antigravity_workspaces(projs),
+        "desktopDir": str(home / "Desktop"),
+        "documentsDir": str(home / "Documents"),
+        "defaultTemplatesDir": str(home / "Documents" / "Templates"),
+        "runtimeTempDir": str(runtime_dir / "tmp"),
+        "agyDebugLog": str(runtime_dir / "mcp_debug_agy_private.jsonl"),
+        "sharedDebugLog": str(runtime_dir / "mcp_debug_private.jsonl"),
+    }
+
+    if not cfg_file.is_file():
+        return {
+            "version": VERSION,
+            "pluginDisplayName": PLUGIN_DISPLAY_NAME,
+            "server": {"installed": False, "configPath": str(cfg_file), "serverKey": SERVER_KEY},
+            "discovery": discovery,
+        }
+
+    raw_doc = json.loads(cfg_file.read_text(encoding="utf-8"))
+    servers = raw_doc.get("mcpServers") if isinstance(raw_doc, dict) else None
+    srv = servers.get(SERVER_KEY) if isinstance(servers, dict) else None
+    if not isinstance(srv, dict):
+        return {
+            "version": VERSION,
+            "pluginDisplayName": PLUGIN_DISPLAY_NAME,
+            "server": {"installed": False, "configPath": str(cfg_file), "serverKey": SERVER_KEY},
+            "discovery": discovery,
+        }
+
+    env = srv.get("env") if isinstance(srv.get("env"), dict) else {}
+    try:
+        req_timeout = int(srv.get("timeoutSeconds", 90))
+    except (TypeError, ValueError):
+        req_timeout = 90
+
+    mode = str(env.get("M365_MCP_MODE") or "frontier").strip().lower()
+    if mode not in VALID_MODES:
+        mode = "frontier"
+    profile = _canonical_profile(env.get("M365_MCP_PROFILE"), "EXCEL,COMPACT")
+    bg_mode = str(env.get("M365_MCP_BACKGROUND_MODE") or "no_focus").strip().lower()
+    if bg_mode not in VALID_BACKGROUND_MODES:
+        bg_mode = "no_focus"
+    log_level = str(env.get("M365_MCP_LOG_LEVEL") or "INFO").strip().upper()
+    if log_level not in VALID_LOG_LEVELS:
+        log_level = "INFO"
+    live_sync = str(env.get("M365_MCP_LIVE_SYNC") or "AUTO").strip().upper()
+    if live_sync not in VALID_LIVE_SYNC:
+        live_sync = "AUTO"
+    formula_guard = str(env.get("M365_MCP_FORMULA_GUARD") or "literals_only").strip().lower()
+    if formula_guard not in VALID_FORMULA_GUARD:
+        formula_guard = "literals_only"
+    enable_as = _normalize_bool_str(env.get("M365_MCP_ENABLE_APPLESCRIPT"), "true")
+    restrict_write = _normalize_bool_str(env.get("M365_MCP_RESTRICT_WRITE_TO_PROJECT_DIR"), "false")
+    unbuffered = "0" if str(env.get("PYTHONUNBUFFERED", "1")).strip() == "0" else "1"
+
+    server_state = {
+        "installed": True,
+        "configPath": str(cfg_file),
+        "serverKey": SERVER_KEY,
+        "timeoutSeconds": req_timeout,
+        "estimatedTools": estimate_tool_count(profile, mode, enable_as),
+        "PYTHONUNBUFFERED": unbuffered,
+        "M365_MCP_MODE": mode,
+        "M365_MCP_PROFILE": profile,
+        "M365_MCP_APPLESCRIPT_TIMEOUT": _clean_num_str(env.get("M365_MCP_APPLESCRIPT_TIMEOUT"), "30"),
+        "M365_MCP_GRANT_ACCESS_TIMEOUT": _clean_num_str(env.get("M365_MCP_GRANT_ACCESS_TIMEOUT"), ""),
+        "M365_MCP_BACKGROUND_MODE": bg_mode,
+        "M365_MCP_LOG_LEVEL": log_level,
+        "M365_MCP_DEBUG_LOG": str(env.get("M365_MCP_DEBUG_LOG") or "").strip(),
+        "M365_MCP_LIVE_SYNC": live_sync,
+        "M365_MCP_FORMULA_GUARD": formula_guard,
+        "M365_MCP_ENABLE_APPLESCRIPT": enable_as,
+        "M365_MCP_RESTRICT_WRITE_TO_PROJECT_DIR": restrict_write,
+        "M365_MCP_MAX_WORKBOOKS": _clean_num_str(env.get("M365_MCP_MAX_WORKBOOKS"), ""),
+        "M365_MCP_MAX_UNCOMPRESSED_MB": _clean_num_str(env.get("M365_MCP_MAX_UNCOMPRESSED_MB"), ""),
+        "M365_MCP_TEMPLATES_DIR": str(env.get("M365_MCP_TEMPLATES_DIR") or "").strip(),
+        "M365_MCP_OUTPUT_DIR": str(env.get("M365_MCP_OUTPUT_DIR") or "").strip(),
+        "M365_MCP_TEMP_DIR": str(env.get("M365_MCP_TEMP_DIR") or "").strip(),
+        "M365_MCP_BLOCKED_DIRS": str(env.get("M365_MCP_BLOCKED_DIRS") or "").strip(),
+    }
+
+    return {
+        "version": VERSION,
+        "pluginDisplayName": PLUGIN_DISPLAY_NAME,
+        "server": server_state,
+        "discovery": discovery,
+    }
+
+
+def _validate_int_range(name: str, raw: Any, lo: int, hi: int, *, allow_empty: bool = False) -> str:
+    s = str(raw if raw is not None else "").strip()
+    if not s:
+        if allow_empty:
+            return ""
+        raise ValueError(f"{name} is required.")
+    if "\x00" in s:
+        raise ValueError(f"{name} contains an invalid null byte.")
+    try:
+        val = int(float(s))
+    except ValueError as exc:
+        raise ValueError(f"{name} must be an integer between {lo} and {hi} (got '{s}').") from exc
+    if val < lo or val > hi:
+        raise ValueError(f"{name} must be between {lo} and {hi} (got {val}).")
+    return str(val)
+
+
+def _validate_choice(name: str, raw: Any, allowed: tuple[str, ...], *, case: str = "preserve") -> str:
+    s = str(raw if raw is not None else "").strip()
+    if case == "lower":
+        s = s.lower()
+    elif case == "upper":
+        s = s.upper()
+    if s not in allowed:
+        raise ValueError(f"Invalid {name}='{raw}'. Allowed values: {', '.join(allowed)}.")
+    return s
+
+
+def _validate_path_str(name: str, raw: Any) -> str:
+    s = str(raw if raw is not None else "").strip()
+    if "\x00" in s or "\n" in s or "\r" in s:
+        raise ValueError(f"{name} contains invalid control characters.")
+    return s
+
+
+def _atomic_write_json_0600(target: Path, doc: dict[str, Any], *, max_backups: int = 5) -> None:
+    if target.is_symlink():
+        raise PermissionError(f"Refusing to write symlinked config file: '{target}'.")
+    parent = target.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    serialized = (json.dumps(doc, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+
+    if target.is_file():
+        old_bytes = target.read_bytes()
+        if old_bytes == serialized:
+            os.chmod(target, 0o600)
+            return
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        bak_path = parent / f".{target.name}.{stamp}.bak"
+        fd_bak = os.open(str(bak_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd_bak, old_bytes)
+            os.fsync(fd_bak)
+        finally:
+            os.close(fd_bak)
+        os.chmod(bak_path, 0o600)
+        backups = sorted(parent.glob(f".{target.name}.*.bak"), key=lambda p: p.name)
+        for stale in backups[:-max_backups]:
+            try:
+                stale.unlink()
+            except OSError:
+                pass
+
+    tmp_path = parent / f".{target.name}.tmp.{uuid.uuid4().hex[:8]}"
+    fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        os.write(fd, serialized)
+        os.fsync(fd)
+    except Exception:
+        os.close(fd)
+        try:
+            tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+    os.close(fd)
+    os.chmod(tmp_path, 0o600)
+    os.replace(str(tmp_path), str(target))
+
+
+def save_settings(
+    updates: dict[str, Any],
+    *,
+    home_dir: Path | None = None,
+    config_path: Path | None = None,
+    projects_dir: Path | None = None,
+) -> dict[str, Any]:
+    home, cfg_file, projs = _resolve_roots(
+        home_dir=home_dir, config_path=config_path, projects_dir=projects_dir
+    )
+    if not cfg_file.is_file():
+        raise FileNotFoundError(f"Config file not found: '{cfg_file}'.")
+
+    req_timeout = int(_validate_int_range("timeoutSeconds", updates.get("timeoutSeconds", 90), 15, 600))
+    unbuffered = _validate_choice("PYTHONUNBUFFERED", updates.get("PYTHONUNBUFFERED", "1"), VALID_UNBUFFERED)
+    mode = _validate_choice("M365_MCP_MODE", updates.get("M365_MCP_MODE", "frontier"), VALID_MODES, case="lower")
+    profile = _canonical_profile(updates.get("M365_MCP_PROFILE"), "")
+    if profile not in ALLOWED_PROFILES:
+        raise ValueError(
+            f"Invalid Excel M365_MCP_PROFILE='{updates.get('M365_MCP_PROFILE')}'. Allowed: {', '.join(ALLOWED_PROFILES)}."
+        )
+    as_timeout = _validate_int_range("M365_MCP_APPLESCRIPT_TIMEOUT", updates.get("M365_MCP_APPLESCRIPT_TIMEOUT", "30"), 5, 300)
+    grant_timeout = _validate_int_range("M365_MCP_GRANT_ACCESS_TIMEOUT", updates.get("M365_MCP_GRANT_ACCESS_TIMEOUT", ""), 15, 55, allow_empty=True)
+    bg_mode = _validate_choice("M365_MCP_BACKGROUND_MODE", updates.get("M365_MCP_BACKGROUND_MODE", "no_focus"), VALID_BACKGROUND_MODES, case="lower")
+    log_level = _validate_choice("M365_MCP_LOG_LEVEL", updates.get("M365_MCP_LOG_LEVEL", "INFO"), VALID_LOG_LEVELS, case="upper")
+    debug_log = _validate_path_str("M365_MCP_DEBUG_LOG", updates.get("M365_MCP_DEBUG_LOG", ""))
+    live_sync = _validate_choice("M365_MCP_LIVE_SYNC", updates.get("M365_MCP_LIVE_SYNC", "AUTO"), VALID_LIVE_SYNC, case="upper")
+    formula_guard = _validate_choice("M365_MCP_FORMULA_GUARD", updates.get("M365_MCP_FORMULA_GUARD", "literals_only"), VALID_FORMULA_GUARD, case="lower")
+    enable_as = _validate_choice("M365_MCP_ENABLE_APPLESCRIPT", _normalize_bool_str(updates.get("M365_MCP_ENABLE_APPLESCRIPT", "true"), "true"), VALID_BOOL_STRS, case="lower")
+    restrict_write = _validate_choice("M365_MCP_RESTRICT_WRITE_TO_PROJECT_DIR", _normalize_bool_str(updates.get("M365_MCP_RESTRICT_WRITE_TO_PROJECT_DIR", "false"), "false"), VALID_BOOL_STRS, case="lower")
+    max_wb = _validate_int_range("M365_MCP_MAX_WORKBOOKS", updates.get("M365_MCP_MAX_WORKBOOKS", ""), 1, 200, allow_empty=True)
+    max_mb = _validate_int_range("M365_MCP_MAX_UNCOMPRESSED_MB", updates.get("M365_MCP_MAX_UNCOMPRESSED_MB", ""), 10, 5000, allow_empty=True)
+    tpl_dir = _validate_path_str("M365_MCP_TEMPLATES_DIR", updates.get("M365_MCP_TEMPLATES_DIR", ""))
+    output_dir = _validate_path_str("M365_MCP_OUTPUT_DIR", updates.get("M365_MCP_OUTPUT_DIR", ""))
+    temp_dir = _validate_path_str("M365_MCP_TEMP_DIR", updates.get("M365_MCP_TEMP_DIR", ""))
+    blocked_dirs = _validate_path_str("M365_MCP_BLOCKED_DIRS", updates.get("M365_MCP_BLOCKED_DIRS", ""))
+
+    managed_env: dict[str, str] = {
+        "PYTHONUNBUFFERED": unbuffered,
+        "M365_MCP_MODE": mode,
+        "M365_MCP_PROFILE": profile,
+        "M365_MCP_LIVE_SYNC": live_sync,
+        "M365_MCP_FORMULA_GUARD": formula_guard,
+        "M365_MCP_BACKGROUND_MODE": bg_mode,
+        "M365_MCP_APPLESCRIPT_TIMEOUT": as_timeout,
+    }
+    if grant_timeout:
+        managed_env["M365_MCP_GRANT_ACCESS_TIMEOUT"] = grant_timeout
+    if enable_as == "false":
+        managed_env["M365_MCP_ENABLE_APPLESCRIPT"] = "false"
+    if restrict_write == "true":
+        managed_env["M365_MCP_RESTRICT_WRITE_TO_PROJECT_DIR"] = "true"
+    if max_wb:
+        managed_env["M365_MCP_MAX_WORKBOOKS"] = max_wb
+    if max_mb:
+        managed_env["M365_MCP_MAX_UNCOMPRESSED_MB"] = max_mb
+    if tpl_dir:
+        managed_env["M365_MCP_TEMPLATES_DIR"] = tpl_dir
+    if output_dir:
+        managed_env["M365_MCP_OUTPUT_DIR"] = output_dir
+    if temp_dir:
+        managed_env["M365_MCP_TEMP_DIR"] = temp_dir
+    if blocked_dirs:
+        managed_env["M365_MCP_BLOCKED_DIRS"] = blocked_dirs
+    managed_env["M365_MCP_LOG_LEVEL"] = log_level
+    if debug_log:
+        managed_env["M365_MCP_DEBUG_LOG"] = debug_log
+
+    doc = json.loads(cfg_file.read_text(encoding="utf-8"))
+    if not isinstance(doc, dict) or not isinstance(doc.get("mcpServers"), dict):
+        raise ValueError(f"Malformed mcp_config.json at '{cfg_file}'.")
+    srv = doc["mcpServers"].get(SERVER_KEY)
+    if not isinstance(srv, dict):
+        raise ValueError(f"Server '{SERVER_KEY}' missing in '{cfg_file}'.")
+
+    existing_env = srv.get("env") if isinstance(srv.get("env"), dict) else {}
+    unmanaged = {str(k): str(v) for k, v in existing_env.items() if str(k) not in MANAGED_ENV_KEYS}
+    srv["timeoutSeconds"] = req_timeout
+    srv["env"] = {**managed_env, **unmanaged}
+    _atomic_write_json_0600(cfg_file, doc)
+
+    fresh = read_settings(home_dir=home, config_path=cfg_file, projects_dir=projs)
+    fresh["ok"] = True
+    return fresh

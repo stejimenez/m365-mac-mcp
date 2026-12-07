@@ -2,7 +2,7 @@
 
 Thank you for your interest in contributing to **Microsoft 365 for Mac MCP** (`m365-mac-mcp`)!
 
-**Author & Maintainer:** Sterling Jimenez, Ph.D. (stejimenez@gmail.com)
+**Author & Maintainer:** Sterling Jimenez, Ph.D. (development@sterlingjimenez.com)
 
 ## How to Contribute
 
@@ -12,7 +12,7 @@ Thank you for your interest in contributing to **Microsoft 365 for Mac MCP** (`m
 4. **Add tests** for new functionality in `tests/test_word_excel_rw.py`
 5. **Ensure all tests pass:**
    ```bash
-   .venv/bin/pytest tests/test_basic.py tests/test_word_excel_rw.py -v
+   .venv/bin/pytest tests/test_basic.py tests/test_excel.py tests/test_frontier_mode.py tests/test_antigravity_suite.py tests/test_word_excel_rw.py -v
    ```
 6. **Commit your changes** (`git commit -m 'Add amazing feature'`)
 7. **Push to the branch** (`git push origin feature/amazing-feature`)
@@ -37,4 +37,4 @@ Thank you for your interest in contributing to **Microsoft 365 for Mac MCP** (`m
 
 ## Questions?
 
-Open an issue for discussion or contact **Sterling Jimenez, Ph.D.** at `stejimenez@gmail.com`.
+Open an issue for discussion or contact **Sterling Jimenez, Ph.D.** at `development@sterlingjimenez.com`.

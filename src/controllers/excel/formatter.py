@@ -18,6 +18,7 @@ from utils.sheet_layout import (
     PCT_KEYWORDS,
     analyze_worksheet_layout,
     build_magnitude_spec,
+    collect_data_validation_cells,
     is_pct_label,
     is_per_unit_label,
     resolve_workbook_magnitude,
@@ -226,6 +227,15 @@ class ExcelFormatterMixin:
         workbook_id = self._resolve_workbook_id(workbook_id)
         entry = self._get_entry(workbook_id)
         workbook_id = entry["metadata"]["workbook_id"]
+        async with self._get_wb_lock(workbook_id):
+            return await self._batch_format_workbook_locked(entry, workbook_id, operations)
+
+    async def _batch_format_workbook_locked(
+        self,
+        entry: Dict[str, Any],
+        workbook_id: str,
+        operations: List[Dict[str, Any]],
+    ) -> Dict[str, Any]:
         sheet_summaries: List[Dict[str, Any]] = []
         op_warnings: List[str] = []
         total_cells = 0
@@ -244,6 +254,7 @@ class ExcelFormatterMixin:
         )
         wb_obj = entry["workbook_object"]
         all_sheet_names = list(wb_obj.sheetnames)
+
         sheet_level_flags = (
             "auto_color_financial_model", "auto_fit_columns", "freeze_panes", "show_gridlines",
         )
@@ -314,7 +325,26 @@ class ExcelFormatterMixin:
                         sub["sheet_name"] = sname
                         expanded_ops.append(sub)
                     continue
+                if len(all_sheet_names) > 1:
+                    raise ValueError(
+                        f"batch_format_workbook: operation requires explicit 'sheet_name' in multi-sheet workbook "
+                        f"(available sheets: {all_sheet_names}). Omit 'sheet_name' ONLY for workbook-wide "
+                        f"flags like {{'auto_color_financial_model': true, 'auto_fit_columns': true, 'freeze_panes': 'auto'}}."
+                    )
             expanded_ops.append(op)
+
+        cached_layouts: Optional[Dict[str, Any]] = None
+        cached_mag_spec: Optional[Any] = None
+
+        def _ensure_layouts() -> Dict[str, Any]:
+            nonlocal cached_layouts, cached_mag_spec
+            if cached_layouts is None:
+                cached_layouts = {s.title: analyze_worksheet_layout(s) for s in wb_obj.worksheets}
+                header_meta = getattr(wb_obj, "_m365_header_metadata", None)
+                cached_mag_spec = resolve_workbook_magnitude(
+                    wb_obj, layouts=cached_layouts, header_metadata=header_meta
+                )
+            return cached_layouts
 
         for op in expanded_ops:
             ws = self._get_sheet(entry, self._extract_batch_sheet_name(op))
@@ -333,7 +363,10 @@ class ExcelFormatterMixin:
                     )
 
             if op.get("auto_color_financial_model"):
-                cells_formatted += self._auto_color_financial_sheet(ws)
+                lays = _ensure_layouts()
+                cells_formatted += self._auto_color_financial_sheet(
+                    ws, all_layouts=lays, mag_spec=cached_mag_spec
+                )
 
             combined_rules: List[Dict[str, Any]] = []
             if is_flat_range_op:
@@ -391,11 +424,13 @@ class ExcelFormatterMixin:
                 else bool(op.get("auto_color_financial_model") and raw_col_widths is None)
             )
             if should_auto_fit:
+                sh_lay = _ensure_layouts().get(ws.title)
                 fitted = self._compute_auto_fit_widths(
                     ws,
                     min_width=float(op.get("min_col_width", 12.0)),
                     max_width=float(op.get("max_col_width", 60.0)),
                     padding=float(op.get("col_padding", 5.0)),
+                    layout=sh_lay,
                 )
                 for col_letter, width in fitted.items():
                     ws.column_dimensions[col_letter].width = width
@@ -447,7 +482,7 @@ class ExcelFormatterMixin:
                 if fp == "":
                     ws.freeze_panes = None
                 elif fp.lower() == "auto":
-                    lay_fp = analyze_worksheet_layout(ws)
+                    lay_fp = (cached_layouts.get(ws.title) if cached_layouts is not None else None) or analyze_worksheet_layout(ws)
                     ws.freeze_panes = lay_fp.recommended_freeze_cell or "B2"
                 else:
                     ws.freeze_panes = validate_cell_ref(fp)
@@ -579,16 +614,16 @@ class ExcelFormatterMixin:
     def _expand_column_spec(col_spec: Union[str, int]) -> List[str]:
         """Expand 'A', 'B:G', or 1-based column index into uppercase column letters."""
         if isinstance(col_spec, int):
-            if col_spec < 1:
-                raise ValueError(f"Column index must be >= 1, got {col_spec}")
+            if col_spec < 1 or col_spec > 16384:
+                raise ValueError(f"Column index must be between 1 and 16384, got {col_spec}")
             return [get_column_letter(col_spec)]
         spec = str(col_spec).strip().upper().replace("$", "")
         if not spec:
             raise ValueError("Column specification cannot be empty")
         if spec.isdigit():
             idx = int(spec)
-            if idx < 1:
-                raise ValueError(f"Column index must be >= 1, got {idx}")
+            if idx < 1 or idx > 16384:
+                raise ValueError(f"Column index must be between 1 and 16384, got {idx}")
             return [get_column_letter(idx)]
         if ":" in spec:
             parts = spec.split(":", 1)
@@ -597,12 +632,15 @@ class ExcelFormatterMixin:
                 raise ValueError(f"Invalid column range: '{col_spec}' (expected e.g. 'B:G')")
             start_idx = column_index_from_string(start_s)
             end_idx = column_index_from_string(end_s)
+            if start_idx > 16384 or end_idx > 16384:
+                raise ValueError(f"Column range out of bounds (max XFD=16384): '{col_spec}'")
             if end_idx < start_idx:
                 start_idx, end_idx = end_idx, start_idx
             return [get_column_letter(i) for i in range(start_idx, end_idx + 1)]
         if spec.isalpha():
-            # Validate via column_index_from_string
-            column_index_from_string(spec)
+            col_i = column_index_from_string(spec)
+            if col_i > 16384:
+                raise ValueError(f"Column '{col_spec}' exceeds max Excel column XFD (16384)")
             return [spec]
         raise ValueError(f"Invalid column specification: '{col_spec}' (expected e.g. 'A' or 'B:G')")
 
@@ -610,21 +648,21 @@ class ExcelFormatterMixin:
     def _expand_row_spec(row_spec: Union[str, int]) -> List[int]:
         """Expand 1, '1', or '2:10' into 1-based row indices."""
         if isinstance(row_spec, int):
-            if row_spec < 1:
-                raise ValueError(f"Row index must be >= 1, got {row_spec}")
+            if row_spec < 1 or row_spec > 1048576:
+                raise ValueError(f"Row index must be between 1 and 1048576, got {row_spec}")
             return [row_spec]
         spec = str(row_spec).strip()
         if ":" in spec:
             start_s, end_s = spec.split(":", 1)
             start_r, end_r = int(start_s.strip()), int(end_s.strip())
-            if start_r < 1 or end_r < 1:
-                raise ValueError(f"Row indices must be >= 1: '{row_spec}'")
+            if start_r < 1 or end_r < 1 or start_r > 1048576 or end_r > 1048576:
+                raise ValueError(f"Row indices must be between 1 and 1048576: '{row_spec}'")
             if end_r < start_r:
                 start_r, end_r = end_r, start_r
             return list(range(start_r, end_r + 1))
         idx = int(spec)
-        if idx < 1:
-            raise ValueError(f"Row index must be >= 1, got {idx}")
+        if idx < 1 or idx > 1048576:
+            raise ValueError(f"Row index must be between 1 and 1048576, got {idx}")
         return [idx]
 
     @classmethod
@@ -633,14 +671,26 @@ class ExcelFormatterMixin:
         raw = str(cell_range).strip().upper().replace("$", "")
         if re.match(r"^[1-9][0-9]*:[1-9][0-9]*$", raw):
             r1, r2 = (int(x) for x in raw.split(":", 1))
+            if r1 > 1048576 or r2 > 1048576:
+                raise ValueError(f"Row range out of bounds (max 1048576): '{cell_range}'")
             if r2 < r1:
                 r1, r2 = r2, r1
-            max_col = max(ws.max_column or 1, 1)
+            cells_dict = getattr(ws, "_cells", None)
+            if isinstance(cells_dict, dict) and cells_dict:
+                pop_cols = [
+                    c for (_r, c), cobj in cells_dict.items()
+                    if cobj is not None and cobj.value is not None
+                ]
+                max_col = max(pop_cols) if pop_cols else min(max(ws.max_column or 1, 1), 50)
+            else:
+                max_col = max(ws.max_column or 1, 1)
             return 1, r1, max_col, r2, f"A{r1}:{get_column_letter(max_col)}{r2}"
         if re.match(r"^[A-Z]{1,3}:[A-Z]{1,3}$", raw):
             c1_s, c2_s = raw.split(":", 1)
             c1 = column_index_from_string(c1_s)
             c2 = column_index_from_string(c2_s)
+            if c1 > 16384 or c2 > 16384:
+                raise ValueError(f"Column range out of bounds (max XFD=16384): '{cell_range}'")
             if c2 < c1:
                 c1, c2 = c2, c1
             # Use sparse populated max_row to avoid formatting 1,048,576 empty ghost rows
@@ -669,10 +719,11 @@ class ExcelFormatterMixin:
         min_width: float = 10.0,
         max_width: float = 60.0,
         padding: float = 4.0,
+        layout: Optional[Any] = None,
     ) -> Dict[str, float]:
         """Estimate display width per populated column via sparse ws._cells (O(populated), ghost-row safe)."""
         widths: Dict[str, float] = {}
-        lay = analyze_worksheet_layout(ws)
+        lay = layout or analyze_worksheet_layout(ws)
         overflow_cells = lay.overflow_banner_cells
         best_by_col: Dict[int, float] = {}
 
@@ -797,7 +848,12 @@ class ExcelFormatterMixin:
             raise ValueError("Range specification cannot be empty")
         return [cls._resolve_format_bounds(ws, part) for part in parts]
 
-    def _auto_color_financial_sheet(self, ws) -> int:
+    def _auto_color_financial_sheet(
+        self,
+        ws,
+        all_layouts: Optional[Dict[str, Any]] = None,
+        mag_spec: Optional[Any] = None,
+    ) -> int:
         """Apply layout-agnostic institutional Wall Street styling across arbitrary multi-table sheets.
 
         Powered by IMP-003 (`analyze_worksheet_layout`) and IMP-001 (Option-A Smart Magnitude):
@@ -819,17 +875,19 @@ class ExcelFormatterMixin:
 
         wb = getattr(ws, "parent", None)
         header_meta = getattr(wb, "_m365_header_metadata", None) if wb is not None else None
-        all_layouts = (
-            {s.title: analyze_worksheet_layout(s) for s in wb.worksheets}
-            if wb is not None
-            else {ws.title: analyze_worksheet_layout(ws)}
-        )
-        layout = all_layouts[ws.title]
-        mag_spec = (
-            resolve_workbook_magnitude(wb, layouts=all_layouts, header_metadata=header_meta)
-            if wb is not None
-            else build_magnitude_spec(currency="USD", scale_name="exact", display_scaled=False)
-        )
+        if all_layouts is None:
+            all_layouts = (
+                {s.title: analyze_worksheet_layout(s) for s in wb.worksheets}
+                if wb is not None
+                else {ws.title: analyze_worksheet_layout(ws)}
+            )
+        layout = all_layouts.get(ws.title) or analyze_worksheet_layout(ws)
+        if mag_spec is None:
+            mag_spec = (
+                resolve_workbook_magnitude(wb, layouts=all_layouts, header_metadata=header_meta)
+                if wb is not None
+                else build_magnitude_spec(currency="USD", scale_name="exact", display_scaled=False)
+            )
 
         # Golden Safety Rule: Option-A trailing-comma scaling ($#,##0, / $#,##0,,) is applied ONLY
         # when the workbook/sheet visibly declares that magnitude in its institutional header block
@@ -947,6 +1005,7 @@ class ExcelFormatterMixin:
                         cell_obj.number_format = stmt_currency_fmt
 
         # 4. Style every DATA_TABLE independently at its own (min_row..max_row, min_col..max_col)
+        dv_cells = collect_data_validation_cells(ws)
         for blk in layout.blocks:
             if blk.kind != "DATA_TABLE":
                 continue
@@ -1058,6 +1117,17 @@ class ExcelFormatterMixin:
                             fmt_dict.update(tier_style)
                         self._apply_cell_formatting(cell_obj, fmt_dict)
                         colored += 1
+                    elif isinstance(val, str) and (
+                        (r, c) in dv_cells
+                        or (c == blk.value_start_col and (blk.is_assumptions_block or is_assumptions_sheet))
+                    ):
+                        fmt_dict = {"font_color": "0000FF"}
+                        if (r, c) in dv_cells and (not cell_obj.fill or cell_obj.fill.fill_type is None):
+                            fmt_dict.update({"bold": True, "bg_color": "#EEF4FF", "horizontal": "center"})
+                        elif tier_style is not None and (not cell_obj.fill or cell_obj.fill.fill_type is None):
+                            fmt_dict.update(tier_style)
+                        self._apply_cell_formatting(cell_obj, fmt_dict)
+                        colored += 1
 
                     # Apply smart number format ONLY if cell is still unformatted ('General' / empty)
                     cur_nf = (cell_obj.number_format or "").strip()
@@ -1071,7 +1141,7 @@ class ExcelFormatterMixin:
             ws.sheet_properties.pageSetUpPr.fitToPage = True
             ws.page_setup.fitToWidth = 1
             ws.page_setup.fitToHeight = 0
-        except Exception:
+        except (AttributeError, TypeError):
             pass
 
         return colored

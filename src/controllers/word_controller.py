@@ -8,10 +8,8 @@ live Word integration (PDF/RTF/TXT export & open-in-app) via AppleScriptBridge.
 
 import asyncio
 import atexit
-import os
 import re
-import sys
-import tempfile
+import shutil
 import time
 import uuid
 from pathlib import Path
@@ -24,9 +22,15 @@ from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.shared import Inches, Pt, RGBColor
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 from integrations.applescript_bridge import AppleScriptBridge
-from utils.config import open_office_template, resolve_template_path
+from utils.config import (
+    DEFAULT_CONFIG,
+    assert_safe_zip_size,
+    get_temp_root,
+    open_office_template,
+    resolve_template_path,
+)
+from utils.handle_store import HandleLockMixin
 from utils.logger import setup_logger
 from utils.validators import (
     assert_safe_write_path,
@@ -40,16 +44,17 @@ from utils.validators import (
 logger = setup_logger(__name__)
 
 
-class WordController:
+class WordController(HandleLockMixin):
     """Controller for Word file-level read-write operations with optional live Word hooks."""
 
-    def __init__(self, max_documents: int = 20):
-        self.applescript = AppleScriptBridge()
+    def __init__(self, max_documents: int = 20, applescript: Optional[AppleScriptBridge] = None):
+        self.applescript = applescript or AppleScriptBridge()
         self.active_documents: Dict[str, Dict[str, Any]] = {}
         self.max_documents = max_documents
-        self.temp_dir = Path(tempfile.gettempdir()) / "m365-mac-mcp" / "word"
+        self.temp_dir = get_temp_root() / "word"
         self.temp_dir.mkdir(parents=True, exist_ok=True)
         self._owned_temp_files: set[Path] = set()
+        self._init_handle_locks()
         atexit.register(self._cleanup_temp_files)
 
     def _cleanup_temp_files(self) -> None:
@@ -58,46 +63,41 @@ class WordController:
             try:
                 if path.exists():
                     path.unlink()
-            except Exception:
+            except OSError:
                 pass
             self._owned_temp_files.discard(path)
 
     def _evict_if_needed(self) -> None:
-        """Keep active document count bounded, preferring clean (non-dirty) documents first."""
-        while len(self.active_documents) >= self.max_documents:
-            evict_id = next(
-                (did for did, entry in self.active_documents.items() if not entry.get("dirty")),
-                None,
-            )
-            if evict_id is None:
-                evict_id = next(iter(self.active_documents))
-                logger.warning(
-                    f"Evicting dirty in-memory Word document {evict_id} because all {self.max_documents} slots have unsaved edits."
-                )
-            entry = self.active_documents.pop(evict_id)
+        """Keep active document count bounded; never silently destroy dirty unsaved documents."""
+        def _on_evict(evict_id: str, entry: Dict[str, Any]) -> None:
             temp_path = entry.get("temp_file")
             if temp_path and temp_path in self._owned_temp_files:
                 try:
                     if temp_path.exists():
                         temp_path.unlink()
-                except Exception:
+                except OSError:
                     pass
                 self._owned_temp_files.discard(temp_path)
             logger.info(f"Evicted in-memory Word document {evict_id} to stay within limit ({self.max_documents})")
 
+        self._evict_clean_handle(
+            store=self.active_documents,
+            max_items=self.max_documents,
+            plural_noun="Word documents",
+            save_hint="Call save_document or close_document before opening/creating another document.",
+            on_evict=_on_evict,
+        )
+
     def _resolve_document_id(self, document_id: Optional[str]) -> str:
         """Resolve an optional document_id (auto-selects when exactly 1 document is active)."""
-        if document_id and str(document_id).strip():
-            did = str(document_id).strip()
-            if did not in self.active_documents:
-                raise ValueError(f"Document '{did}' not found. Open or create a document first.")
-            return did
-        if len(self.active_documents) == 1:
-            return next(iter(self.active_documents))
-        if len(self.active_documents) == 0:
-            raise ValueError("No active Word document found. Call create_document or open_document first.")
-        raise ValueError(
-            f"Multiple Word documents are active ({len(self.active_documents)}). Pass document_id explicitly."
+        return self._resolve_optional_handle_id(
+            store=self.active_documents,
+            raw_id=document_id,
+            not_found_msg="Document '{hid}' not found. Open or create a document first.",
+            empty_msg="No active Word document found. Call create_document or open_document first.",
+            multi_msg_fn=lambda: (
+                f"Multiple Word documents are active ({len(self._visible_entries(self.active_documents))}). Pass document_id explicitly."
+            ),
         )
 
     def _get_entry(self, document_id: Optional[str]) -> Dict[str, Any]:
@@ -184,6 +184,7 @@ class WordController:
             "working_path": temp_file,
             "temp_file": temp_file,
             "dirty": False,
+            "session_id": self._current_session_id(),
         }
         logger.info(f"Created Word document '{title}' ({document_id})")
         return sanitize_for_json(metadata)
@@ -196,26 +197,75 @@ class WordController:
         temp_file: Optional[Path] = None
 
         if resolved.suffix.lower() == ".doc":
+            if not DEFAULT_CONFIG.get("enable_applescript", True):
+                raise RuntimeError(
+                    "Opening legacy '.doc' files requires Microsoft Word AppleScript automation, which is disabled "
+                    "(M365_MCP_ENABLE_APPLESCRIPT=false). Convert the file to '.docx' or enable AppleScript."
+                )
+            # Check if the user already has this .doc open in live Word so `save as` never hijacks
+            # an open Word window or ignores unsaved manual edits.
+            already_open_in_word = False
+            if await self.applescript.is_app_running(self.applescript.word_app):
+                for ldoc in await self.applescript.list_open_word_documents():
+                    if self.applescript._matches_open_word_doc(
+                        str(ldoc.get("name") or ""),
+                        str(ldoc.get("full_name") or ""),
+                        resolved,
+                    ):
+                        if not ldoc.get("saved", True):
+                            raise RuntimeError(
+                                f"File '{ldoc.get('name') or resolved.name}' is currently open in Microsoft Word "
+                                "with unsaved manual changes. Save in Word first (Cmd+S or word_live_save) before "
+                                "opening it via open_document."
+                            )
+                        already_open_in_word = True
+                        break
+
             # python-docx only reads OOXML (.docx); convert legacy .doc via live Word AppleScript
             converted = self.temp_dir / f"{document_id}_converted.docx"
-            open_res = await self.applescript.open_word_file(str(resolved), read_only=True, activate=False)
-            live_name = open_res["document_name"]
+            staged_doc: Optional[Path] = None
+            source_doc = resolved
+            if already_open_in_word:
+                staged_doc = self.temp_dir / f"{document_id}_source.doc"
+                await asyncio.to_thread(shutil.copy2, resolved, staged_doc)
+                source_doc = staged_doc
+
+            live_name = ""
+            was_already_open = False
             try:
+                open_res = await self.applescript.open_word_file(str(source_doc), read_only=True, activate=False)
+                live_name = open_res["document_name"]
+                was_already_open = bool(open_res.get("already_open"))
                 await self.applescript.save_word_document(
                     document_name=live_name,
                     file_path=str(converted),
                     file_format="docx",
                 )
             finally:
-                try:
-                    await self.applescript.close_word_document(document_name=live_name, save_changes="no")
-                except Exception:
-                    pass
+                if live_name and not was_already_open:
+                    try:
+                        await self.applescript.close_word_document(document_name=live_name, save_changes="no")
+                    except Exception as exc:
+                        logger.debug(f"Cleanup close_word_document skipped for '{live_name}': {exc}")
+                if staged_doc is not None and staged_doc.exists():
+                    try:
+                        staged_doc.unlink()
+                    except OSError:
+                        pass
             doc = await asyncio.to_thread(Document, str(converted))
             working_path = converted
             temp_file = converted
             self._owned_temp_files.add(converted)
+        elif resolved.suffix.lower() == ".dotx":
+            tpl_source = open_office_template(resolved)
+            doc = await asyncio.to_thread(Document, tpl_source)
+            staged_tpl = self.temp_dir / f"{document_id}_template.docx"
+            await asyncio.to_thread(doc.save, str(staged_tpl))
+            working_path = staged_tpl
+            temp_file = staged_tpl
+            self._owned_temp_files.add(staged_tpl)
         else:
+            assert_safe_zip_size(resolved)
             doc = await asyncio.to_thread(Document, str(resolved))
             working_path = resolved
 
@@ -225,7 +275,7 @@ class WordController:
             "title": title,
             "file_path": str(resolved),
             "source_path": str(resolved),
-            "is_temporary": resolved.suffix.lower() == ".doc",
+            "is_temporary": resolved.suffix.lower() in (".doc", ".dotx"),
             "paragraph_count": len(doc.paragraphs),
             "table_count": len(doc.tables),
             "opened_at": time.time(),
@@ -237,6 +287,7 @@ class WordController:
             "working_path": working_path,
             "temp_file": temp_file,
             "dirty": False,
+            "session_id": self._current_session_id(),
         }
         logger.info(f"Opened Word document '{resolved}' ({document_id})")
         return sanitize_for_json(metadata)
@@ -250,18 +301,23 @@ class WordController:
         document_id = self._resolve_document_id(document_id)
         entry = self._get_entry(document_id)
         saved_path = None
-        if save_before_close and not entry["metadata"].get("is_temporary", True):
-            await self._save_working_copy(entry, force=True)
-            entry["dirty"] = False
-            saved_path = str(entry["working_path"])
+        if save_before_close:
+            if entry["metadata"].get("is_temporary", True):
+                raise ValueError(
+                    "Cannot save_before_close on an unsaved temporary Word document; call save_document(file_path=...) first."
+                )
+            save_res = await self.save_document(document_id=document_id, format="docx")
+            saved_path = save_res.get("file_path") or str(entry["working_path"])
 
-        self.active_documents.pop(document_id, None)
+        async with self._get_handle_lock(document_id):
+            self.active_documents.pop(document_id, None)
+        self._drop_handle_locks(document_id)
         temp_file = entry.get("temp_file")
         if temp_file and temp_file in self._owned_temp_files:
             try:
                 if temp_file.exists():
                     temp_file.unlink()
-            except Exception:
+            except OSError:
                 pass
             self._owned_temp_files.discard(temp_file)
 
@@ -391,30 +447,33 @@ class WordController:
         """Add a heading to a document with optional explicit formatting."""
         document_id = self._resolve_document_id(document_id)
         entry = self._get_entry(document_id)
-        doc = entry["docx_object"]
-        clamped_level = max(0, min(9, int(level)))
+        async with self._get_handle_lock(document_id):
+            doc = entry["docx_object"]
+            clamped_level = max(0, min(9, int(level)))
 
-        heading = doc.add_heading(text, level=clamped_level)
-        if style:
-            try:
-                heading.style = style
-            except Exception as exc:
-                logger.warning(f"Could not apply heading style '{style}': {exc}")
+            heading = doc.add_heading(text, level=clamped_level)
+            if style:
+                try:
+                    heading.style = style
+                except Exception as exc:
+                    logger.warning(f"Could not apply heading style '{style}': {exc}")
 
-        if formatting:
-            self._apply_paragraph_formatting(heading, formatting)
+            if formatting:
+                self._apply_paragraph_formatting(heading, formatting)
 
-        entry["metadata"]["paragraph_count"] = len(doc.paragraphs)
-        await self._save_working_copy(entry)
+            entry["metadata"]["paragraph_count"] = len(doc.paragraphs)
+            await self._save_working_copy(entry)
+            para_idx = len(doc.paragraphs) - 1
+            style_name = heading.style.name if heading.style else style
 
         return {
             "status": "success",
             "document_id": document_id,
-            "paragraph_index": len(doc.paragraphs) - 1,
+            "paragraph_index": para_idx,
             "type": "heading",
             "text": text,
             "level": clamped_level,
-            "style": heading.style.name if heading.style else style,
+            "style": style_name,
         }
 
     async def add_paragraph(
@@ -427,28 +486,31 @@ class WordController:
         """Append a formatted paragraph to a document."""
         document_id = self._resolve_document_id(document_id)
         entry = self._get_entry(document_id)
-        doc = entry["docx_object"]
+        async with self._get_handle_lock(document_id):
+            doc = entry["docx_object"]
 
-        paragraph = doc.add_paragraph(text)
-        if style:
-            try:
-                paragraph.style = style
-            except Exception as exc:
-                logger.warning(f"Could not apply paragraph style '{style}': {exc}")
+            paragraph = doc.add_paragraph(text)
+            if style:
+                try:
+                    paragraph.style = style
+                except Exception as exc:
+                    logger.warning(f"Could not apply paragraph style '{style}': {exc}")
 
-        if formatting:
-            self._apply_paragraph_formatting(paragraph, formatting)
+            if formatting:
+                self._apply_paragraph_formatting(paragraph, formatting)
 
-        entry["metadata"]["paragraph_count"] = len(doc.paragraphs)
-        await self._save_working_copy(entry)
+            entry["metadata"]["paragraph_count"] = len(doc.paragraphs)
+            await self._save_working_copy(entry)
+            para_idx = len(doc.paragraphs) - 1
+            style_name = paragraph.style.name if paragraph.style else style
 
         return {
             "status": "success",
             "document_id": document_id,
-            "paragraph_index": len(doc.paragraphs) - 1,
+            "paragraph_index": para_idx,
             "type": "paragraph",
             "text": text,
-            "style": paragraph.style.name if paragraph.style else style,
+            "style": style_name,
         }
 
     async def insert_paragraph(
@@ -462,33 +524,35 @@ class WordController:
         """Insert a paragraph before the given 0-based paragraph index (or at end)."""
         document_id = self._resolve_document_id(document_id)
         entry = self._get_entry(document_id)
-        doc = entry["docx_object"]
+        async with self._get_handle_lock(document_id):
+            doc = entry["docx_object"]
 
-        if index < 0 or index >= len(doc.paragraphs):
-            paragraph = doc.add_paragraph(text)
-            inserted_index = len(doc.paragraphs) - 1
-        else:
-            paragraph = doc.paragraphs[index].insert_paragraph_before(text)
-            inserted_index = index
+            if index < 0 or index >= len(doc.paragraphs):
+                paragraph = doc.add_paragraph(text)
+                inserted_index = len(doc.paragraphs) - 1
+            else:
+                paragraph = doc.paragraphs[index].insert_paragraph_before(text)
+                inserted_index = index
 
-        if style:
-            try:
-                paragraph.style = style
-            except Exception as exc:
-                logger.warning(f"Could not apply style '{style}': {exc}")
+            if style:
+                try:
+                    paragraph.style = style
+                except Exception as exc:
+                    logger.warning(f"Could not apply style '{style}': {exc}")
 
-        if formatting:
-            self._apply_paragraph_formatting(paragraph, formatting)
+            if formatting:
+                self._apply_paragraph_formatting(paragraph, formatting)
 
-        entry["metadata"]["paragraph_count"] = len(doc.paragraphs)
-        await self._save_working_copy(entry)
+            entry["metadata"]["paragraph_count"] = len(doc.paragraphs)
+            await self._save_working_copy(entry)
+            style_name = paragraph.style.name if paragraph.style else style
 
         return {
             "status": "success",
             "document_id": document_id,
             "paragraph_index": inserted_index,
             "text": text,
-            "style": paragraph.style.name if paragraph.style else style,
+            "style": style_name,
         }
 
     async def replace_text(
@@ -504,26 +568,26 @@ class WordController:
             raise ValueError("find_text cannot be empty")
         document_id = self._resolve_document_id(document_id)
         entry = self._get_entry(document_id)
-        doc = entry["docx_object"]
 
         flags = 0 if match_case else re.IGNORECASE
         pattern = re.compile(re.escape(find_text), flags)
-        replacements = 0
+
+        def _literal_repl(_match: re.Match) -> str:
+            return replace_text
 
         def _replace_in_paragraph(para) -> int:
-            nonlocal pattern
             count = 0
             # Fast path: replace within individual runs to preserve run-level formatting
             run_hits = False
             for run in para.runs:
                 if run.text and pattern.search(run.text):
-                    new_txt, n = pattern.subn(replace_text, run.text)
+                    new_txt, n = pattern.subn(_literal_repl, run.text)
                     run.text = new_txt
                     count += n
                     run_hits = True
             # Fallback: text spans multiple runs
             if not run_hits and para.text and pattern.search(para.text):
-                new_txt, n = pattern.subn(replace_text, para.text)
+                new_txt, n = pattern.subn(_literal_repl, para.text)
                 if para.runs:
                     para.runs[0].text = new_txt
                     for r in para.runs[1:]:
@@ -533,18 +597,25 @@ class WordController:
                 count += n
             return count
 
-        for para in doc.paragraphs:
-            replacements += _replace_in_paragraph(para)
+        async with self._get_handle_lock(document_id):
+            doc = entry["docx_object"]
+            replacements = 0
+            for para in doc.paragraphs:
+                replacements += _replace_in_paragraph(para)
 
-        if include_tables:
-            for table in doc.tables:
-                for row in table.rows:
-                    for cell in row.cells:
-                        for para in cell.paragraphs:
-                            replacements += _replace_in_paragraph(para)
+            if include_tables:
+                for table in doc.tables:
+                    seen_tc: set[Any] = set()
+                    for row in table.rows:
+                        for cell in row.cells:
+                            if cell._tc in seen_tc:
+                                continue
+                            seen_tc.add(cell._tc)
+                            for para in cell.paragraphs:
+                                replacements += _replace_in_paragraph(para)
 
-        if replacements > 0:
-            await self._save_working_copy(entry)
+            if replacements > 0:
+                await self._save_working_copy(entry)
 
         return {
             "status": "success",
@@ -558,27 +629,29 @@ class WordController:
         """Delete a paragraph by its 0-based index."""
         document_id = self._resolve_document_id(document_id)
         entry = self._get_entry(document_id)
-        doc = entry["docx_object"]
+        async with self._get_handle_lock(document_id):
+            doc = entry["docx_object"]
 
-        if index < 0 or index >= len(doc.paragraphs):
-            raise IndexError(
-                f"Paragraph index {index} out of range (0..{len(doc.paragraphs) - 1})"
-            )
+            if index < 0 or index >= len(doc.paragraphs):
+                raise IndexError(
+                    f"Paragraph index {index} out of range (0..{len(doc.paragraphs) - 1})"
+                )
 
-        para = doc.paragraphs[index]
-        deleted_text = para.text
-        p_elem = para._element
-        p_elem.getparent().remove(p_elem)
+            para = doc.paragraphs[index]
+            deleted_text = para.text
+            p_elem = para._element
+            p_elem.getparent().remove(p_elem)
 
-        entry["metadata"]["paragraph_count"] = len(doc.paragraphs)
-        await self._save_working_copy(entry)
+            remaining = len(doc.paragraphs)
+            entry["metadata"]["paragraph_count"] = remaining
+            await self._save_working_copy(entry)
 
         return {
             "status": "success",
             "document_id": document_id,
             "deleted_index": index,
             "deleted_text": deleted_text,
-            "remaining_paragraphs": len(doc.paragraphs),
+            "remaining_paragraphs": remaining,
         }
 
     async def format_paragraph(
@@ -591,29 +664,32 @@ class WordController:
         """Apply explicit style and formatting to an existing paragraph by 0-based index."""
         document_id = self._resolve_document_id(document_id)
         entry = self._get_entry(document_id)
-        doc = entry["docx_object"]
+        async with self._get_handle_lock(document_id):
+            doc = entry["docx_object"]
 
-        if index < 0 or index >= len(doc.paragraphs):
-            raise IndexError(
-                f"Paragraph index {index} out of range (0..{len(doc.paragraphs) - 1})"
-            )
+            if index < 0 or index >= len(doc.paragraphs):
+                raise IndexError(
+                    f"Paragraph index {index} out of range (0..{len(doc.paragraphs) - 1})"
+                )
 
-        para = doc.paragraphs[index]
-        if style:
-            try:
-                para.style = style
-            except Exception as exc:
-                logger.warning(f"Could not apply style '{style}': {exc}")
+            para = doc.paragraphs[index]
+            if style:
+                try:
+                    para.style = style
+                except Exception as exc:
+                    logger.warning(f"Could not apply style '{style}': {exc}")
 
-        if formatting:
-            self._apply_paragraph_formatting(para, formatting)
+            if formatting:
+                self._apply_paragraph_formatting(para, formatting)
 
-        await self._save_working_copy(entry)
+            await self._save_working_copy(entry)
+            style_name = para.style.name if para.style else style
+
         return {
             "status": "success",
             "document_id": document_id,
             "paragraph_index": index,
-            "style": para.style.name if para.style else style,
+            "style": style_name,
         }
 
     async def add_list(
@@ -628,20 +704,21 @@ class WordController:
         items = items or []
         document_id = self._resolve_document_id(document_id)
         entry = self._get_entry(document_id)
-        doc = entry["docx_object"]
+        async with self._get_handle_lock(document_id):
+            doc = entry["docx_object"]
 
-        target_style = style or ("List Number" if list_type == "number" else "List Bullet")
-        for item in items:
-            try:
-                para = doc.add_paragraph(str(item), style=target_style)
-            except Exception:
-                prefix = "• " if list_type != "number" else ""
-                para = doc.add_paragraph(f"{prefix}{item}")
-            if formatting:
-                self._apply_paragraph_formatting(para, formatting)
+            target_style = style or ("List Number" if list_type == "number" else "List Bullet")
+            for item in items:
+                try:
+                    para = doc.add_paragraph(str(item), style=target_style)
+                except Exception:
+                    prefix = "• " if list_type != "number" else ""
+                    para = doc.add_paragraph(f"{prefix}{item}")
+                if formatting:
+                    self._apply_paragraph_formatting(para, formatting)
 
-        entry["metadata"]["paragraph_count"] = len(doc.paragraphs)
-        await self._save_working_copy(entry)
+            entry["metadata"]["paragraph_count"] = len(doc.paragraphs)
+            await self._save_working_copy(entry)
 
         return {
             "status": "success",
@@ -679,54 +756,56 @@ class WordController:
 
         document_id = self._resolve_document_id(document_id)
         entry = self._get_entry(document_id)
-        doc = entry["docx_object"]
+        async with self._get_handle_lock(document_id):
+            doc = entry["docx_object"]
 
-        table = doc.add_table(rows=rows, cols=columns)
-        if style:
-            try:
-                table.style = style
-            except Exception as exc:
-                logger.warning(f"Could not apply table style '{style}': {exc}")
+            table = doc.add_table(rows=rows, cols=columns)
+            if style:
+                try:
+                    table.style = style
+                except Exception as exc:
+                    logger.warning(f"Could not apply table style '{style}': {exc}")
 
-        if data:
-            for r_idx, row_data in enumerate(data[:rows]):
-                for c_idx, cell_val in enumerate(row_data[:columns]):
-                    table.cell(r_idx, c_idx).text = "" if cell_val is None else str(cell_val)
+            if data:
+                for r_idx, row_data in enumerate(data[:rows]):
+                    for c_idx, cell_val in enumerate(row_data[:columns]):
+                        table.cell(r_idx, c_idx).text = "" if cell_val is None else str(cell_val)
 
-        if any(
-            x is not None and x is not False
-            for x in (
-                column_widths,
-                header_formatting,
-                body_formatting,
-                alternating_row_color,
-                borders,
-                cell_padding,
-                repeat_header,
-                table_alignment,
-                column_alignments,
-            )
-        ):
-            self._apply_table_styling(
-                table,
-                column_widths=column_widths,
-                header_formatting=header_formatting,
-                body_formatting=body_formatting,
-                alternating_row_color=alternating_row_color,
-                borders=borders,
-                cell_padding=cell_padding,
-                repeat_header=repeat_header,
-                table_alignment=table_alignment,
-                column_alignments=column_alignments,
-            )
+            if any(
+                x is not None and x is not False
+                for x in (
+                    column_widths,
+                    header_formatting,
+                    body_formatting,
+                    alternating_row_color,
+                    borders,
+                    cell_padding,
+                    repeat_header,
+                    table_alignment,
+                    column_alignments,
+                )
+            ):
+                self._apply_table_styling(
+                    table,
+                    column_widths=column_widths,
+                    header_formatting=header_formatting,
+                    body_formatting=body_formatting,
+                    alternating_row_color=alternating_row_color,
+                    borders=borders,
+                    cell_padding=cell_padding,
+                    repeat_header=repeat_header,
+                    table_alignment=table_alignment,
+                    column_alignments=column_alignments,
+                )
 
-        entry["metadata"]["table_count"] = len(doc.tables)
-        await self._save_working_copy(entry)
+            entry["metadata"]["table_count"] = len(doc.tables)
+            await self._save_working_copy(entry)
+            table_idx = len(doc.tables) - 1
 
         return {
             "status": "success",
             "document_id": document_id,
-            "table_index": len(doc.tables) - 1,
+            "table_index": table_idx,
             "rows": rows,
             "columns": columns,
             "has_data": bool(data),
@@ -751,38 +830,42 @@ class WordController:
         """Apply explicit styling, shading, borders, padding, and column widths to an existing table."""
         document_id = self._resolve_document_id(document_id)
         entry = self._get_entry(document_id)
-        doc = entry["docx_object"]
+        async with self._get_handle_lock(document_id):
+            doc = entry["docx_object"]
 
-        if table_index < 0 or table_index >= len(doc.tables):
-            raise IndexError(f"table_index {table_index} out of range (0..{len(doc.tables) - 1})")
-        table = doc.tables[table_index]
+            if table_index < 0 or table_index >= len(doc.tables):
+                raise IndexError(f"table_index {table_index} out of range (0..{len(doc.tables) - 1})")
+            table = doc.tables[table_index]
 
-        if style:
-            try:
-                table.style = style
-            except Exception as exc:
-                logger.warning(f"Could not apply table style '{style}': {exc}")
+            if style:
+                try:
+                    table.style = style
+                except Exception as exc:
+                    logger.warning(f"Could not apply table style '{style}': {exc}")
 
-        self._apply_table_styling(
-            table,
-            column_widths=column_widths,
-            header_formatting=header_formatting,
-            body_formatting=body_formatting,
-            alternating_row_color=alternating_row_color,
-            borders=borders,
-            cell_padding=cell_padding,
-            repeat_header=repeat_header,
-            table_alignment=table_alignment,
-            column_alignments=column_alignments,
-        )
+            self._apply_table_styling(
+                table,
+                column_widths=column_widths,
+                header_formatting=header_formatting,
+                body_formatting=body_formatting,
+                alternating_row_color=alternating_row_color,
+                borders=borders,
+                cell_padding=cell_padding,
+                repeat_header=repeat_header,
+                table_alignment=table_alignment,
+                column_alignments=column_alignments,
+            )
 
-        await self._save_working_copy(entry)
+            await self._save_working_copy(entry)
+            n_rows = len(table.rows)
+            n_cols = len(table.columns)
+
         return {
             "status": "success",
             "document_id": document_id,
             "table_index": table_index,
-            "rows": len(table.rows),
-            "columns": len(table.columns),
+            "rows": n_rows,
+            "columns": n_cols,
         }
 
     async def update_table_cell(
@@ -797,21 +880,22 @@ class WordController:
         """Update the text (and optional formatting) of a specific table cell (0-based indices)."""
         document_id = self._resolve_document_id(document_id)
         entry = self._get_entry(document_id)
-        doc = entry["docx_object"]
+        async with self._get_handle_lock(document_id):
+            doc = entry["docx_object"]
 
-        if table_index < 0 or table_index >= len(doc.tables):
-            raise IndexError(f"table_index {table_index} out of range (0..{len(doc.tables) - 1})")
-        table = doc.tables[table_index]
-        if row < 0 or row >= len(table.rows):
-            raise IndexError(f"row {row} out of range (0..{len(table.rows) - 1})")
-        if column < 0 or column >= len(table.columns):
-            raise IndexError(f"column {column} out of range (0..{len(table.columns) - 1})")
+            if table_index < 0 or table_index >= len(doc.tables):
+                raise IndexError(f"table_index {table_index} out of range (0..{len(doc.tables) - 1})")
+            table = doc.tables[table_index]
+            if row < 0 or row >= len(table.rows):
+                raise IndexError(f"row {row} out of range (0..{len(table.rows) - 1})")
+            if column < 0 or column >= len(table.columns):
+                raise IndexError(f"column {column} out of range (0..{len(table.columns) - 1})")
 
-        cell = table.cell(row, column)
-        cell.text = "" if text is None else str(text)
-        if formatting:
-            self._apply_cell_formatting(cell, formatting)
-        await self._save_working_copy(entry)
+            cell = table.cell(row, column)
+            cell.text = "" if text is None else str(text)
+            if formatting:
+                self._apply_cell_formatting(cell, formatting)
+            await self._save_working_copy(entry)
 
         return {
             "status": "success",
@@ -833,26 +917,28 @@ class WordController:
         """Update document core metadata properties."""
         document_id = self._resolve_document_id(document_id)
         entry = self._get_entry(document_id)
-        cp = entry["docx_object"].core_properties
-        if title is not None:
-            cp.title = title
-            entry["metadata"]["title"] = title
-        if author is not None:
-            cp.author = author
-        if subject is not None:
-            cp.subject = subject
-        if comments is not None:
-            cp.comments = comments
-        await self._save_working_copy(entry)
-        return {
-            "status": "success",
-            "document_id": document_id,
-            "properties": {
+        async with self._get_handle_lock(document_id):
+            cp = entry["docx_object"].core_properties
+            if title is not None:
+                cp.title = title
+                entry["metadata"]["title"] = title
+            if author is not None:
+                cp.author = author
+            if subject is not None:
+                cp.subject = subject
+            if comments is not None:
+                cp.comments = comments
+            await self._save_working_copy(entry)
+            props_out = {
                 "title": cp.title or "",
                 "author": cp.author or "",
                 "subject": cp.subject or "",
                 "comments": cp.comments or "",
-            },
+            }
+        return {
+            "status": "success",
+            "document_id": document_id,
+            "properties": props_out,
         }
 
     # ------------------------------------------------------------------
@@ -885,11 +971,34 @@ class WordController:
         save_path.parent.mkdir(parents=True, exist_ok=True)
 
         if fmt == "docx":
-            await asyncio.to_thread(atomic_save_via_temp, doc.save, save_path)
-            entry["working_path"] = save_path
-            entry["metadata"]["file_path"] = str(save_path)
-            entry["metadata"]["is_temporary"] = False
-            entry["dirty"] = False
+            if DEFAULT_CONFIG.get("enable_applescript", True):
+                try:
+                    if await self.applescript.is_app_running(self.applescript.word_app):
+                        for ldoc in await self.applescript.list_open_word_documents():
+                            if self.applescript._matches_open_word_doc(
+                                str(ldoc.get("name") or ""),
+                                str(ldoc.get("full_name") or ""),
+                                save_path,
+                            ) and not ldoc.get("saved", True):
+                                raise RuntimeError(
+                                    f"File '{ldoc.get('name') or save_path.name}' is currently open in Microsoft Word "
+                                    "with unsaved manual changes. Save in Word first (Cmd+S or word_live_save) before "
+                                    "running save_document so your unsaved edits are not lost."
+                                )
+                except (TimeoutError, PermissionError):
+                    raise
+                except RuntimeError as exc:
+                    if "unsaved manual changes" in str(exc).lower():
+                        raise
+                    logger.warning(f"Could not verify live Word open state before save_document: {exc}")
+                except Exception as exc:
+                    logger.warning(f"Could not verify live Word open state before save_document: {exc}")
+            async with self._get_handle_lock(document_id):
+                await asyncio.to_thread(atomic_save_via_temp, doc.save, save_path)
+                entry["working_path"] = save_path
+                entry["metadata"]["file_path"] = str(save_path)
+                entry["metadata"]["is_temporary"] = False
+                entry["dirty"] = False
             logger.info(f"Saved Word document to {save_path}")
             out: Dict[str, Any] = {
                 "status": "success",
@@ -905,39 +1014,58 @@ class WordController:
             return out
 
         if fmt in ("pdf", "rtf", "txt", "doc"):
-            # Persist current docx first, then export cleanly via live Microsoft Word AppleScript.
-            # NOTE: Microsoft Word 16.x rejects `save as` on read_only=True documents.
-            await self._save_working_copy(entry, force=True)
+            if not DEFAULT_CONFIG.get("enable_applescript", True):
+                raise RuntimeError(
+                    f"Exporting to '{fmt}' requires Microsoft Word AppleScript automation, which is disabled "
+                    "(M365_MCP_ENABLE_APPLESCRIPT=false). Save as 'docx', or enable AppleScript."
+                )
+            # Stage in-memory edits to a temporary .docx (never clobbering entry['working_path'] or bypassing write fences)
             export_staging: Optional[Path] = None
             source_for_export = Path(entry["working_path"])
             in_trusted_project = is_within_trusted_project_dir(save_path)
-            if in_trusted_project and not is_within_trusted_project_dir(source_for_export):
-                # Stage hidden copy inside the trusted Project Working Folder so LaunchServices
-                # avoids triggering a macOS Grant Access dialog on a /var/folders temp file.
-                export_staging = save_path.parent / f".m365_export_stage_{uuid.uuid4()}.docx"
-                await asyncio.to_thread(doc.save, str(export_staging))
-                source_for_export = export_staging
-            open_res = await self.applescript.open_word_file(
-                str(source_for_export), read_only=False, activate=False
+            needs_staging = (
+                entry.get("dirty")
+                or entry["metadata"].get("is_temporary", True)
+                or not source_for_export.exists()
+                or (in_trusted_project and not is_within_trusted_project_dir(source_for_export))
             )
-            live_name = open_res["document_name"]
+            live_name = ""
+            was_already_open = True
             try:
+                if needs_staging:
+                    stage_dir = save_path.parent if in_trusted_project else self.temp_dir
+                    stage_prefix = ".m365_export_stage_" if in_trusted_project else "export_stage_"
+                    export_staging = stage_dir / f"{stage_prefix}{uuid.uuid4()}.docx"
+                    async with self._get_handle_lock(document_id):
+                        await asyncio.to_thread(doc.save, str(export_staging))
+                    source_for_export = export_staging
+                open_res = await self.applescript.open_word_file(
+                    str(source_for_export), read_only=False, activate=False
+                )
+                live_name = open_res["document_name"]
+                was_already_open = bool(open_res.get("already_open"))
+                if was_already_open and not open_res.get("saved", True):
+                    raise RuntimeError(
+                        f"File '{live_name}' is currently open in Microsoft Word with unsaved manual changes. "
+                        "Save in Word first (Cmd+S or word_live_save) before exporting."
+                    )
                 await self.applescript.save_word_document(
                     document_name=live_name,
                     file_path=str(save_path),
                     file_format=fmt,
                 )
             finally:
-                try:
-                    await self.applescript.close_word_document(
-                        document_name=live_name, save_changes="no"
-                    )
-                except Exception:
-                    pass
+                if not was_already_open and live_name:
+                    try:
+                        await self.applescript.close_word_document(
+                            document_name=live_name, save_changes="no"
+                        )
+                    except Exception as exc:
+                        logger.debug(f"Cleanup close_word_document skipped for '{live_name}': {exc}")
                 if export_staging and export_staging.exists():
                     try:
                         export_staging.unlink()
-                    except Exception:
+                    except OSError:
                         pass
             return {
                 "status": "success",
@@ -1232,10 +1360,8 @@ class WordController:
             if rgb_color is not None:
                 run.font.color.rgb = rgb_color
 
-    async def get_document_info(self, document_id: Optional[str] = None) -> Dict[str, Any]:
-        document_id = self._resolve_document_id(document_id)
-        entry = self._get_entry(document_id)
-        return sanitize_for_json(entry["metadata"])
-
     async def list_documents(self) -> List[Dict[str, Any]]:
-        return [sanitize_for_json(data["metadata"]) for data in self.active_documents.values()]
+        return [
+            sanitize_for_json(data["metadata"])
+            for data in self._visible_entries(self.active_documents).values()
+        ]

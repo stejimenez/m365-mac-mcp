@@ -367,6 +367,10 @@ async def test_excel_and_word_live_save_applescript_syntax(monkeypatch, tmp_path
 
     async def fake_execute(script: str, args=None, timeout=None) -> str:
         recorded.append({"script": script, "args": list(args or []), "timeout": timeout})
+        if "wbName & us & wbPath & us & wbFull" in script:
+            return f"TestDoc.xlsx\x1f{tmp_path}\x1f{tmp_path / 'TestDoc.xlsx'}"
+        if "docName & us & docPath & us & docFull" in script:
+            return f"TestDoc.docx\x1f{tmp_path}\x1f{tmp_path / 'TestDoc.docx'}"
         return "TestDoc"
 
     monkeypatch.setattr(server.applescript, "execute_applescript", fake_execute)
@@ -829,7 +833,8 @@ async def test_mcp_server_compact_profile_reduces_tools():
         "word_live_save",
     ):
         assert core in names
-    assert "create_presentation" not in names
+    assert {"create_presentation", "batch_add_slides", "save_presentation"} <= names
+    assert "add_slide" not in names
 
     # Verify composable app profiles: excel,compact (25), word,powerpoint (33), invalid fallback, and legacy shim + OFFICE_MCP_PROFILE fallback
     for prof, must_have, must_not_have in (
@@ -4140,6 +4145,48 @@ def test_mcp_sdk_v2_connection_scoped_session_key():
     assert srv._M365MCPServer._extract_session_key(FakeCtx(s_v1)) == f"mcp_session_{id(s_v1)}"
     assert srv._M365MCPServer._extract_session_key(FakeCtx(None)) is None
 
+    # Modern MCP 2026-07-28+ duplex loop (e.g. Antigravity): fresh Connection.from_envelope per request
+    # sharing one persistent NotifyOnlyOutbound(dispatcher) per client connection.
+    from mcp.server.connection import Connection, NotifyOnlyOutbound
+
+    class FakeDispatcher:
+        pass
+
+    disp_a = FakeDispatcher()
+    disp_b = FakeDispatcher()
+    out_a = NotifyOnlyOutbound(disp_a)  # type: ignore[arg-type]
+    out_b = NotifyOnlyOutbound(disp_b)  # type: ignore[arg-type]
+
+    req1_conn_a = Connection.from_envelope("2026-07-28", None, None, outbound=out_a)
+    req2_conn_a = Connection.from_envelope("2026-07-28", None, None, outbound=out_a)
+    req1_conn_b = Connection.from_envelope("2026-07-28", None, None, outbound=out_b)
+    assert req1_conn_a is not req2_conn_a
+
+    km1 = srv._M365MCPServer._extract_session_key(FakeCtx(FakeSessionV2(req1_conn_a)))
+    km2 = srv._M365MCPServer._extract_session_key(FakeCtx(FakeSessionV2(req2_conn_a)))
+    km3 = srv._M365MCPServer._extract_session_key(FakeCtx(FakeSessionV2(req1_conn_b)))
+    assert km1 == f"mcp_session_{id(disp_a)}"
+    assert km1 == km2, "Modern 2026-07-28 requests on the same stdio pipe must share one session key"
+    assert km1 != km3, "Distinct modern 2026-07-28 pipes must remain isolated"
+
+    # Stateless single-exchange Connection.from_envelope (default _NO_CHANNEL) shares stable stateless key
+    stateless_1 = Connection.from_envelope("2026-07-28", None, None)
+    stateless_2 = Connection.from_envelope("2026-07-28", None, None)
+    assert (
+        srv._M365MCPServer._extract_session_key(FakeCtx(FakeSessionV2(stateless_1)))
+        == srv._M365MCPServer._extract_session_key(FakeCtx(FakeSessionV2(stateless_2)))
+        == "mcp_session_stateless"
+    )
+
+    # Explicit stateful transport session_id (Streamable HTTP) takes top precedence
+    http_conn_1 = Connection.for_loop(out_a, session_id="http-sess-42")
+    http_conn_2 = Connection.for_loop(out_b, session_id="http-sess-42")
+    assert (
+        srv._M365MCPServer._extract_session_key(FakeCtx(FakeSessionV2(http_conn_1)))
+        == srv._M365MCPServer._extract_session_key(FakeCtx(FakeSessionV2(http_conn_2)))
+        == "mcp_session_http-sess-42"
+    )
+
 
 @pytest.mark.asyncio
 async def test_phase1_formula_and_linter_guards(tmp_path):
@@ -4302,6 +4349,825 @@ async def test_imp010_mandatory_playbook_and_workbook_progress():
     assert prog["Project Cash Flows"] == "empty"
     assert prog["Sensitivity & Charts"] == "empty"
     await server.close_workbook(wid)
+
+
+@pytest.mark.asyncio
+async def test_multisheet_batch_sheet_name_guards():
+    """Verify multi-sheet sheet_name guards reject missing sheet_name atomically while preserving workbook-wide format & fill_formulas."""
+    ec = ExcelController()
+    wb = await ec.create_workbook(title="GuardTest", sheet_names=["Summary", "Inputs"])
+    wid = wb["workbook_id"]
+    wb_obj = ec.active_workbooks[wid]["workbook_object"]
+
+    # 1. batch_write_ranges: missing sheet_name on op #1 must reject atomically BEFORE op #0 mutates Summary!A1
+    with pytest.raises(ValueError, match="missing 'sheet_name'"):
+        await ec.batch_write_ranges(
+            wid,
+            operations=[
+                {"sheet_name": "Summary", "range": "A1", "data": [["ShouldNotWrite"]]},
+                {"range": "B2", "data": [[999]]},
+            ],
+        )
+    assert wb_obj["Summary"]["A1"].value is None
+
+    # 2. batch_write_ranges: fill_formulas with inner sheet_name and Sheet!Range prefixes succeed
+    res = await ec.batch_write_ranges(
+        wid,
+        operations=[
+            {"range": "Inputs!A1:B2", "data": [["Metric", "Val"], ["Rev", 100]]},
+            {
+                "fill_formulas": [
+                    {"sheet_name": "Summary", "range": "B2:C2", "formula": "=Inputs!B2*2"},
+                ]
+            },
+        ],
+    )
+    assert res["operations_completed"] == 2
+    assert wb_obj["Summary"]["B2"].value == "=Inputs!B2*2"
+
+    # 3. batch_format_workbook: workbook-wide flags succeed across all tabs without sheet_name
+    fmt_ok = await ec.batch_format_workbook(
+        wid,
+        operations=[{"auto_color_financial_model": True, "auto_fit_columns": True, "freeze_panes": "auto"}],
+    )
+    assert fmt_ok["sheets_formatted"] == 2
+    assert len(fmt_ok["sheets"]) == 2
+
+    # 4. batch_format_workbook: range-specific or style-only op without sheet_name rejects cleanly
+    with pytest.raises(ValueError, match="sheet_name"):
+        await ec.batch_format_workbook(wid, operations=[{"range": "A1:B2", "bold": True}])
+    with pytest.raises(ValueError, match="sheet_name"):
+        await ec.batch_format_workbook(wid, operations=[{"bold": True}])
+
+    await ec.close_workbook(wid)
+
+
+@pytest.mark.asyncio
+async def test_audit_fixes_excel_magnitude_stale_cache_tables_templates_and_bounds(tmp_path):
+    """Regression suite for audit items #1, #5, #7, #8, #9, #12, #13, #16, #20 & smaller Excel/validator fixes."""
+    import zipfile
+    from openpyxl import load_workbook
+    from utils.config import open_office_template
+    from utils.sheet_layout import parse_magnitude_from_text
+    from utils.validators import (
+        has_invalid_excel_formula_quotes,
+        sanitize_excel_formula_quotes,
+        validate_cell_ref,
+        validate_range_ref,
+    )
+
+    # #1: 'Summary' / 'Commercial' / 'Subnational' never trigger millions/billions; reopened Smart Magnitude Auto stays 'auto'
+    assert parse_magnitude_from_text("Executive Summary (USD)") is None
+    assert parse_magnitude_from_text("Commercial Plan ($)") is None
+    assert parse_magnitude_from_text("Subnational Budget ($)") is None
+    assert parse_magnitude_from_text("In USD $ (Smart Magnitude — Auto)") == ("USD", "auto")
+    assert parse_magnitude_from_text("Figures in USD MM") == ("USD", "millions")
+
+    ec = ExcelController()
+    wb_sum = await ec.create_workbook(title="SummaryCheck", sheet_names=["P&L"])
+    wid_s = wb_sum["workbook_id"]
+    await ec.batch_write_ranges(
+        wid_s,
+        operations=[{
+            "sheet_name": "P&L",
+            "range": "A1:C5",
+            "data": [
+                ["Executive Summary (USD)", None, None],
+                [None, None, None],
+                ["Line Item", "2025", "2026"],
+                ["Revenue", 50000, 60000],
+                ["ebitda_margin", 0.25, 0.28],
+            ],
+        }],
+    )
+    await ec.batch_format_workbook(wid_s, operations=[{"auto_color_financial_model": True}])
+    assert ",," not in ec.active_workbooks[wid_s]["workbook_object"]["P&L"]["B4"].number_format
+    await ec.close_workbook(wid_s)
+
+    # #13: Out-of-bounds OOXML coordinates rejected
+    for bad_ref in ("ZZZ1", "XFE1", "A1048577"):
+        with pytest.raises(ValueError):
+            validate_cell_ref(bad_ref)
+        with pytest.raises(ValueError):
+            validate_range_ref(f"A1:{bad_ref}")
+    with pytest.raises(ValueError):
+        ec._expand_column_spec(16385)
+    with pytest.raises(ValueError):
+        ec._expand_row_spec("1:1048577")
+
+    # Quote sanitizer: inner \" inside "..." becomes Excel "", standalone \"...\" becomes "...", broken inner quotes flagged
+    assert sanitize_excel_formula_quotes('=IF(A1>0, "Say \\"Hi\\"", "No")') == '=IF(A1>0, "Say ""Hi""", "No")'
+    assert sanitize_excel_formula_quotes('=IF(C16>0, \\"ACCEPT\\", \\"REJECT\\")') == '=IF(C16>0, "ACCEPT", "REJECT")'
+    assert has_invalid_excel_formula_quotes('=IF(A1>0, "Say "Hi"", "No")') is True
+    assert has_invalid_excel_formula_quotes('=IF(A1>0, "Say ""Hi""", "No")') is False
+
+    # #20: R1C1 signature leaves Defined Names (Tax_FY26, WACC1) & Table1[Col] intact across columns
+    s_c = ec._formula_to_r1c1_signature("=C5*Tax_FY26+SUM(Table1[Amount])", 5, 3)
+    s_d = ec._formula_to_r1c1_signature("=D5*Tax_FY26+SUM(Table1[Amount])", 5, 4)
+    assert s_c == s_d and "TAX_FY26" in s_c and "TABLE1[AMOUNT]" in s_c
+
+    # #7 & #8: Numeric year headers ('2024') become XML strings in Excel Tables & default 'Table1' auto-increments across sheets
+    wb_t = await ec.create_workbook(title="Tables", sheet_names=["S1", "S2"])
+    wid_t = wb_t["workbook_id"]
+    for sh in ("S1", "S2"):
+        await ec.batch_write_ranges(
+            wid_t,
+            operations=[{"sheet_name": sh, "range": "A1:C2", "data": [["Metric", "2024", "2025"], ["Rev", 100, 120]]}],
+        )
+    t1 = await ec.add_table(wid_t, "S1", "Table1", "A1:C2")
+    t2 = await ec.add_table(wid_t, "S2", "Table1", "A1:C2")
+    assert t1["table_name"] == "Table1" and t2["table_name"] == "Table2"
+    with pytest.raises(ValueError, match="overlaps existing table"):
+        await ec.add_table(wid_t, "S2", "OtherTbl", "A1:C2")
+    with pytest.raises(ValueError, match="already exists"):
+        await ec.add_table(wid_t, "S2", "Table2", "E1:F2")
+    tbl_path = tmp_path / "Tables_Valid.xlsx"
+    await ec.save_workbook(wid_t, str(tbl_path))
+    assert isinstance(ec.active_workbooks[wid_t]["workbook_object"]["S1"]["B1"].value, str)
+    await ec.close_workbook(wid_t)
+
+    # #5: Stale pre-edit cached evaluated_value never returned after in-memory formula mutation
+    src_wb_path = tmp_path / "CachedSource.xlsx"
+    from openpyxl import Workbook as _WB
+    raw_wb = _WB()
+    raw_wb.active.title = "Calc"
+    raw_wb.active["A1"] = 10
+    raw_wb.active["B1"] = "=A1*2"
+    raw_wb.save(str(src_wb_path))
+    # Inject cached <v>20</v> into B1 so openpyxl(data_only=True) returns 20 on clean disk read
+    with zipfile.ZipFile(src_wb_path, "r") as zin:
+        entries = {n: zin.read(n) for n in zin.namelist()}
+    entries["xl/worksheets/sheet1.xml"] = entries["xl/worksheets/sheet1.xml"].replace(
+        b"<f>A1*2</f>", b"<f>A1*2</f><v>20</v>"
+    )
+    with zipfile.ZipFile(src_wb_path, "w") as zout:
+        for n, data_b in entries.items():
+            zout.writestr(n, data_b)
+
+    op = await ec.open_workbook(str(src_wb_path))
+    wid_c = op["workbook_id"]
+    clean_cell = await ec.read_cell(wid_c, "Calc", "B1", include_evaluated=True)
+    assert clean_cell["evaluated_value"] == 20
+    # Mutate formula in memory without saving: evaluated_value MUST be None (not stale 20!)
+    await ec.write_cell(wid_c, "Calc", "B1", "=999*2", allow_formula_overwrite=True)
+    dirty_cell = await ec.read_cell(wid_c, "Calc", "B1", include_evaluated=True)
+    assert dirty_cell["evaluated_value"] is None
+    dirty_rng = await ec.read_range(wid_c, "Calc", "A1:B1", evaluate_formulas=True)
+    assert dirty_rng["uncached_formula_count"] == 1 and 20 not in dirty_rng["data"][0]
+    await ec.close_workbook(wid_c)
+
+    # #9: .xltx template resets wb.template=False on save, and non-VBA .xlsm save is rejected
+    xltx_path = tmp_path / "CorpTemplate.xltx"
+    tpl_wb = _WB()
+    tpl_wb.template = True
+    tpl_wb.save(str(xltx_path))
+    wb_from_tpl = await ec.create_workbook(title="FromTpl", template_path=str(xltx_path))
+    wid_tpl = wb_from_tpl["workbook_id"]
+    out_from_tpl = tmp_path / "SavedFromTpl.xlsx"
+    await ec.save_workbook(wid_tpl, str(out_from_tpl))
+    with zipfile.ZipFile(out_from_tpl, "r") as zf:
+        ct_xml = zf.read("[Content_Types].xml").decode("utf-8")
+        assert "spreadsheetml.sheet.main+xml" in ct_xml
+        assert "template.main+xml" not in ct_xml
+    with pytest.raises(ValueError, match="non-macro workbook"):
+        await ec.save_workbook(wid_tpl, str(tmp_path / "Bad.xlsm"), format="xlsm")
+    await ec.close_workbook(wid_tpl)
+
+    # #12 & CSV & rename_worksheet & 3D refs: ghost cell at A50000 stays sparse AFTER save_workbook & CSV export
+    wb_g = await ec.create_workbook(title="GhostSave", sheet_names=["Jan", "Feb", "Mar", "Summary"])
+    wid_g = wb_g["workbook_id"]
+    ws_s = ec.active_workbooks[wid_g]["workbook_object"]["Summary"]
+    await ec.batch_write_ranges(
+        wid_g,
+        operations=[
+            {"sheet_name": "Jan", "range": "B2", "data": [[10]]},
+            {"sheet_name": "Mar", "range": "B2", "data": [[30]]},
+            {"sheet_name": "Summary", "range": "A1:B3", "data": [["Metric", "Val"], ["3D Sum", "=SUM('Jan:Mar'!B2)"], ["Link", "=Jan!B2"]]},
+        ],
+    )
+    _ = ws_s.cell(row=50000, column=1)  # ghost blank cell
+    assert len(ws_s._cells) < 20
+    await ec.save_workbook(wid_g, str(tmp_path / "GhostSaved.xlsx"))
+    assert len(ws_s._cells) < 20
+    aud = await ec.audit_workbook_formulas(workbook_id=wid_g)
+    assert aud["sheet_ref_warning_count"] == 0
+    ren = await ec.rename_worksheet(wid_g, "Jan", "January Actuals")
+    assert ren["new_name"] == "January Actuals"
+    assert ws_s["B3"].value == "='January Actuals'!B2"
+    csv_res = await ec.save_workbook(wid_g, str(tmp_path / "Summary.csv"), format="csv", sheet_name="Summary")
+    assert csv_res["rows_exported"] == 3
+    await ec.close_workbook(wid_g)
+
+    # Zip-bomb cap in open_office_template
+    bomb_potx = tmp_path / "huge.potx"
+    with zipfile.ZipFile(bomb_potx, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("[Content_Types].xml", b"<Types/>")
+    orig_max = __import__("utils.config", fromlist=["_MAX_TEMPLATE_UNCOMPRESSED_BYTES"])._MAX_TEMPLATE_UNCOMPRESSED_BYTES
+    import utils.config as _cfg_mod
+    _cfg_mod._MAX_TEMPLATE_UNCOMPRESSED_BYTES = 4
+    try:
+        with pytest.raises(ValueError, match="safety limit"):
+            open_office_template(bomb_potx)
+    finally:
+        _cfg_mod._MAX_TEMPLATE_UNCOMPRESSED_BYTES = orig_max
+
+
+@pytest.mark.asyncio
+async def test_audit_fixes_word_ppt_bridges_and_dirty_guards(tmp_path, monkeypatch):
+    """Regression suite for audit items #2, #3, #4, #6, #10, #11, #14, #17 & PPT/Word safeguards."""
+    from docx import Document as _Docx
+
+    # #4: execute_applescript preserves trailing ASCII unit/group separators (\x1c-\x1f)
+    raw_sep = await server.applescript.execute_applescript(
+        "on run argv\nreturn \"hdr\" & (character id 31) & (character id 29) & (character id 29)\nend run"
+    )
+    assert raw_sep == "hdr\x1f\x1d\x1d"
+
+    # #6: Word HFS path matching distinguishes same-named files in different folders
+    folder_a = tmp_path / "ClientA"
+    folder_b = tmp_path / "ClientB"
+    folder_a.mkdir()
+    folder_b.mkdir()
+    doc_a = folder_a / "Memo.docx"
+    doc_b = folder_b / "Memo.docx"
+    _Docx().save(str(doc_a))
+    _Docx().save(str(doc_b))
+    hfs_a = "Macintosh HD" + str(doc_a.resolve()).replace("/", ":")
+    assert server.applescript._matches_open_word_doc("Memo.docx", hfs_a, doc_a.resolve()) is True
+    assert server.applescript._matches_open_word_doc("Memo.docx", hfs_a, doc_b.resolve()) is False
+
+    # #2 & #3: Word PDF export stages temp .docx (never mutating blocked source .docx) & never closes user's already-open window
+    blocked_dir = tmp_path / "BlockedSource"
+    blocked_dir.mkdir()
+    protected_docx = blocked_dir / "Source.docx"
+    d_init = _Docx()
+    d_init.add_paragraph("Original untouched text")
+    d_init.save(str(protected_docx))
+    orig_bytes = protected_docx.read_bytes()
+
+    monkeypatch.setenv("M365_MCP_BLOCKED_DIRS", str(blocked_dir))
+    wc = WordController()
+    opened = await wc.open_document(str(protected_docx))
+    did = opened["document_id"]
+    await wc.add_paragraph(did, "Draft addition for PDF only")
+
+    close_calls = []
+
+    async def fake_open_word(file_path, read_only=False, activate=False):
+        return {"status": "success", "document_name": "Source.docx", "already_open": True, "saved": True}
+
+    async def fake_save_word(document_name=None, file_path=None, file_format="docx"):
+        Path(file_path).write_bytes(b"%PDF-1.4 fake")
+        return {"status": "success", "file_path": str(file_path)}
+
+    async def fake_close_word(document_name=None, save_changes="no"):
+        close_calls.append((document_name, save_changes))
+        return {"status": "success"}
+
+    monkeypatch.setattr(wc.applescript, "open_word_file", fake_open_word)
+    monkeypatch.setattr(wc.applescript, "save_word_document", fake_save_word)
+    monkeypatch.setattr(wc.applescript, "close_word_document", fake_close_word)
+
+    pdf_out = tmp_path / "AllowedOut.pdf"
+    exp_res = await wc.save_document(did, str(pdf_out), format="pdf")
+    assert exp_res["status"] == "success" and pdf_out.exists()
+    assert protected_docx.read_bytes() == orig_bytes, "Source .docx in blocked dir must remain untouched!"
+    assert close_calls == [], "Must NOT close user's already-open Word window!"
+    with pytest.raises(PermissionError):
+        await wc.close_document(did, save_before_close=True)
+    await wc.close_document(did, save_before_close=False)
+    monkeypatch.delenv("M365_MCP_BLOCKED_DIRS", raising=False)
+
+    # #10 & PowerPoint fixes: format='pdf' raises ValueError, file_path is None until saved, position reorder & 3-char/bad hex color
+    from controllers.powerpoint_controller import PowerPointController
+
+    pc = PowerPointController(max_presentations=2)
+    p1 = await pc.create_presentation(title="Slide 1")
+    pid = p1["presentation_id"]
+    assert p1["file_path"] is None and p1["is_temporary"] is True
+    with pytest.raises(ValueError, match="only format='pptx'"):
+        await pc.save_presentation(pid, str(tmp_path / "Deck.pdf"), format="pdf")
+    assert not (tmp_path / "Deck.pptx").exists()
+    s0 = await pc.add_slide(pid, layout="Title Only", position=0)
+    assert s0["index"] == 0
+    await pc.add_text(s0["slide_id"], "Inserted First", formatting={"color": "GGGGGG", "bold": True})
+    await pc.add_text(s0["slide_id"], "Short Hex", formatting={"color": "#0F8"})
+    saved_ppt = await pc.save_presentation(pid, str(tmp_path / "ValidDeck.pptx"))
+    assert saved_ppt["format"] == "pptx" and (tmp_path / "ValidDeck.pptx").exists()
+
+    # #11 & #14: Shared AppleScriptBridge + live_close(save_changes='yes') blocked when in-memory edits are dirty
+    assert server.excel.applescript is server.applescript
+    assert server.word.applescript is server.applescript
+
+    wb_d = await server.create_workbook(title="DirtyGuard")
+    wid_d = wb_d["workbook_id"]
+    saved_d = tmp_path / "DirtyGuard.xlsx"
+    await server.save_workbook(wid_d, str(saved_d))
+    await server.write_cell(wid_d, "Sheet1", "A1", "InMemoryUnsaved")
+    blocked_close = await server.excel_live_close(workbook_name="DirtyGuard.xlsx", save_changes=True)
+    assert blocked_close["status"] == "error" and blocked_close["error_type"] == "UnsavedInMemoryEditsError"
+    await server.close_workbook(wid_d)
+
+
+@pytest.mark.asyncio
+async def test_disable_applescript_blocks_exports_and_hfs_external_volumes(tmp_path, monkeypatch):
+    """Verify enable_applescript=False blocks Office-mediated exports and HFS paths preserve external volumes."""
+    from controllers.excel_controller import ExcelController
+    from controllers.word_controller import WordController
+    from integrations.applescript import base as as_base
+
+    # 1. enable_applescript=False must fail fast on Excel PDF and Word PDF/RTF/TXT/DOC exports
+    monkeypatch.setenv("M365_MCP_ENABLE_APPLESCRIPT", "false")
+
+    ec = ExcelController()
+    wb_res = await ec.create_workbook(title="NoAS")
+    wid = wb_res["workbook_id"]
+
+    async def _fail_open(*args, **kwargs):
+        raise AssertionError("AppleScript should never be invoked when enable_applescript=False")
+
+    monkeypatch.setattr(ec.applescript, "open_excel_file", _fail_open)
+    monkeypatch.setattr(ec.applescript, "find_open_excel_workbook_by_path", _fail_open)
+    with pytest.raises(RuntimeError, match="M365_MCP_ENABLE_APPLESCRIPT=false"):
+        await ec.save_workbook(wid, str(tmp_path / "NoAS.pdf"), format="pdf")
+    await ec.close_workbook(wid)
+
+    wc = WordController()
+    doc_res = await wc.create_document(title="NoASDoc")
+    did = doc_res["document_id"]
+    monkeypatch.setattr(wc.applescript, "open_word_file", _fail_open)
+    for fmt in ("pdf", "rtf", "txt", "doc"):
+        with pytest.raises(RuntimeError, match="M365_MCP_ENABLE_APPLESCRIPT=false"):
+            await wc.save_document(did, str(tmp_path / f"NoASDoc.{fmt}"), format=fmt)
+    await wc.close_document(did, save_before_close=False)
+
+    # 2. _normalize_office_full_name preserves external volumes while normalizing boot volume & POSIX/URLs
+    fake_volumes = tmp_path / "Volumes"
+    ext_vol = fake_volumes / "ExternalSSD"
+    ext_vol.mkdir(parents=True)
+    real_path_cls = as_base.Path
+
+    def _patched_path(arg):
+        if arg == "/Volumes":
+            return fake_volumes
+        return real_path_cls(arg)
+
+    monkeypatch.setattr(as_base, "Path", _patched_path)
+    assert as_base.AppleScriptBaseMixin._normalize_office_full_name(
+        "ExternalSSD:Work:Q4 Model.xlsx"
+    ) == str(ext_vol.resolve() / "Work" / "Q4 Model.xlsx")
+    assert as_base.AppleScriptBaseMixin._normalize_office_full_name(
+        "Macintosh HD:Users:alice:Model.xlsx"
+    ) == "/Users/alice/Model.xlsx"
+    assert as_base.AppleScriptBaseMixin._normalize_office_full_name(
+        "/Users/alice/Model.xlsx"
+    ) == "/Users/alice/Model.xlsx"
+    assert as_base.AppleScriptBaseMixin._normalize_office_full_name(
+        "https://contoso.sharepoint.com/Model.xlsx"
+    ) == "https://contoso.sharepoint.com/Model.xlsx"
+
+
+@pytest.mark.asyncio
+async def test_ponytail_audit_security_and_reliability_fixes(tmp_path: Path, monkeypatch):
+    """Regression coverage for /ponytail-audit findings #1-#16."""
+    import zipfile
+    from docx import Document
+    from controllers.powerpoint_controller import PowerPointController
+    from utils.config import assert_safe_zip_size
+
+    # --- #1: In-place live save / close(save_changes='yes') enforce write fences & reject unsaved buffers ---
+    blocked_dir = tmp_path / "BlockedVault"
+    blocked_dir.mkdir()
+    monkeypatch.setenv("M365_MCP_BLOCKED_DIRS", str(blocked_dir))
+    bridge = AppleScriptBridge()
+
+    async def _mock_blocked_excel(script, args=None, timeout=None):
+        return f"Vault.xlsx\x1f{blocked_dir}\x1f{blocked_dir / 'Vault.xlsx'}"
+
+    monkeypatch.setattr(bridge, "execute_applescript", _mock_blocked_excel)
+    with pytest.raises(PermissionError, match="M365_MCP_BLOCKED_DIRS"):
+        await bridge.save_excel_workbook(workbook_name="Vault.xlsx", file_path=None)
+    with pytest.raises(PermissionError, match="M365_MCP_BLOCKED_DIRS"):
+        await bridge.close_excel_workbook(workbook_name="Vault.xlsx", save_changes="yes")
+
+    async def _mock_blocked_word(script, args=None, timeout=None):
+        return f"Secret.docx\x1f{blocked_dir}\x1f{blocked_dir / 'Secret.docx'}"
+
+    monkeypatch.setattr(bridge, "execute_applescript", _mock_blocked_word)
+    with pytest.raises(PermissionError, match="M365_MCP_BLOCKED_DIRS"):
+        await bridge.save_word_document(document_name="Secret.docx", file_path=None)
+    with pytest.raises(PermissionError, match="M365_MCP_BLOCKED_DIRS"):
+        await bridge.close_word_document(document_name="Secret.docx", save_changes="yes")
+
+    async def _mock_unsaved_excel(script, args=None, timeout=None):
+        return "Workbook1\x1f\x1fWorkbook1"
+
+    monkeypatch.setattr(bridge, "execute_applescript", _mock_unsaved_excel)
+    with pytest.raises(ValueError, match="never been saved to disk"):
+        await bridge.save_excel_workbook(workbook_name="Workbook1", file_path=None)
+    monkeypatch.delenv("M365_MCP_BLOCKED_DIRS", raising=False)
+
+    # --- #2 & #3: open_document(.dotx) + replace_text backslashes & merged Word table cells ---
+    wc = WordController()
+    base_docx = tmp_path / "base_for_dotx.docx"
+    d = Document()
+    d.add_paragraph("Folder: {{DIR}}")
+    tbl = d.add_table(rows=2, cols=4)
+    merged = tbl.cell(0, 0).merge(tbl.cell(0, 3))
+    merged.text = "Banner FY24"
+    d.save(str(base_docx))
+
+    dotx_path = tmp_path / "corporate.dotx"
+    with zipfile.ZipFile(base_docx, "r") as zin, zipfile.ZipFile(dotx_path, "w") as zout:
+        for item in zin.infolist():
+            raw = zin.read(item.filename)
+            if item.filename == "[Content_Types].xml":
+                raw = raw.replace(
+                    b"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml",
+                    b"application/vnd.openxmlformats-officedocument.wordprocessingml.template.main+xml",
+                )
+            zout.writestr(item, raw)
+
+    opened_tpl = await wc.open_document(str(dotx_path))
+    tpl_id = opened_tpl["document_id"]
+    try:
+        assert opened_tpl["is_temporary"] is True
+        # Backslash path with \U must not crash re.subn, and 4-col merged cell must replace once
+        rep1 = await wc.replace_text(tpl_id, "{{DIR}}", "C:\\Users\\Finance\\Q4\\")
+        assert rep1["replacements"] == 1
+        rep2 = await wc.replace_text(tpl_id, "FY24", "FY24E")
+        assert rep2["replacements"] == 1
+        read_back = await wc.read_document(tpl_id, include_tables=True)
+        assert "C:\\Users\\Finance\\Q4\\" in read_back["paragraphs"][0]["text"]
+        assert read_back["tables"][0]["data"][0][0] == "Banner FY24E"
+    finally:
+        await wc.close_document(tpl_id)
+
+    # --- #5: assert_safe_zip_size guards .xlsx/.docx and honors M365_MCP_MAX_UNCOMPRESSED_MB ---
+    monkeypatch.setenv("M365_MCP_MAX_UNCOMPRESSED_MB", "0.001")
+    with pytest.raises(ValueError, match="uncompressed safety limit"):
+        assert_safe_zip_size(base_docx)
+    monkeypatch.delenv("M365_MCP_MAX_UNCOMPRESSED_MB", raising=False)
+
+    # --- #6: Timed-out PDF exports clean up hidden staging files in trusted project folder ---
+    proj_dir = tmp_path / "TrustedProj"
+    proj_dir.mkdir()
+    from utils.validators import set_client_project_dir
+
+    set_client_project_dir(proj_dir)
+    try:
+        ec = ExcelController()
+        wb_meta = await ec.create_workbook(title="StageCleanup")
+        wid = wb_meta["workbook_id"]
+
+        async def _timeout_open(*_a, **_kw):
+            raise AppleScriptTimeoutError("Simulated Grant Access timeout")
+
+        monkeypatch.setattr(ec.applescript, "open_excel_file", _timeout_open)
+        with pytest.raises(AppleScriptTimeoutError):
+            await ec.save_workbook(wid, file_path=str(proj_dir / "Report.pdf"), format="pdf")
+        assert list(proj_dir.glob(".m365_pdf_stage_*")) == []
+        await ec.close_workbook(wid)
+
+        doc_meta = await wc.create_document(title="WordStageCleanup")
+        did2 = doc_meta["document_id"]
+        monkeypatch.setattr(wc.applescript, "open_word_file", _timeout_open)
+        with pytest.raises(AppleScriptTimeoutError):
+            await wc.save_document(did2, file_path=str(proj_dir / "Memo.pdf"), format="pdf")
+        assert list(proj_dir.glob(".m365_export_stage_*")) == []
+        await wc.close_document(did2)
+    finally:
+        set_client_project_dir(None)
+
+    # --- #7, #9, #12, #15: Concurrent gather locks, PPT dash bullets, eval cache, add_formula 'sheet' key ---
+    assert PowerPointController._clean_bullet_lines("– Up 12%\n— Flat\n1. Step one") == "Up 12%\nFlat\n1. Step one"
+
+    ec2 = ExcelController()
+    w_created = await ec2.create_workbook(title="ConcurrencyAndCache", sheet_names=["S1"])
+    wid2 = w_created["workbook_id"]
+    try:
+        await asyncio.gather(
+            ec2.write_range(wid2, "S1", "A1", [["Item", "Val"], ["Rev", 100]]),
+            ec2.add_formula(wid2, "S1", "B3", "=B2*2"),
+        )
+        monkeypatch.setenv("M365_MCP_FORMULA_GUARD", "strict")
+        blocked_res = await ec2.add_formula(wid2, "S1", "B3", "=B2*3")
+        assert blocked_res["status"] == "confirmation_required"
+        assert blocked_res["blocked_cells"][0]["sheet"] == "S1"
+        monkeypatch.delenv("M365_MCP_FORMULA_GUARD", raising=False)
+
+        saved_xlsx = tmp_path / "CachedEval.xlsx"
+        await ec2.save_workbook(wid2, file_path=str(saved_xlsx))
+
+        import controllers.excel.reader as reader_mod
+
+        load_calls = 0
+        orig_load = reader_mod.load_workbook
+
+        def _counting_load(*a, **kw):
+            nonlocal load_calls
+            load_calls += 1
+            return orig_load(*a, **kw)
+
+        monkeypatch.setattr(reader_mod, "load_workbook", _counting_load)
+        await ec2.read_cell(wid2, "S1", "B3", include_evaluated=True)
+        await ec2.read_range(wid2, "S1", "A1:B3", evaluate_formulas=True)
+        assert load_calls == 1  # second evaluated read served from mtime cache
+    finally:
+        await ec2.close_workbook(wid2)
+
+    # --- #8, #11, #16: No System Events in get_office_version_info, calculation manual bracket, hash-only strings ---
+    scripts_seen = []
+
+    async def _capture_as(script, args=None, timeout=None):
+        scripts_seen.append((script, list(args or [])))
+        if "is running" in script:
+            return "true\x1ftrue\x1ffalse"
+        if "hash_only_matrix_to_text" in script:
+            return "M.xlsx\x1cS1\x1fA1:B1\x1d10\x1f\x1d\x1d\x1f#DIV/0!"
+        return "M.xlsx\x1dS1\x1fA1\x1f1\x1d0"
+
+    monkeypatch.setattr(bridge, "execute_applescript", _capture_as)
+    ver_info = await bridge.get_office_version_info()
+    if any(v["installed"] for v in ver_info.values()):
+        assert "System Events" not in scripts_seen[0][0]
+    scripts_seen.clear()
+    await bridge.batch_write_live_excel_cells({"A1": 1, "A2": 2}, sheet_name="S1", workbook_name="M.xlsx")
+    assert "set calculation to calculation manual" in scripts_seen[-1][0]
+    assert "set calculation to prevCalc" in scripts_seen[-1][0]
+
+    r_live = await bridge.batch_read_live_excel_ranges(
+        [{"sheet_name": "S1", "range_ref": "A1:B1"}], workbook_name="M.xlsx", include_display_values=False
+    )
+    assert scripts_seen[-1][1][3] == "false"
+    assert r_live["results"][0]["values"] == [["10", "#DIV/0!"]]
+
+
+@pytest.mark.asyncio
+async def test_mcpaudit_p0_p1_hardening_suite(tmp_path, monkeypatch):
+    """Regression suite locking in sjr-mcpaudit P0 and P1 security and reliability fixes (items 1-10)."""
+    import gc
+    from decimal import Decimal
+    from integrations.applescript_bridge import AppleScriptBridge, AppleScriptTimeoutError
+    from utils.validators import (
+        clear_session_project_dir,
+        get_client_project_dir,
+        register_session_authoritative_roots,
+        reset_current_session_id,
+        set_client_project_dir,
+        set_current_session_id,
+    )
+
+    # 1. P0-1: Broad/blocked working_dir rejected & authoritative roots/list cannot be escaped
+    blocked_vault = tmp_path / "BlockedVault"
+    client_root = tmp_path / "ClientWorkspace"
+    client_sub = client_root / "SubModel"
+    escape_dir = tmp_path / "EscapeOutsideRoot"
+    for d in (blocked_vault, client_root, client_sub, escape_dir):
+        d.mkdir()
+    file_not_dir = tmp_path / "plain.txt"
+    file_not_dir.write_text("x", encoding="utf-8")
+
+    monkeypatch.setenv("M365_MCP_BLOCKED_DIRS", str(blocked_vault))
+    tok_r = set_current_session_id("sess_roots_guard")
+    try:
+        assert set_client_project_dir("/") is None
+        assert set_client_project_dir(str(Path.home())) is None
+        assert set_client_project_dir("/tmp") is None
+        assert set_client_project_dir(str(file_not_dir)) is None
+        assert set_client_project_dir(str(blocked_vault)) is None
+        assert get_client_project_dir() is None
+
+        pinned = register_session_authoritative_roots([client_root.as_uri()])
+        assert pinned == client_root.resolve()
+        # Escape attempt via check_office_status(working_dir=...) is ignored
+        await server.check_office_status(working_dir=str(escape_dir))
+        assert get_client_project_dir() == client_root.resolve()
+        # Subfolder inside authoritative root is allowed
+        await server.check_office_status(working_dir=str(client_sub))
+        assert get_client_project_dir() == client_sub.resolve()
+    finally:
+        clear_session_project_dir("sess_roots_guard")
+        reset_current_session_id(tok_r)
+        monkeypatch.delenv("M365_MCP_BLOCKED_DIRS", raising=False)
+
+    # 2. P0-2: Per-session handle isolation across Excel, Word, and PowerPoint
+    tok_a = set_current_session_id("sess_iso_a")
+    try:
+        wb_a = await server.create_workbook(title="AlphaWB", sheet_names=["S1"])
+        doc_a = await server.create_document(title="AlphaDoc")
+        ppt_a = await server.create_presentation(title="AlphaDeck")
+        await server.write_cell(sheet_name="S1", cell="A1", value="secret-alpha")
+    finally:
+        reset_current_session_id(tok_a)
+
+    tok_b = set_current_session_id("sess_iso_b")
+    try:
+        assert await server.list_active_workbooks() == []
+        assert await server.list_active_documents() == []
+        assert await server.list_active_presentations() == []
+        # Session B cannot auto-resolve or explicitly access Session A handles
+        err_auto = await server.read_range(sheet_name="S1", cell_range="A1")
+        assert err_auto["status"] == "error"
+        err_explicit = await server.read_range(workbook_id=wb_a["workbook_id"], sheet_name="S1", cell_range="A1")
+        assert err_explicit["status"] == "error"
+
+        # Session B creating its own single workbook auto-resolves cleanly without colliding with Session A
+        wb_b = await server.create_workbook(title="BetaWB", sheet_names=["S1"])
+        await server.write_cell(sheet_name="S1", cell="A1", value="beta-val")
+        rd_b = await server.read_range(sheet_name="S1", cell_range="A1")
+        assert rd_b["status"] == "success" and rd_b["data"] == [["beta-val"]]
+        await server.close_workbook(wb_b["workbook_id"])
+    finally:
+        reset_current_session_id(tok_b)
+
+    tok_a2 = set_current_session_id("sess_iso_a")
+    try:
+        await server.close_workbook(wb_a["workbook_id"])
+        await server.close_document(doc_a["document_id"])
+        server.powerpoint.active_presentations.pop(ppt_a["presentation_id"], None)
+    finally:
+        reset_current_session_id(tok_a2)
+
+    # 3. P0-3: save_workbook & save_document propagate TimeoutError/PermissionError before overwriting disk
+    target_xlsx = tmp_path / "ModalProtected.xlsx"
+    target_xlsx.write_bytes(b"ORIGINAL_XLSX_BYTES")
+    target_docx = tmp_path / "ModalProtected.docx"
+    target_docx.write_bytes(b"ORIGINAL_DOCX_BYTES")
+
+    wb_m = await server.create_workbook(title="ModalWB", sheet_names=["S1"])
+    doc_m = await server.create_document(title="ModalDoc")
+    try:
+        monkeypatch.setenv("M365_MCP_LIVE_SYNC", "auto")
+
+        async def _timeout_excel(_fp):
+            raise AppleScriptTimeoutError("Excel modal dialog open")
+
+        monkeypatch.setattr(server.applescript, "find_open_excel_workbook_by_path", _timeout_excel)
+        res_wb_to = await server.save_workbook(wb_m["workbook_id"], file_path=str(target_xlsx))
+        assert res_wb_to["status"] == "error"
+        assert res_wb_to["awaiting_user_action"] is True
+        assert target_xlsx.read_bytes() == b"ORIGINAL_XLSX_BYTES"
+
+        async def _running_true(_app):
+            return True
+
+        async def _perm_word():
+            raise PermissionError("macOS Automation permission denied (-1743)")
+
+        monkeypatch.setattr(server.applescript, "is_app_running", _running_true)
+        monkeypatch.setattr(server.applescript, "list_open_word_documents", _perm_word)
+        res_doc_perm = await server.save_document(doc_m["document_id"], file_path=str(target_docx))
+        assert res_doc_perm["status"] == "error"
+        assert res_doc_perm["awaiting_user_action"] is True
+        assert target_docx.read_bytes() == b"ORIGINAL_DOCX_BYTES"
+    finally:
+        await server.close_workbook(wb_m["workbook_id"])
+        await server.close_document(doc_m["document_id"])
+
+    # 4. P1-5: Subprocess reaping on CancelledError in execute_applescript
+    real_bridge = AppleScriptBridge(default_timeout=10.0)
+    sleep_task = asyncio.create_task(real_bridge.execute_applescript("delay 5"))
+    await asyncio.sleep(0.15)
+    sleep_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await sleep_task
+
+    # 5. P1-6: open_document('.doc') respects enable_applescript=False and guards unsaved open .doc
+    legacy_doc = tmp_path / "Legacy.doc"
+    legacy_doc.write_bytes(b"FAKE_DOC")
+    monkeypatch.setenv("M365_MCP_ENABLE_APPLESCRIPT", "false")
+    res_dis = await server.open_document(str(legacy_doc))
+    assert res_dis["status"] == "error" and "disabled" in res_dis["error"].lower()
+    monkeypatch.delenv("M365_MCP_ENABLE_APPLESCRIPT", raising=False)
+
+    async def _unsaved_word_docs():
+        return [{"name": "Legacy.doc", "full_name": str(legacy_doc), "saved": False}]
+
+    monkeypatch.setattr(server.applescript, "is_app_running", _running_true)
+    monkeypatch.setattr(server.applescript, "list_open_word_documents", _unsaved_word_docs)
+    res_unsaved_doc = await server.open_document(str(legacy_doc))
+    assert res_unsaved_doc["status"] == "error"
+    assert res_unsaved_doc["awaiting_user_action"] is True
+
+    # 6. P1-7: Live Excel writers sanitize NaN, Infinity, and Decimal cleanly
+    live_bridge = AppleScriptBridge()
+    captured_args = []
+
+    async def _fake_live_exec(script, args=None, timeout=None):
+        captured_args.append(list(args or []))
+        if len(args or []) == 8:
+            return "WB.xlsx\x1fS1\x1f\x1f0"
+        if len(args or []) == 7:
+            return "WB.xlsx\x1fS1\x1f0"
+        return "WB.xlsx\x1dS1\x1fA1\x1f\x1d0"
+
+    monkeypatch.setattr(live_bridge, "execute_applescript", _fake_live_exec)
+    await live_bridge.write_live_excel_cell("A1", float("nan"), sheet_name="S1", workbook_name="WB.xlsx")
+    assert captured_args[-1][3] == "null" and captured_args[-1][4] == ""
+    await live_bridge.write_live_excel_cell("A2", Decimal("42.5"), sheet_name="S1", workbook_name="WB.xlsx")
+    assert captured_args[-1][3] == "number" and captured_args[-1][4] == "42.5"
+    await live_bridge.write_live_excel_range(
+        "A1", [[float("inf"), Decimal("10.25")]], sheet_name="S1", workbook_name="WB.xlsx"
+    )
+    assert captured_args[-1][3] == "N:\x1fD:10.25"
+    await live_bridge.batch_write_live_excel_cells(
+        {"A1": float("-inf"), "A2": Decimal("99")}, sheet_name="S1", workbook_name="WB.xlsx"
+    )
+    assert "N\x1f" in captured_args[-1][1] and "D\x1f99.0" in captured_args[-1][1]
+
+    # 7. P1-8 & P1-10: ToolAnnotations accuracy and WeakKeyDictionary loop cleanup
+    tools_map = server.mcp._tool_manager._tools
+    for live_mut in ("word_live_write", "excel_live_write_cell", "excel_live_write_range", "excel_live_batch_write_cells"):
+        assert tools_map[live_mut].annotations.destructive_hint is True
+    assert tools_map["check_office_status"].annotations.idempotent_hint is False
+
+    def _run_ephemeral_loop():
+        ephemeral = asyncio.new_event_loop()
+        try:
+            ephemeral.run_until_complete(asyncio.sleep(0))
+            res_l = ephemeral.run_until_complete(
+                server.excel.create_workbook(title="LoopTest", sheet_names=["S1"])
+            )
+            wid_l = res_l["workbook_id"]
+            ephemeral.run_until_complete(server.excel.write_cell(wid_l, "S1", "A1", 1))
+            ephemeral.run_until_complete(server.excel.close_workbook(wid_l))
+        finally:
+            ephemeral.close()
+
+    await asyncio.to_thread(_run_ephemeral_loop)
+    gc.collect()
+    assert len(server.excel._handle_locks_by_loop) <= 1
+
+
+@pytest.mark.asyncio
+async def test_mcpaudit_p2_live_open_fast_fail_and_list_active_error_guards(tmp_path, monkeypatch):
+    """Verify P2-11: live open pre-checks fail fast on TimeoutError/PermissionError without doubling timeouts, and list_active_* return structured errors."""
+    from integrations.applescript_bridge import AppleScriptTimeoutError
+
+    sample_xlsx = tmp_path / "FastFail.xlsx"
+    sample_xlsx.write_bytes(b"PK\x03\x04")
+    sample_docx = tmp_path / "FastFail.docx"
+    sample_docx.write_bytes(b"PK\x03\x04")
+
+    fallback_exec_calls = []
+
+    async def _unexpected_exec(*args, **kwargs):
+        fallback_exec_calls.append((args, kwargs))
+        return ""
+
+    async def _running_true(_app):
+        return True
+
+    async def _excel_timeout(_fp):
+        raise AppleScriptTimeoutError("Excel blocked on modal dialog")
+
+    async def _word_perm():
+        raise PermissionError("macOS Automation permission denied (-1743)")
+
+    monkeypatch.setattr(server.applescript, "execute_applescript", _unexpected_exec)
+    monkeypatch.setattr(server.applescript, "is_app_running", _running_true)
+    monkeypatch.setattr(server.applescript, "find_open_excel_workbook_by_path", _excel_timeout)
+    monkeypatch.setattr(server.applescript, "list_open_word_documents", _word_perm)
+
+    res_ex = await server.excel_live_open(str(sample_xlsx))
+    assert res_ex["status"] == "error"
+    assert res_ex["awaiting_user_action"] is True
+    assert "HARD STOP" in res_ex["hint"]
+    assert fallback_exec_calls == []
+
+    res_wd = await server.word_live_open(str(sample_docx))
+    assert res_wd["status"] == "error"
+    assert res_wd["awaiting_user_action"] is True
+    assert "HARD STOP" in res_wd["hint"]
+    assert fallback_exec_calls == []
+
+    # Verify list_active_* and excel_view_capabilities return structured _error_response dicts on unexpected errors
+    async def _boom_async():
+        raise RuntimeError("synthetic controller failure")
+
+    monkeypatch.setattr(server.excel, "list_workbooks", _boom_async)
+    monkeypatch.setattr(server.word, "list_documents", _boom_async)
+    monkeypatch.setattr(server.powerpoint, "list_presentations", _boom_async)
+    monkeypatch.setattr(
+        server.applescript,
+        "get_excel_view_capabilities",
+        lambda: (_ for _ in ()).throw(RuntimeError("synthetic capability error")),
+    )
+
+    for fn, action_name in (
+        (server.list_active_workbooks, "list_active_workbooks"),
+        (server.list_active_documents, "list_active_documents"),
+        (server.list_active_presentations, "list_active_presentations"),
+        (server.excel_view_capabilities, "excel_view_capabilities"),
+    ):
+        err_res = await fn()
+        assert isinstance(err_res, dict)
+        assert err_res["status"] == "error"
+        assert err_res["action"] == action_name
+
+
+
 
 
 

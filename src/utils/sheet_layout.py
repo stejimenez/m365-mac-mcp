@@ -122,6 +122,33 @@ KEY_VALUE_HEADER_WORDS: Set[str] = {
     "driver", "drivers", "unit", "units", "notes", "note", "description", "result",
     "results", "base", "bull", "bear", "total", "year", "period", "line item",
 }
+_TWO_COL_HEADER_WORDS: Set[str] = KEY_VALUE_HEADER_WORDS - {"base", "bull", "bear"}
+_KV_FIRST_COL_WORDS: Set[str] = {
+    "parameter", "parameters", "assumption", "assumptions",
+    "driver", "drivers", "metric", "metrics", "kpi", "kpis",
+    "summary metric", "item", "line item",
+}
+
+
+def collect_data_validation_cells(ws) -> Set[Tuple[int, int]]:
+    """Return bounded (row, col) coordinates covered by any Excel Data Validation rule on `ws`."""
+    coords: Set[Tuple[int, int]] = set()
+    dvs = getattr(getattr(ws, "data_validations", None), "dataValidation", None) or []
+    for rule in dvs:
+        sqref = getattr(rule, "sqref", None)
+        for rng in getattr(sqref, "ranges", None) or []:
+            r_min = getattr(rng, "min_row", None)
+            r_max = getattr(rng, "max_row", None)
+            c_min = getattr(rng, "min_col", None)
+            c_max = getattr(rng, "max_col", None)
+            if None in (r_min, r_max, c_min, c_max):
+                continue
+            if (r_max - r_min) > 500 or (c_max - c_min) > 100:
+                continue
+            for rr in range(r_min, r_max + 1):
+                for cc in range(c_min, c_max + 1):
+                    coords.add((rr, cc))
+    return coords
 
 
 @dataclass
@@ -274,9 +301,11 @@ def parse_magnitude_from_text(text: str) -> Optional[Tuple[str, str]]:
     if not has_currency_cue:
         return None
     code, _ = normalize_currency(s)
-    if any(kw in low for kw in ("billion", "$b", "€b", "£b", "bn")):
+    if "smart magnitude" in low and "auto" in low:
+        return code, "auto"
+    if any(kw in low for kw in ("billion", "$b", "€b", "£b")) or re.search(r"\bbn\b", low):
         return code, "billions"
-    if any(kw in low for kw in ("million", "$m", "€m", "£m", "($m)", "mm")):
+    if any(kw in low for kw in ("million", "$m", "€m", "£m", "($m)")) or re.search(r"\bmm\b", low):
         return code, "millions"
     if any(kw in low for kw in ("thousand", "1,000", "000's", "000s", "($k)", "$k")):
         return code, "thousands"
@@ -360,18 +389,6 @@ class SheetLayout:
 
     def data_blocks(self) -> List[TableBlock]:
         return [b for b in self.blocks if b.kind in ("DATA_TABLE", "MATRIX_TABLE")]
-
-    def row_label_for(self, ws, row: int, col: int) -> str:
-        blk = self.block_at(row, col)
-        lcol = blk.label_col if blk is not None else 1
-        val = ws.cell(row=row, column=lcol).value
-        return str(val).strip() if val is not None else ""
-
-    def col_header_for(self, ws, row: int, col: int) -> Optional[Any]:
-        blk = self.block_at(row, col)
-        if blk is not None and blk.primary_header_row is not None:
-            return ws.cell(row=blk.primary_header_row, column=col).value
-        return ws.cell(row=1, column=col).value
 
 
 # ---------------------------------------------------------------------------
@@ -636,8 +653,29 @@ def _classify_block(ws, rect: Tuple[int, int, int, int], sheet_title: str) -> Ta
 
     # 4. Detect header_rows (0, 1, or 2 stacked header rows at top of block)
     header_rows: List[int] = []
+    dv_cells = collect_data_validation_cells(ws)
+    r1_vals_cached = [ws.cell(row=r1, column=c).value for c in range(c1, c2 + 1)]
+    r1_non_empty_count = sum(1 for v in r1_vals_cached if v is not None)
+    r1_is_kv_header = (
+        r1_non_empty_count >= 2
+        and width <= 4
+        and _is_text(r1_vals_cached[0])
+        and (
+            str(r1_vals_cached[0]).strip().lower() in _KV_FIRST_COL_WORDS
+            or any(
+                w in str(v).strip().lower()
+                for v in r1_vals_cached[1:]
+                if _is_text(v)
+                for w in ("value", "input", "amount", "result", "unit", "note")
+            )
+        )
+    )
     if height >= 2:
         for r in range(r1, min(r1 + 2, r2)):
+            # Any row containing an interactive Data Validation dropdown/rule cell is body input, never a header.
+            if any((r, c) in dv_cells for c in range(c1, c2 + 1)):
+                break
+
             vals = [ws.cell(row=r, column=c).value for c in range(c1, c2 + 1)]
             non_empty = [v for v in vals if v is not None]
             if not non_empty:
@@ -654,26 +692,35 @@ def _classify_block(ws, rect: Tuple[int, int, int, int], sheet_title: str) -> Ta
                 header_rows.append(r)
                 continue
 
-            # Case H1: All-text header row (skip headerless key-value rows like ["Accounting Basis", "US GAAP"])
+            # Case H1: All-text header row (skip key-value data rows like ["Accounting Basis", "US GAAP"] or ["Active Scenario", "Base"])
             if len(non_empty) >= 2 and all(_is_text(v) for v in non_empty):
-                if width == 2 and r == r1:
+                if r > r1 and r1 in header_rows and r1_is_kv_header:
+                    # Row r1 is already a complete key-value / Assumptions header (e.g. "Parameter | Value | Notes" or
+                    # "Summary Metric | Value ($)"); Row r1+1 is body data unless Col 1 is blank (unit sub-header).
+                    if vals[0] is None or not str(vals[0]).strip():
+                        header_rows.append(r)
+                        continue
+                    break
+                if width == 2:
                     col2_low = str(vals[1]).strip().lower()
                     col1_low = str(vals[0]).strip().lower()
-                    # Check if Row 1 is a genuine header ("Parameter | Value") vs first data row ("Basis | US GAAP")
-                    next_col2 = ws.cell(row=r + 1, column=c1 + 1).value
                     is_header_word = (
-                        col2_low in KEY_VALUE_HEADER_WORDS
-                        or col1_low in KEY_VALUE_HEADER_WORDS
+                        col2_low in _TWO_COL_HEADER_WORDS
+                        or col1_low in _TWO_COL_HEADER_WORDS
                         or any(w in col2_low for w in ("value", "amount", "input", "metric", "result"))
                     )
-                    if is_header_word or (_is_number(next_col2) or _is_formula(next_col2)):
+                    if r == r1 or (r1 in header_rows and r1_non_empty_count == 1):
                         if is_header_word:
                             header_rows.append(r)
                         else:
                             # Headerless key-value table (Row 1 is text data like Accounting Basis -> US GAAP)
                             break
                     else:
-                        break
+                        # r > r1 after a 2-cell header row: only allow blank-label unit sub-headers
+                        if not col1_low and (col2_low.startswith("(") or col2_low.startswith("$")):
+                            header_rows.append(r)
+                        else:
+                            break
                 else:
                     header_rows.append(r)
                 continue
@@ -784,18 +831,26 @@ def analyze_worksheet_layout(ws) -> SheetLayout:
         layout.blocks.append(blk)
 
     # Identify top-most TITLE_BLOCK and parse any declared currency / magnitude in it
+    sparse_cells = getattr(ws, "_cells", None)
     for blk in layout.blocks:
         if blk.kind == "TITLE_BLOCK" and layout.title_block is None:
             layout.title_block = blk
         if blk.kind in ("TITLE_BLOCK", "SECTION_BANNER"):
             for r in range(blk.min_row, blk.max_row + 1):
-                txt = ws.cell(row=r, column=blk.min_col).value
+                c_obj = sparse_cells.get((r, blk.min_col)) if isinstance(sparse_cells, dict) else ws.cell(row=r, column=blk.min_col)
+                txt = c_obj.value if c_obj is not None else None
                 # Mark as overflow banner cell ONLY if EVERY cell to the right on that row is empty
                 # (if C3 has data while B3 is blank, A3 cannot overflow past B3 and must size Col A!)
-                row_has_data_right = any(
-                    ws.cell(row=r, column=rc).value is not None
-                    for rc in range(blk.min_col + 1, (ws.max_column or blk.min_col) + 1)
-                )
+                if isinstance(sparse_cells, dict):
+                    row_has_data_right = any(
+                        rr == r and rc > blk.min_col and cell.value is not None
+                        for (rr, rc), cell in sparse_cells.items()
+                    )
+                else:
+                    row_has_data_right = any(
+                        ws.cell(row=r, column=rc).value is not None
+                        for rc in range(blk.min_col + 1, (ws.max_column or blk.min_col) + 1)
+                    )
                 if not row_has_data_right:
                     layout.overflow_banner_cells.add((r, blk.min_col))
                 parsed = parse_magnitude_from_text(str(txt or ""))
@@ -850,11 +905,13 @@ def resolve_workbook_magnitude(
         if any(kw in stitle for kw in ("($m)", "$m", "millions")):
             has_stored_millions_cue = True
 
+        sparse_cells = getattr(ws, "_cells", None)
         for blk in lay.data_blocks():
             hdr_set = set(blk.header_rows)
             for r in range(blk.min_row, blk.max_row + 1):
-                lbl = str(ws.cell(row=r, column=blk.label_col).value or "").strip().lower()
-                if any(kw in lbl for kw in ("($m)", "$m", "_m", "millions")):
+                l_obj = sparse_cells.get((r, blk.label_col)) if isinstance(sparse_cells, dict) else ws.cell(row=r, column=blk.label_col)
+                lbl = str((l_obj.value if l_obj is not None else None) or "").strip().lower()
+                if any(kw in lbl for kw in ("($m)", "$m", "millions")) or re.search(r"_m\b", lbl):
                     has_stored_millions_cue = True
                 if is_per_unit_label(lbl):
                     has_per_unit = True
@@ -864,7 +921,8 @@ def resolve_workbook_magnitude(
                 if any(kw in lbl for kw in NON_CURRENCY_SCALE_KEYWORDS) or any(kw in lbl for kw in PCT_KEYWORDS):
                     continue
                 for c in range(blk.value_start_col, blk.max_col + 1):
-                    v = ws.cell(row=r, column=c).value
+                    v_obj = sparse_cells.get((r, c)) if isinstance(sparse_cells, dict) else ws.cell(row=r, column=c)
+                    v = v_obj.value if v_obj is not None else None
                     if _is_number(v) and abs(float(v)) >= 2:
                         max_macro_num = max(max_macro_num, abs(float(v)))
 

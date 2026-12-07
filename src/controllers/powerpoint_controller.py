@@ -4,8 +4,9 @@ Handles all PowerPoint automation operations on macOS.
 """
 
 import asyncio
+import re
+import time
 import uuid
-import tempfile
 from pathlib import Path
 from typing import (
     Any,
@@ -19,19 +20,15 @@ from pptx.util import Inches, Pt
 from pptx.enum.text import PP_ALIGN
 from pptx.dml.color import RGBColor
 
-import re
-import sys
-import os
-sys.path.append(os.path.dirname(os.path.dirname(__file__)))
-from integrations.applescript_bridge import AppleScriptBridge
 from utils.config import open_office_template, resolve_template_path
+from utils.handle_store import HandleLockMixin
 from utils.logger import setup_logger
-from utils.validators import atomic_save_via_temp, resolve_file_path
+from utils.validators import assert_safe_write_path, atomic_save_via_temp, resolve_file_path
 
 logger = setup_logger(__name__)
 
-class PowerPointController:
-    """Controller for PowerPoint operations using both AppleScript and python-pptx."""
+class PowerPointController(HandleLockMixin):
+    """Controller for PowerPoint operations using python-pptx."""
 
     _LAYOUT_MAP = {
         "title slide": 0,
@@ -57,38 +54,32 @@ class PowerPointController:
     }
 
     def __init__(self, max_presentations: int = 20):
-        self.applescript = AppleScriptBridge()
         self.active_presentations: Dict[str, Dict[str, Any]] = {}
         self.max_presentations = max_presentations
-        # Use system temp directory with a subdirectory
-        self.temp_dir = Path(tempfile.gettempdir()) / "m365-mac-mcp"
-        self.temp_dir.mkdir(parents=True, exist_ok=True)
+        self._init_handle_locks()
 
     def _evict_if_needed(self) -> None:
-        """Keep active presentation count bounded, preferring clean presentations first."""
-        while len(self.active_presentations) >= self.max_presentations:
-            evict_id = next(
-                (pid for pid, data in self.active_presentations.items() if not data.get("dirty")),
-                None,
-            )
-            if evict_id is None:
-                evict_id = next(iter(self.active_presentations))
-            self.active_presentations.pop(evict_id, None)
-            logger.info(f"Evicted in-memory PowerPoint presentation {evict_id} to stay within limit ({self.max_presentations})")
+        """Keep active presentation count bounded; never silently destroy dirty unsaved presentations."""
+        self._evict_clean_handle(
+            store=self.active_presentations,
+            max_items=self.max_presentations,
+            plural_noun="presentations",
+            save_hint="Call save_presentation before creating another presentation.",
+            on_evict=lambda evict_id, _entry: logger.info(
+                f"Evicted in-memory PowerPoint presentation {evict_id} to stay within limit ({self.max_presentations})"
+            ),
+        )
 
     def _resolve_presentation_id(self, presentation_id: Optional[str]) -> str:
         """Resolve an optional presentation_id (auto-selects when exactly 1 presentation is active)."""
-        if presentation_id and str(presentation_id).strip():
-            pid = str(presentation_id).strip()
-            if pid not in self.active_presentations:
-                raise ValueError(f"Presentation {pid} not found")
-            return pid
-        if len(self.active_presentations) == 1:
-            return next(iter(self.active_presentations))
-        if len(self.active_presentations) == 0:
-            raise ValueError("No active presentation found. Call create_presentation first.")
-        raise ValueError(
-            f"Multiple presentations are active ({len(self.active_presentations)}). Pass presentation_id explicitly."
+        return self._resolve_optional_handle_id(
+            store=self.active_presentations,
+            raw_id=presentation_id,
+            not_found_msg="Presentation {hid} not found",
+            empty_msg="No active presentation found. Call create_presentation first.",
+            multi_msg_fn=lambda: (
+                f"Multiple presentations are active ({len(self._visible_entries(self.active_presentations))}). Pass presentation_id explicitly."
+            ),
         )
 
     def _resolve_layout_index(self, prs: Presentation, layout: str) -> int:
@@ -102,23 +93,22 @@ class PowerPointController:
     def _clean_bullet_lines(text: str) -> str:
         """Strip redundant leading bullet glyphs so PowerPoint placeholders never render double bullets."""
         return "\n".join(
-            re.sub(r"^\s*(?:[•●◦▪▫–—\-*]|\d+\.)\s+", "", line)
-            if re.match(r"^\s*[•●◦▪▫\-*]\s+", line)
-            else line
+            re.sub(r"^\s*[•●◦▪▫–—\-*]\s+", "", line)
             for line in text.splitlines()
         )
 
     def _find_slide(self, slide_id: Optional[str]):
         """Find (presentation_id, slide_id, slide_obj) by slide_id, or latest slide if omitted with 1 active deck."""
+        visible = self._visible_entries(self.active_presentations)
         if slide_id and str(slide_id).strip():
             sid = str(slide_id).strip()
-            for pres_id, pres_data in self.active_presentations.items():
+            for pres_id, pres_data in visible.items():
                 if sid in pres_data["slides"]:
                     return pres_id, sid, pres_data["slides"][sid]["slide_object"]
             raise ValueError(f"Slide {sid} not found")
-        if len(self.active_presentations) == 1:
-            pres_id = next(iter(self.active_presentations))
-            slides_dict = self.active_presentations[pres_id]["slides"]
+        if len(visible) == 1:
+            pres_id = next(iter(visible))
+            slides_dict = visible[pres_id]["slides"]
             if slides_dict:
                 sid = list(slides_dict.keys())[-1]
                 return pres_id, sid, slides_dict[sid]["slide_object"]
@@ -144,9 +134,11 @@ class PowerPointController:
             self._evict_if_needed()
             presentation_id = str(uuid.uuid4())
             
-            # Create presentation using python-pptx (explicit template -> M365_MCP_PPT_TEMPLATE -> 16:9 blank)
+            eff_template = template_path
+            if not eff_template and isinstance(theme, str) and theme.strip().lower().endswith((".pptx", ".potx")):
+                eff_template = theme.strip()
             resolved_template = resolve_template_path(
-                template_path,
+                eff_template,
                 default_env_var="M365_MCP_PPT_TEMPLATE",
                 allowed_extensions=(".pptx", ".potx"),
             )
@@ -169,11 +161,8 @@ class PowerPointController:
                 if title_slide.shapes.title:
                     title_slide.shapes.title.text = title
             
-            # Track temp path (deferred disk write until save_presentation)
-            temp_file = self.temp_dir / f"{presentation_id}.pptx"
-            
             # Register Slide 1 so callers can immediately add subtitle/text/notes to it
-            now_ts = asyncio.get_event_loop().time()
+            now_ts = time.time()
             first_slide_id = str(uuid.uuid4())
             first_slide_meta = {
                 "slide_id": first_slide_id,
@@ -183,12 +172,13 @@ class PowerPointController:
                 "created_at": now_ts,
             }
             
-            # Store presentation metadata
+            # Store presentation metadata (file_path is None until save_presentation writes to disk)
             presentation_data = {
                 "presentation_id": presentation_id,
                 "title": title,
                 "theme": theme,
-                "file_path": str(temp_file),
+                "file_path": None,
+                "is_temporary": True,
                 "slide_count": len(prs.slides),
                 "first_slide_id": first_slide_id,
                 "slides": [{"slide_id": first_slide_id, "index": 0, "layout": "Title Slide"}],
@@ -201,6 +191,7 @@ class PowerPointController:
                 "metadata": presentation_data,
                 "pptx_object": prs,
                 "dirty": True,
+                "session_id": self._current_session_id(),
                 "slides": {
                     first_slide_id: {
                         "metadata": first_slide_meta,
@@ -225,37 +216,43 @@ class PowerPointController:
         """Add a new slide to a presentation."""
         try:
             presentation_id = self._resolve_presentation_id(presentation_id)
-            prs = self.active_presentations[presentation_id]["pptx_object"]
-            slide_id = str(uuid.uuid4())
-            
-            layout_index = self._resolve_layout_index(prs, layout)
-            slide_layout = prs.slide_layouts[layout_index]
-            slide = prs.slides.add_slide(slide_layout)
-            slide_index = len(prs.slides) - 1
-            
-            # Store slide metadata
-            slide_data = {
-                "slide_id": slide_id,
-                "presentation_id": presentation_id,
-                "layout": layout,
-                "index": slide_index,
-                "created_at": asyncio.get_event_loop().time()
-            }
-            
-            self.active_presentations[presentation_id]["slides"][slide_id] = {
-                "metadata": slide_data,
-                "slide_object": slide
-            }
-            self.active_presentations[presentation_id]["dirty"] = True
-            
-            # Update presentation metadata
-            self.active_presentations[presentation_id]["metadata"]["slide_count"] = len(prs.slides)
-            self.active_presentations[presentation_id]["metadata"].setdefault("slides", []).append({
-                "slide_id": slide_id,
-                "index": slide_index,
-                "layout": layout,
-            })
-            
+            async with self._get_handle_lock(presentation_id):
+                prs = self.active_presentations[presentation_id]["pptx_object"]
+                slide_id = str(uuid.uuid4())
+
+                layout_index = self._resolve_layout_index(prs, layout)
+                slide_layout = prs.slide_layouts[layout_index]
+                slide = prs.slides.add_slide(slide_layout)
+                slide_index = len(prs.slides) - 1
+                if position is not None and 0 <= int(position) < slide_index:
+                    target_pos = int(position)
+                    sld_id_lst = prs.slides._sldIdLst
+                    new_el = sld_id_lst[-1]
+                    sld_id_lst.remove(new_el)
+                    sld_id_lst.insert(target_pos, new_el)
+                    slide_index = target_pos
+
+                slide_data = {
+                    "slide_id": slide_id,
+                    "presentation_id": presentation_id,
+                    "layout": layout,
+                    "index": slide_index,
+                    "created_at": time.time(),
+                }
+
+                self.active_presentations[presentation_id]["slides"][slide_id] = {
+                    "metadata": slide_data,
+                    "slide_object": slide,
+                }
+                self.active_presentations[presentation_id]["dirty"] = True
+
+                self.active_presentations[presentation_id]["metadata"]["slide_count"] = len(prs.slides)
+                self.active_presentations[presentation_id]["metadata"].setdefault("slides", []).append({
+                    "slide_id": slide_id,
+                    "index": slide_index,
+                    "layout": layout,
+                })
+
             logger.info(f"Added slide to presentation {presentation_id}")
             return slide_data
             
@@ -274,9 +271,21 @@ class PowerPointController:
             if not slides or not isinstance(slides, list):
                 raise ValueError("slides must be a non-empty list of slide specification dicts.")
 
+            async with self._get_handle_lock(presentation_id):
+                return await self._batch_add_slides_locked(presentation_id, slides)
+        except Exception as e:
+            logger.error(f"Failed to batch-add slides: {e}")
+            raise
+
+    async def _batch_add_slides_locked(
+        self,
+        presentation_id: str,
+        slides: List[Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        if True:
             entry = self.active_presentations[presentation_id]
             prs = entry["pptx_object"]
-            now_ts = asyncio.get_event_loop().time()
+            now_ts = time.time()
             added_summaries: List[Dict[str, Any]] = []
 
             for spec in slides:
@@ -353,9 +362,6 @@ class PowerPointController:
                 "total_slides": len(prs.slides),
                 "slides": added_summaries,
             }
-        except Exception as e:
-            logger.error(f"Failed to batch-add slides: {e}")
-            raise
     
     async def add_text(
         self,
@@ -367,47 +373,45 @@ class PowerPointController:
         """Add text to a slide."""
         try:
             presentation_id, slide_id, slide_obj = self._find_slide(slide_id)
-            
-            # Add text based on placeholder type (never let 'content'/'subtitle' overwrite title!)
-            ph = (placeholder or "content").strip().lower()
-            title_shape = slide_obj.shapes.title
-            if ph == "title" and title_shape:
-                text_frame = title_shape.text_frame
-                text_frame.text = text
-            elif ph in {"content", "body", "subtitle"}:
-                target_placeholder = None
-                for shape in slide_obj.placeholders:
-                    if title_shape is not None and shape == title_shape:
-                        continue
-                    if hasattr(shape, "text_frame") and shape.text_frame:
-                        target_placeholder = shape
-                        break
-                if target_placeholder:
-                    cleaned_text = self._clean_bullet_lines(text) if ph in {"content", "body"} else text
-                    text_frame = target_placeholder.text_frame
-                    text_frame.text = cleaned_text
+            async with self._get_handle_lock(presentation_id):
+                ph = (placeholder or "content").strip().lower()
+                title_shape = slide_obj.shapes.title
+                if ph == "title" and title_shape:
+                    text_frame = title_shape.text_frame
+                    text_frame.text = text
+                elif ph in {"content", "body", "subtitle"}:
+                    target_placeholder = None
+                    for shape in slide_obj.placeholders:
+                        if title_shape is not None and shape == title_shape:
+                            continue
+                        if hasattr(shape, "text_frame") and shape.text_frame:
+                            target_placeholder = shape
+                            break
+                    if target_placeholder:
+                        cleaned_text = self._clean_bullet_lines(text) if ph in {"content", "body"} else text
+                        text_frame = target_placeholder.text_frame
+                        text_frame.text = cleaned_text
+                    else:
+                        left = Inches(1)
+                        top = Inches(1.8 if ph != "subtitle" else 3.8)
+                        width = Inches(8)
+                        height = Inches(4.5 if ph != "subtitle" else 1.2)
+                        textbox = slide_obj.shapes.add_textbox(left, top, width, height)
+                        text_frame = textbox.text_frame
+                        text_frame.text = text
                 else:
                     left = Inches(1)
-                    top = Inches(1.8 if ph != "subtitle" else 3.8)
+                    top = Inches(1.8)
                     width = Inches(8)
-                    height = Inches(4.5 if ph != "subtitle" else 1.2)
+                    height = Inches(4.5)
                     textbox = slide_obj.shapes.add_textbox(left, top, width, height)
                     text_frame = textbox.text_frame
                     text_frame.text = text
-            else:
-                left = Inches(1)
-                top = Inches(1.8)
-                width = Inches(8)
-                height = Inches(4.5)
-                textbox = slide_obj.shapes.add_textbox(left, top, width, height)
-                text_frame = textbox.text_frame
-                text_frame.text = text
-            
-            # Apply formatting if provided
-            if formatting and text_frame:
-                await self._apply_text_formatting(text_frame, formatting)
-            
-            self.active_presentations[presentation_id]["dirty"] = True
+
+                if formatting and text_frame:
+                    await self._apply_text_formatting(text_frame, formatting)
+
+                self.active_presentations[presentation_id]["dirty"] = True
             logger.info(f"Added text to slide {slide_id}")
             return {
                 "status": "success",
@@ -433,21 +437,18 @@ class PowerPointController:
             position = position or {"x": 1.0, "y": 1.0}
             size = size or {"width": 4.0, "height": 3.0}
             
-            # Handle image source
             if image_source.startswith(("http://", "https://")):
                 raise NotImplementedError("URL image download not yet implemented")
-            else:
-                image_path = Path(image_source).expanduser().resolve()
-                if not image_path.exists():
-                    raise FileNotFoundError(f"Image file not found: {image_source}")
-            
+            image_path = resolve_file_path(image_source, must_exist=True)
+
             left = Inches(position.get("x", 1))
             top = Inches(position.get("y", 1))
             width = Inches(size.get("width", 4))
             height = Inches(size.get("height", 3))
-            
-            slide_obj.shapes.add_picture(str(image_path), left, top, width, height)
-            self.active_presentations[presentation_id]["dirty"] = True
+
+            async with self._get_handle_lock(presentation_id):
+                slide_obj.shapes.add_picture(str(image_path), left, top, width, height)
+                self.active_presentations[presentation_id]["dirty"] = True
             
             logger.info(f"Added image to slide {slide_id}")
             return {
@@ -470,11 +471,11 @@ class PowerPointController:
         """Add speaker notes to a slide."""
         try:
             presentation_id, slide_id, slide_obj = self._find_slide(slide_id)
-            notes_slide = slide_obj.notes_slide
-            text_frame = notes_slide.notes_text_frame
-            text_frame.text = notes
-            
-            self.active_presentations[presentation_id]["dirty"] = True
+            async with self._get_handle_lock(presentation_id):
+                notes_slide = slide_obj.notes_slide
+                text_frame = notes_slide.notes_text_frame
+                text_frame.text = notes
+                self.active_presentations[presentation_id]["dirty"] = True
             logger.info(f"Added speaker notes to slide {slide_id}")
             return {
                 "status": "success",
@@ -495,30 +496,37 @@ class PowerPointController:
         """Save a presentation to file."""
         try:
             presentation_id = self._resolve_presentation_id(presentation_id)
-            prs = self.active_presentations[presentation_id]["pptx_object"]
-            save_path = resolve_file_path(file_path, must_exist=False, for_write=True)
-            
-            save_path.parent.mkdir(parents=True, exist_ok=True)
-            
-            if format.lower() == "pptx":
-                await asyncio.to_thread(atomic_save_via_temp, prs.save, save_path)
-            elif format.lower() == "pdf":
-                pptx_path = save_path.with_suffix(".pptx")
-                await asyncio.to_thread(atomic_save_via_temp, prs.save, pptx_path)
-                logger.warning(f"PDF export not implemented, saved as PPTX: {pptx_path}")
-                save_path = pptx_path
+            entry = self.active_presentations[presentation_id]
+            prs = entry["pptx_object"]
+            fmt = (format or "pptx").strip().lower().lstrip(".")
+            if fmt != "pptx":
+                raise ValueError(
+                    f"Unsupported presentation format '{format}': only format='pptx' is supported by save_presentation."
+                )
+
+            if file_path and str(file_path).strip():
+                save_path = resolve_file_path(file_path, must_exist=False, for_write=True)
             else:
-                raise ValueError(f"Unsupported format: {format}")
-            
-            self.active_presentations[presentation_id]["metadata"]["file_path"] = str(save_path)
-            self.active_presentations[presentation_id]["dirty"] = False
-            
+                existing_fp = entry["metadata"].get("file_path")
+                if not existing_fp or entry["metadata"].get("is_temporary", True):
+                    raise ValueError("Presentation has no saved path yet; provide file_path to save.")
+                save_path = assert_safe_write_path(Path(existing_fp))
+
+            if not save_path.suffix:
+                save_path = save_path.with_suffix(".pptx")
+            save_path.parent.mkdir(parents=True, exist_ok=True)
+            async with self._get_handle_lock(presentation_id):
+                await asyncio.to_thread(atomic_save_via_temp, prs.save, save_path)
+                entry["metadata"]["file_path"] = str(save_path)
+                entry["metadata"]["is_temporary"] = False
+                entry["dirty"] = False
+
             logger.info(f"Saved presentation to {save_path}")
             return {
                 "status": "success",
                 "presentation_id": presentation_id,
                 "file_path": str(save_path),
-                "format": format
+                "format": "pptx",
             }
             
         except Exception as e:
@@ -545,9 +553,12 @@ class PowerPointController:
             }
             color_val = formatting.get("color") or formatting.get("font_color")
             rgb_color = None
-            if isinstance(color_val, str) and color_val.lstrip("#") and len(color_val.lstrip("#")) == 6:
-                hex_color = color_val.lstrip("#")
-                rgb_color = RGBColor(*(int(hex_color[i:i+2], 16) for i in (0, 2, 4)))
+            if isinstance(color_val, str):
+                hex_color = color_val.strip().lstrip("#")
+                if len(hex_color) == 3 and re.fullmatch(r"[0-9A-Fa-f]{3}", hex_color):
+                    hex_color = "".join(ch * 2 for ch in hex_color)
+                if len(hex_color) == 6 and re.fullmatch(r"[0-9A-Fa-f]{6}", hex_color):
+                    rgb_color = RGBColor(*(int(hex_color[i:i+2], 16) for i in (0, 2, 4)))
 
             for paragraph in text_frame.paragraphs:
                 if "font_size" in formatting:
@@ -566,15 +577,9 @@ class PowerPointController:
         except Exception as e:
             logger.warning(f"Failed to apply some text formatting: {e}")
     
-    async def get_presentation_info(self, presentation_id: Optional[str] = None) -> Dict[str, Any]:
-        """Get information about a presentation."""
-        presentation_id = self._resolve_presentation_id(presentation_id)
-        return self.active_presentations[presentation_id]["metadata"]
-    
     async def list_presentations(self) -> List[Dict[str, Any]]:
-        """List all active presentations.
-        
-        Returns:
-            List of presentation metadata
-        """
-        return [data["metadata"] for data in self.active_presentations.values()]
+        """List all active presentations visible to the current MCP session."""
+        return [
+            data["metadata"]
+            for data in self._visible_entries(self.active_presentations).values()
+        ]

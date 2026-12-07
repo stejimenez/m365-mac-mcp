@@ -9,6 +9,31 @@ This project follows [Semantic Versioning (`MAJOR.MINOR.PATCH`)](https://semver.
 
 ---
 
+## [v3.0.0] - 2026-12-07
+
+### Added
+- **Frontier Mode for Large Multi-Tab Financial Models (`M365_MCP_MODE=frontier`, `src/frontier/`):** Isolated high-throughput analysis engine for 15 to 25 worksheet workbooks (up to 150 rows x 55 columns per sheet) on cloud and Frontier agents (`Google Antigravity`, `Gemini`, `Claude`, `GPT`). Remains completely dormant (`src/frontier/` never imported) in default `standard` mode so local LLM / Bionic schemas stay untouched. Adds 5 read-only tools when Excel is active in `M365_MCP_PROFILE` (`30` tools on `excel,compact`, `55` on `excel`, `88` on `full`):
+  - `excel_frontier_map`: Single-call workbook table of contents (sheet dimensions, hidden status, formula/uncached counts, header previews, and cross-sheet `sheet_dependency_graph`).
+  - `excel_frontier_read_sheets`: Coordinate-keyed sparse row and formula reader across 1 to 5 wide sheets (`max_rows=160, max_cols=60`, `row_range`/`col_range` slicing, optional `python-calamine` fast path via `requirements-frontier.txt`, and opt-in read-only `live_fallback=True` for uncached formulas).
+  - `excel_frontier_search`: Sub-50ms warm-cache value/formula/regex search across all tabs with row-label and column-header context (with ReDoS pattern/length guards).
+  - `excel_frontier_trace`: Multi-hop cross-sheet precedent and dependent dependency graph tracer (`direction="both"`, range summarization).
+  - `excel_frontier_audit`: Full 25-tab structural and SOX formula audit (Excel error tokens, broken cross-sheet links, circular references, R1C1 row-formula breaks, hardcoded literals inside formula rows, external links, and uncached formulas).
+  - Companion prompt added at `Sample Model Config/SYSTEM_PROMPT_FRONTIER.md`.
+- **Turnkey Google Antigravity Integration Suite (`antigravity/`):**
+  - **1-Command Zero-Dependency Installer (`antigravity/install.py`):** Auto-detects the virtual environment and repository root, renders mode-`0600` `mcp_config.json` files while preserving local user `env` overrides (`--check`, `--dry-run`, `--venv`, `--reset-config`, `--uninstall`), and installs plugins, Settings Apps, and `/sjr-agwsofficeinit`.
+  - **Versioned Plugins & Left-Panel Settings MCP Apps:** Packages `Sjr Excel 365 Mac MCP (v3.0.0)` (`excel-365-mac-mcp-sjr`) and `Sjr Word and PPT 365 MCP (v3.0.0)` (`word-ppt-365-mcp-sjr`), each bundled with an interactive Antigravity left-sidebar / side-pane Settings UI (`Excel MCP Settings` and `Word and PPT MCP Settings`) for configuring `M365_MCP_MODE`, `M365_MCP_PROFILE`, `M365_MCP_BACKGROUND_MODE`, `M365_MCP_LIVE_SYNC`, `M365_MCP_FORMULA_GUARD`, templates, write fences, timeouts, and debug logging.
+  - **Global Work Agent Workspace Initializer Skill (`/sjr-agwsofficeinit`):** Multilingual (`EN / FR / ES`) workspace setup wizard (`SKILL.md` + `scripts/init_workspace.py`) that scaffolds hidden `<WORKSPACE>/.agents/rules/work-agent.md` rules (invisible in Finder, auto-discovered by Antigravity) across 3 personas (**Institutional Finance V3.5 + Frontier**, **Executive M365 Office & Operations**, **Custom Domain**), offers optional 9 Finance Playbooks routing via `check_office_status(skill_name=...)`, optional structured folders (`inputs/`, `deliverables/`, `templates/` + `~$*` `.gitignore`), hard-stops if run inside the MCP server repo or OS roots, and runs live `check_office_status(working_dir=...)` verification.
+  - **Workspace-Scoped Antigravity Stress-Test Suite (`antigravity/ANTIGRAVITY_STRESS_TEST_SUITE.md`):** 9-Phase / 13-Chat validation suite covering all 91 endpoints strictly inside `<WORKSPACE>/`.
+- **Opt-In Streamable HTTP & SSE Transports with Bearer Auth & DNS-Rebinding Guards:** Configurable via `M365_MCP_TRANSPORT` (`stdio`, `streamable-http`, `sse`), `--host`, `--port`, `--path`, `M365_MCP_AUTH_TOKEN` (constant-time `hmac.compare_digest` Bearer middleware, mandatory on non-loopback interfaces), and `M365_MCP_ALLOWED_HOSTS` / `M365_MCP_ALLOWED_ORIGINS`.
+
+### Fixed & Hardened
+- **MCP SDK v2 Modern `2026-07-28` Per-Connection Session Persistence (`_extract_session_key`):** Fixed per-request `Connection.from_envelope` handle and `working_dir` amnesia on modern MCP `2026-07-28` duplex clients (including Google Antigravity) by keying session isolation on explicit transport `session_id` or the persistent unwrapped `NotifyOnlyOutbound` `JSONRPCDispatcher`, while keeping concurrent client pipes isolated.
+- **Session-Isolated Handle Store & Subprocess Reaper (`src/utils/handle_store.py`, `src/integrations/applescript/base.py`):** Isolated active Excel, Word, and PowerPoint in-memory handles per MCP session (`HandleLockMixin._visible_entries`), bound per-handle `asyncio.Lock` instances weakly per event loop, enforced `process.kill(); await process.wait()` child reaping + `CancelledError` propagation across AppleScript and LaunchServices subprocess calls, and raised the default ZIP uncompressed XML ceiling to `500 MB` (`100 MB` on `.dotx`/`.potx` templates) for 25-tab workbooks.
+- **Key-Value & Data Validation Dropdown Header Guard (`sheet_layout.py`, `formatter.py`):** Prevented 2-to-4-column `Summary` and `Assumptions` body rows containing Excel Data Validation dropdowns or string inputs (such as `Active Scenario | Base` or `Accounting Basis | US GAAP`) from being misclassified as a second stacked dark-navy header row (`#1F4E79`), keeping `freeze_panes` at `B2` and styling interactive dropdown selectors and string assumption inputs in Wall Street Input Blue (`#0000FF`).
+- **Expanded Automated Test Suite:** Grew test coverage to **81 passing tests** across `test_basic.py`, `test_excel.py`, `test_frontier_mode.py`, `test_antigravity_suite.py`, and `test_word_excel_rw.py` (including automated anonymization, writing-style, and plugin-version drift locks).
+
+---
+
 ## [v2.4.0] - 2026-11-25
 
 ### Added

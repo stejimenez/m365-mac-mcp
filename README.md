@@ -2,7 +2,7 @@
 
 *Dual-mode (file-level + live AppleScript) MCP server for Microsoft Excel, Word, and PowerPoint — verified on **macOS 27.x** & **Microsoft Office 16.x** (`m365-mac-mcp`).*
 
-![Release](https://img.shields.io/badge/Release-v2.4.0-blue)
+![Release](https://img.shields.io/badge/Release-v3.0.0-blue)
 ![macOS](https://img.shields.io/badge/macOS-27.x%20(Apple%20Silicon)-000000?logo=apple)
 ![Microsoft Office](https://img.shields.io/badge/Microsoft%20Office%20for%20Mac-16.x-D83B01?logo=microsoftoffice)
 ![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)
@@ -13,8 +13,8 @@ A Model Context Protocol (MCP) server (`m365-mac-mcp`) that enables AI assistant
 
 This server combines **fast file-level manipulation** (`openpyxl`, `python-docx`, `python-pptx`) with **hardened live macOS Office automation** via AppleScript (`osascript`) for real-time Excel formula recalculation, live Word editing, and seamless view-preserving sync with open workbooks.
 
-> **Author:** Sterling Jimenez, Ph.D. (stejimenez@gmail.com)  
-> **Licensing:** [Custom Non-Commercial / Source-Available License](LICENSE) — **free for personal & academic use**; **commercial license required** for business/commercial use (`stejimenez@gmail.com`). Not an official Microsoft MCP Server.
+> **Author:** Sterling Jimenez, Ph.D. (development@sterlingjimenez.com)  
+> **Licensing:** [Custom Non-Commercial / Source-Available License](LICENSE): **free for personal & academic use**; **commercial license required** for business/commercial use (`development@sterlingjimenez.com`). Not an official Microsoft MCP Server.
 
 ---
 
@@ -30,7 +30,8 @@ This server combines **fast file-level manipulation** (`openpyxl`, `python-docx`
   - **Deduplicated Word reads (`read_document`) & 1-call PowerPoint decks (`batch_add_slides`):** Word reads cut tokens by **~40%–50%**, and `batch_add_slides` builds a 6-slide boardroom deck in **3 MCP calls instead of 26 (-88.5% round-trips)**.
   - **Compacted MCP tool schemas** strip Pydantic `"title"`, redundant `"default": null`, and verbose nullable `anyOf` wrappers (**-35%** per-turn schema overhead) while preserving full runtime validation.
 - **Live Excel Auto-Sync (`M365_MCP_LIVE_SYNC=auto`) & Dirty-Save Protection:** When `save_workbook` writes to a file already open in Excel with no unsaved edits, it captures window bounds, active sheet, zoom, scroll position, and selection, reloads the saved file, and restores your exact view. If you have unsaved manual edits in Excel, it refuses to overwrite. Likewise, `excel_live_save` and `word_live_save` refuse to clobber unsaved in-memory edits (`UnsavedInMemoryEditsError`).
-- **Composable Tool Profiles (`M365_MCP_PROFILE`):** Trim the exposed toolset (e.g., `excel,compact`, `excel`, `word`, `word,powerpoint`) to cut schema token overhead by up to 65%+ on local LLMs (LM Studio / Bionic).
+- **Composable Tool Profiles (`M365_MCP_PROFILE`) & Isolated Frontier Mode (`M365_MCP_MODE=frontier`):** Trim the exposed toolset (for example, `excel,compact`, `excel`, `word`, `word,powerpoint`) to cut schema token overhead by up to 65%+ on local LLMs, or enable `M365_MCP_MODE=frontier` on cloud/Antigravity agents to add 5 high-throughput 15-to-25-tab graph, search, multi-hop trace, sparse-read, and full-workbook audit tools (`88` total endpoints in `full`, `30` in `excel,compact`, `55` in `excel`).
+- **Turnkey Google Antigravity Suite (`antigravity/`):** Ships a 1-command zero-dependency installer (`python3 antigravity/install.py`) packaging **`Sjr Excel 365 Mac MCP (v3.0.0)`**, **`Sjr Word and PPT 365 MCP (v3.0.0)`**, dedicated left-panel Settings MCP Apps (`Excel MCP Settings` and `Word and PPT MCP Settings`), the **`/sjr-agwsofficeinit`** Work Agent Workspace Initializer skill, and a 9-Phase / 91-Endpoint Workspace-scoped stress-test suite.
 - **Hardened & Modular for Modern macOS & Office for Mac:**
   - Verified on macOS (Apple Silicon) with **Microsoft Excel 16.115** and **Microsoft Word 16.115.1**, built on clean modular domain mixins (`src/controllers/excel/*` and `src/integrations/applescript/*`) behind stable facades.
   - Per-event-loop `asyncio.Lock` AppleEvent serialization, per-workbook mutation locks, session-scoped `working_dir` isolation (`ContextVar`), strict write-fence controls (`M365_MCP_BLOCKED_DIRS`, `M365_MCP_RESTRICT_WRITE_TO_PROJECT_DIR`), and unified Away-From-Keyboard (`awaiting_user_action: true`) hard-stop guards.
@@ -136,7 +137,6 @@ This server was developed, benchmarked, and end-to-end verified on the following
    - `python-docx>=1.1.0`
    - `openpyxl>=3.1.2`
    - `python-pptx>=1.0.0`
-   - `aiofiles>=23.2.1`, `typing-extensions>=4.12.0`
    - `pytest>=8.0.0`, `pytest-asyncio>=0.23.0`
 
 3. **Grant macOS Automation permissions**
@@ -161,6 +161,7 @@ This server was developed, benchmarked, and end-to-end verified on the following
 | Variable | Default | Description |
 | --- | --- | --- |
 | `M365_MCP_PROFILE` | `full` | Comma-separated, case-insensitive tool profile filter (see table below). *(Legacy `OFFICE_MCP_PROFILE` also accepted.)* |
+| `M365_MCP_MODE` | `standard` | `standard` (default, zero change to local LLM / Bionic tools) or `frontier` (loads isolated `src/frontier/` overlay with 5 high-throughput Excel analysis tools for 15 to 25 worksheet, 150x55 models on Gemini, Claude, and GPT). |
 | `M365_MCP_LIVE_SYNC` | `auto` | `auto` (reloads open saved Excel workbooks with view restore on `save_workbook`) or `off`. *(Legacy `OFFICE_MCP_LIVE_SYNC` also accepted.)* |
 | `M365_MCP_FORMULA_GUARD` | `literals_only` | Protects existing Excel formulas from accidental overwrites: `literals_only` (default), `strict`, or `off`. *(Legacy `OFFICE_MCP_FORMULA_GUARD` also accepted.)* |
 | `M365_MCP_BACKGROUND_MODE` | `no_focus` | Focus-safe background multitasking: `no_focus` (default — never steals OS focus via `open -g -j`, ignores LLM `activate=True`, minimizes newly opened MCP Office windows, and restores your active Excel workbook/Word doc), `strict` (hides newly opened MCP windows), or `off` (legacy foreground behavior). |
@@ -174,8 +175,17 @@ This server was developed, benchmarked, and end-to-end verified on the following
 | `M365_MCP_OUTPUT_DIR` | *(unset / none)* | Optional Priority #3 fallback folder for bare relative filenames when no explicit path (#1) and no active Project Working Folder (#2) is configured. Writes inside the MCP server's own project folder are always blocked. |
 | `M365_MCP_BLOCKED_DIRS` | *(unset / none)* | Optional colon- or semicolon-separated list of directories blocked for all file-writing tools (e.g., `~/Desktop/Private:~/Documents/Archive`). Triggers an immediate `PermissionError` + `HARD STOP`. |
 | `M365_MCP_RESTRICT_WRITE_TO_PROJECT_DIR` | `false` | When `true`, restricts all Office file writes strictly to the active session's Project Working Folder (or `M365_MCP_OUTPUT_DIR`), blocking writes anywhere else. |
+| `M365_MCP_MAX_UNCOMPRESSED_MB` | `500` | Uncompressed ZIP XML safety limit in megabytes for `.xlsx`, `.xlsm`, `.docx`, and `.pptx` files (blocks zip-bomb archives before parsing while accommodating 15 to 25 worksheet workbooks; `.potx`/`.dotx` templates use a 100 MB ceiling). |
 | `M365_MCP_GRANT_ACCESS_TIMEOUT` | `45.0` | Extended AppleScript timeout (clamped `15–55s`, safely under MCP client caps) when opening files *outside* the active Project Working Folder so macOS `Grant Access` prompts have room without hanging unattended runs. |
 | `M365_MCP_DEBUG_LOG` | *(unset / off)* | Optional local JSONL file path to log every MCP tool call, arguments, latency (ms), warnings, and errors for debugging. |
+| `M365_MCP_TRANSPORT` | `stdio` | Transport protocol: `stdio` (default for Antigravity, Bionic, LM Studio, Claude Desktop, and CLIs), `streamable-http` (opt-in HTTP MCP endpoint), or `sse`. Also configurable via `--transport`. |
+| `M365_MCP_HOST` | `127.0.0.1` | Bind host for HTTP transports (also `--host`). Non-loopback hosts require `M365_MCP_AUTH_TOKEN`. |
+| `M365_MCP_PORT` | `8000` | Bind port for HTTP transports (also `--port`). |
+| `M365_MCP_HTTP_PATH` | `/mcp` | Endpoint path for `streamable-http` (`/sse` for `sse`; also `--path`). |
+| `M365_MCP_HTTP_STATELESS` | `false` | Set `true` (or `--stateless`) for stateless Streamable HTTP; keep `false` (default) to preserve in-memory workbook/document handles across calls. |
+| `M365_MCP_AUTH_TOKEN` | *(unset / none)* | Optional Bearer token enforced via `Authorization: Bearer <token>` on HTTP transports (required when binding beyond loopback). |
+| `M365_MCP_ALLOWED_HOSTS` | *(unset / localhost)* | Optional comma-separated extra `Host` headers allowed by DNS-rebinding protection (for example, a Cloudflare Tunnel or Tailscale Funnel hostname). Matching `http://` and `https://` `Origin` headers are auto-allowed. |
+| `M365_MCP_ALLOWED_ORIGINS` | *(auto-derived)* | Optional comma-separated extra `Origin` headers allowed on HTTP/SSE transports when a web connector runs on a separate UI origin. |
 
 ### Tool Profiles (`M365_MCP_PROFILE`)
 
@@ -188,13 +198,27 @@ To keep context usage low and tool selection fast on local models (such as LM St
 | `word` | 26 | ~2.3K | Word-only document creation, styling, and live automation |
 | `powerpoint` | 9 | ~0.7K | PowerPoint-only slide decks (including 1-call `batch_add_slides`) |
 | `word,powerpoint` | 34 | ~2.8K | Secondary MCP entry for Word + PowerPoint |
-| `compact` | 39 | ~3.9K | Core Excel + Word + `batch_add_slides` combined |
+| `compact` | 41 | ~4.1K | Core Excel, Word, and PowerPoint (`create_presentation`, `batch_add_slides`, `save_presentation`) combined |
 | `excel,word` | 75 | ~7.3K | Full Excel + Word without PowerPoint |
 | `full` *(default)* | 83 | ~7.8K | All Excel, Word, and PowerPoint tools |
 
 - Values are **case-insensitive** (`EXCEL,COMPACT`, `Excel,Compact`, `excel,compact`, or `XLS,Compact` are equivalent) and accept any comma-separated combination of `excel` (`xls`/`xlsx`), `word` (`doc`/`docx`), `powerpoint` (`ppt`/`pptx`), and `compact`.
 - Unknown values log a warning to `stderr` and fall back safely to `full`.
 - Call `check_office_status` (or read `m365-mac-mcp://status`) at any time to inspect the active profile, registered tool count, `live_sync_mode`, `formula_guard_mode`, and `background_mode`.
+
+### Frontier Mode (`M365_MCP_MODE=frontier`)
+
+Set `M365_MCP_MODE=frontier` when connecting cloud frontier models (Google Gemini, Anthropic Claude, OpenAI GPT) to analyze or audit large workbooks (**15 to 25 worksheets**, up to **150 rows x 55 columns** per sheet). When unset or `standard`, `src/frontier/` is never imported and local/Bionic tool schemas remain untouched.
+
+- **Optional Fast Reader:** Install `pip install -r requirements-frontier.txt` (`python-calamine>=0.3.0`) for 5x to 10x faster disk value loading with automatic `openpyxl` fallback.
+- **Profile Interaction:** Registers the 5 read-only Frontier Excel tools whenever Excel is enabled in `M365_MCP_PROFILE` (`full`, `excel`, `excel,compact`) and skips them on non-Excel profiles (`word,powerpoint`).
+- **5 Dedicated Tools:**
+  1. `excel_frontier_map`: 1-call TOC (dimensions, hidden state, formula/uncached counts, header previews, cross-sheet dependency graph).
+  2. `excel_frontier_read_sheets`: Reads 1 to 5 wide sheets (up to `160 x 60`) as coordinate-keyed sparse rows (`{"14": {"A": "EBITDA", "AU": 4500}}`) + sparse formula maps, with opt-in read-only `live_fallback=true` for uncached formulas.
+  3. `excel_frontier_search`: Sub-50ms cross-sheet value/formula/regex search with row label and column header context.
+  4. `excel_frontier_trace`: Multi-hop cross-sheet precedent and dependent tracer with range-node summarization.
+  5. `excel_frontier_audit`: Full 25-tab audit for Excel errors, broken cross-sheet links, circular refs, R1C1 row-formula breaks, hardcoded literals, external links, and uncached formulas.
+- **Companion Prompt:** See [`Sample Model Config/SYSTEM_PROMPT_FRONTIER.md`](Sample%20Model%20Config/SYSTEM_PROMPT_FRONTIER.md).
 
 ### Live Excel Auto-Sync (`M365_MCP_LIVE_SYNC`)
 
@@ -224,6 +248,16 @@ Prevents live Office automation (`excel_live_open`, `excel_live_create`, `word_l
 ---
 
 ### MCP Client Configuration
+
+#### For Google Antigravity (Frontier Plugins, Settings Apps & `/sjr-agwsofficeinit`)
+
+Run the 1-command installer from the repository root to install **`Sjr Excel 365 Mac MCP`** (30 Frontier + Compact tools + **Excel MCP Settings** left-panel UI), **`Sjr Word and PPT 365 MCP`** (34 tools + **Word and PPT MCP Settings** left-panel UI), and the global **`/sjr-agwsofficeinit`** Work Agent Workspace Initializer skill:
+
+```bash
+python3 antigravity/install.py
+```
+
+See [**`antigravity/README.md`**](antigravity/README.md) for full setup documentation and [**`antigravity/ANTIGRAVITY_STRESS_TEST_SUITE.md`**](antigravity/ANTIGRAVITY_STRESS_TEST_SUITE.md) for the 9-Phase Workspace-scoped stress-test suite.
 
 #### For Bionic / LM Studio (Recommended Local-Model Setup)
 
@@ -280,6 +314,34 @@ Edit your Cline MCP settings:
   }
 }
 ```
+
+#### For Gemini Mac App & Gemini CLI
+
+- **Local `stdio` (Gemini CLI `~/.gemini/settings.json` or `stdio`-capable desktop clients):**
+```json
+{
+  "mcpServers": {
+    "m365-mac-mcp": {
+      "command": "/path/to/m365-mac-mcp/.venv/bin/python",
+      "args": ["/path/to/m365-mac-mcp/src/m365_mac_mcp_server.py"],
+      "env": {
+        "M365_MCP_PROFILE": "full",
+        "M365_MCP_LIVE_SYNC": "auto"
+      }
+    }
+  }
+}
+```
+- **Opt-in Streamable HTTP (for URL-based Gemini Mac App connectors):**
+```bash
+M365_MCP_PROFILE=full \
+M365_MCP_LIVE_SYNC=auto \
+M365_MCP_AUTH_TOKEN="<your-random-secret>" \
+/path/to/m365-mac-mcp/.venv/bin/python /path/to/m365-mac-mcp/src/m365_mac_mcp_server.py \
+  --transport streamable-http --host 127.0.0.1 --port 8000 --path /mcp
+```
+  Connect your client to `http://127.0.0.1:8000/mcp` (or your HTTPS tunnel URL, adding the tunnel hostname to `M365_MCP_ALLOWED_HOSTS`) with header `Authorization: Bearer <your-random-secret>`.
+- **macOS Permissions Note:** When launched via `stdio` by Gemini.app, macOS grants Automation (Excel/Word AppleScript) and Files & Folders permissions to **Gemini.app** independently of Antigravity, Bionic, or Terminal. All tools declare MCP `ToolAnnotations` (`readOnlyHint`, `destructiveHint`, `openWorldHint=false`) and Gemini-safe schemas with zero `anyOf` nodes.
 
 ---
 
@@ -467,6 +529,7 @@ m365-mac-mcp/
 ├── src/
 │   ├── m365_mac_mcp_server.py        # Main MCP server, tool registration, profiles & session hooks
 │   ├── office365_mcp_server.py       # Backwards-compatible deprecation shim
+│   ├── frontier/                     # Isolated Frontier Mode 15-25 tab engine (analyzer, dependency_graph, snapshot_cache, register)
 │   ├── controllers/
 │   │   ├── excel_controller.py       # ExcelController facade composing modular domain mixins
 │   │   ├── excel/                    # Modular Excel mixins (io_lifecycle, reader, writer, charts_tables, formatter, constants)
@@ -477,23 +540,34 @@ m365-mac-mcp/
 │   │   └── applescript/              # Modular AppleScript mixins (base, word_bridge, excel_core, excel_io, ppt_bridge)
 │   └── utils/
 │       ├── config.py                 # Env & JSON configuration
+│       ├── handle_store.py           # Event-loop-safe per-handle locks & MCP 2026-07-28 session visibility
 │       ├── logger.py                 # stderr-only structured logging
-│       ├── sheet_layout.py           # 2D semantic multi-table layout & Smart Magnitude analyzer
+│       ├── sheet_layout.py           # 2D semantic multi-table layout, dropdown guards & Smart Magnitude analyzer
 │       └── validators.py             # Session-scoped path resolution, write fences & atomic saves
+├── antigravity/
+│   ├── README.md                     # Google Antigravity from-scratch setup & usage guide
+│   ├── install.py                    # Zero-dependency installer/updater for plugins, Settings Apps & skill
+│   ├── ANTIGRAVITY_STRESS_TEST_SUITE.md  # 9-Phase / 13-Chat / 91-Endpoint Workspace-scoped stress test
+│   ├── plugins/                      # Anonymized Excel & Word-PPT plugins + interactive Settings MCP Apps
+│   └── skills/sjr-agwsofficeinit/    # Global `/sjr-agwsofficeinit` Work Agent Workspace Initializer skill
 ├── tests/
+│   ├── test_antigravity_suite.py
 │   ├── test_basic.py
+│   ├── test_excel.py
+│   ├── test_frontier_mode.py
 │   └── test_word_excel_rw.py
 ├── docs/
 │   ├── EXECUTIVE_COMPARISON_MATRIX.md          # Standalone 16GB/32GB/64GB M4 comparison matrix
 │   └── HARDWARE_AND_PROFILE_GUIDE.md           # 16GB/32GB/64GB M4 model & M365_MCP_PROFILE guide
 ├── Model-MCP Stress Test/
-│   └── STRESS_TEST_SUITE.md                    # 9-Phase / 12-Chat model-agnostic stress-test suite (all 83 tools)
+│   └── STRESS_TEST_SUITE.md                    # 9-Phase / 13-Chat model-agnostic stress-test suite (all 83 standard tools)
 ├── Sample Model Config/
 │   ├── SYSTEM_PROMPT.md                        # Recommended Qwen3.6 Finance & M365 system prompt
+│   ├── SYSTEM_PROMPT_FRONTIER.md               # Frontier Mode system prompt for Gemini, Claude & GPT
 │   ├── SYSTEM_PROMPT_GEMMA4_26B_A4B.md         # Dedicated Gemma 4 26B A4B system prompt
 │   ├── SYSTEM_PROMPT_GEMMA4_31B.md             # Dedicated Gemma 4 31B system prompt
 │   └── SYSTEM_PROMPT_NEMOTRON3_NANO_OMNI.md    # Dedicated Nemotron 3 Nano Omni system prompt
-├── skills/                                     # 9 Ready-to-use Finance Skills (SKILL.md) — see skills/README.md
+├── skills/                                     # 9 Ready-to-use Finance Skills (SKILL.md); see skills/README.md
 │   ├── README.md
 │   ├── financial-statement-extractor/SKILL.md
 │   ├── historical-3stmt-rebuilder/SKILL.md
@@ -505,6 +579,7 @@ m365-mac-mcp/
 │   ├── dcf-investment-template-builder/SKILL.md
 │   └── boardroom-brief-generator/SKILL.md
 ├── requirements.txt
+├── requirements-frontier.txt
 ├── LICENSE
 ├── NOTICE
 └── README.md
@@ -512,9 +587,9 @@ m365-mac-mcp/
 
 ## Author & License
 
-- **Author:** Sterling Jimenez, Ph.D. (stejimenez@gmail.com)
-- **Non-Commercial / Personal & Academic Use:** Free under the **Custom Non-Commercial / Source-Available License** — see [LICENSE](LICENSE).
-- **Commercial Use:** Requires a separate commercial license — contact **Sterling Jimenez, Ph.D.** at `stejimenez@gmail.com`.
+- **Author:** Sterling Jimenez, Ph.D. (development@sterlingjimenez.com)
+- **Non-Commercial / Personal & Academic Use:** Free under the **Custom Non-Commercial / Source-Available License**; see [LICENSE](LICENSE).
+- **Commercial Use:** Requires a separate commercial license; contact **Sterling Jimenez, Ph.D.** at `development@sterlingjimenez.com`.
 - **Upstream Attribution:** Preserved MIT attribution for the original `macos-office365-mcp-server` foundation is in [NOTICE](NOTICE).
 
 ## Acknowledgments

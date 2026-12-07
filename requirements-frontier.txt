@@ -1,0 +1,3 @@
+# Optional Frontier Mode Accelerator (M365_MCP_MODE=frontier)
+# Install with: pip install -r requirements-frontier.txt
+python-calamine>=0.3.0

@@ -3,6 +3,8 @@
 A comprehensive, **9-Phase (0A–0D Baseline + 1–8 Institutional) / 13-Chat** stress-test battery designed to benchmark **any LLM** (local or cloud — e.g., Qwen, Gemma, Llama, Nemotron, Claude, GPT, Gemini) on **any MCP client** (Bionic, LM Studio, Claude Desktop, Cline, VS Code, Cursor, Antigravity, etc.) connected to **`m365-mac-mcp`**.
 
 > **Scope:** Starts with fast baseline smoke tests (**Phases 0A–0D**) achieving **100% coverage across all 83 MCP tools** (`EXCEL,COMPACT` 25 tools, `EXCEL` Full 50 tools, `WORD,POWERPOINT` 34 tools) **plus Away-From-Keyboard (AFK) safety, scoped macOS `Grant Access` pause/resume, and MCP project-folder write-protection**, then escalates into heavy institutional finance builds, live recalculation, adversarial audits, and cross-app boardroom deliverables (**Phases 1–8**) covering all 7 non-import Finance Skills (`capex-project-analyzer`, `dcf-investment-template-builder`, `three-statement-projector`, `live-what-if-runner`, `model-auditor`, `wall-street-formatter`, `boardroom-brief-generator`) **without requiring external company financial statement imports**.
+>
+> **Google Antigravity Users:** Use the dedicated Workspace-scoped, 91-endpoint Frontier suite in [`../antigravity/ANTIGRAVITY_STRESS_TEST_SUITE.md`](../antigravity/ANTIGRAVITY_STRESS_TEST_SUITE.md).
 
 ---
 

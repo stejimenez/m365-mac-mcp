@@ -1,0 +1,13 @@
+{
+  "name": "excel-365-mac-mcp-sjr",
+  "displayName": "Sjr Excel 365 Mac MCP (v3.0.0)",
+  "version": "3.0.0",
+  "description": "Sjr's m365-mac-mcp (Excel Frontier + Compact, 30 tools) for mapping, auditing, building, formatting, and live recalculating .xlsx/.xlsm models on macOS, with the Excel MCP Settings left-panel app.",
+  "author": "Sterling Jimenez, Ph.D.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Check Microsoft Excel status, active Frontier tools, and open workbooks",
+    "Map and audit a multi-tab Excel financial model in Frontier mode",
+    "Build, format, and live-recalculate an institutional Excel model"
+  ]
+}

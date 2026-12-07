@@ -1,0 +1,31 @@
+{
+  "mcpServers": {
+    "word-ppt": {
+      "command": "{{PYTHON_BIN}}",
+      "args": [
+        "{{REPO_ROOT}}/src/m365_mac_mcp_server.py"
+      ],
+      "cwd": "{{REPO_ROOT}}",
+      "timeoutSeconds": 60,
+      "env": {
+        "PYTHONUNBUFFERED": "1",
+        "M365_MCP_MODE": "frontier",
+        "M365_MCP_PROFILE": "WORD,POWERPOINT",
+        "M365_MCP_BACKGROUND_MODE": "no_focus",
+        "M365_MCP_APPLESCRIPT_TIMEOUT": "30",
+        "M365_MCP_LOG_LEVEL": "WARNING"
+      }
+    },
+    "settings": {
+      "command": "{{PYTHON_BIN}}",
+      "args": [
+        "${PLUGIN_ROOT}/app/server.py"
+      ],
+      "cwd": "${PLUGIN_ROOT}/app",
+      "timeoutSeconds": 30,
+      "env": {
+        "PYTHONUNBUFFERED": "1"
+      }
+    }
+  }
+}

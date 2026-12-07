@@ -60,11 +60,19 @@ class ExcelIOMixin:
         keep_vba = False
 
         if template_path:
-            tpl = resolve_file_path(
+            from utils.config import assert_safe_zip_size, resolve_template_path
+
+            tpl = resolve_template_path(
+                template_path,
+                default_env_var="",
+                allowed_extensions=(".xlsx", ".xlsm", ".xltx"),
+            ) or resolve_file_path(
                 template_path, must_exist=True, extensions=[".xlsx", ".xlsm", ".xltx"]
             )
+            assert_safe_zip_size(tpl)
             keep_vba = tpl.suffix.lower() == ".xlsm"
             wb = await asyncio.to_thread(load_workbook, str(tpl), keep_vba=keep_vba)
+            wb.template = False
         else:
             wb = Workbook()
             ws = wb.active
@@ -189,6 +197,7 @@ class ExcelIOMixin:
             "temp_file": temp_file,
             "dirty": False,
             "header_metadata": resolved_header_meta,
+            "session_id": self._current_session_id(),
         }
         logger.info(f"Created workbook '{title}' ({workbook_id})")
         return sanitize_for_json(metadata)
@@ -224,6 +233,9 @@ class ExcelIOMixin:
             self._owned_temp_files.add(temp_file)
             working_path = temp_file
         else:
+            from utils.config import assert_safe_zip_size
+
+            assert_safe_zip_size(resolved)
             wb = await asyncio.to_thread(load_workbook, str(resolved), keep_vba=keep_vba)
             working_path = resolved
 
@@ -247,6 +259,7 @@ class ExcelIOMixin:
             "working_path": working_path,
             "temp_file": temp_file,
             "dirty": False,
+            "session_id": self._current_session_id(),
         }
         logger.info(f"Opened workbook '{resolved}' ({workbook_id})")
         return sanitize_for_json(metadata)
@@ -284,22 +297,28 @@ class ExcelIOMixin:
         entry = self._get_entry(workbook_id)
         workbook_id = entry["metadata"]["workbook_id"]
         saved_path = None
-        if save_before_close and not entry["metadata"].get("is_temporary", True):
+        if save_before_close:
+            if entry["metadata"].get("is_temporary", True):
+                raise ValueError(
+                    "Cannot save_before_close on an unsaved temporary workbook; call save_workbook(file_path=...) first."
+                )
             save_res = await self.save_workbook(workbook_id)
             saved_path = save_res.get("file_path") or str(entry["working_path"])
 
-        self.active_workbooks.pop(workbook_id, None)
-        try:
-            entry["workbook_object"].close()
-        except Exception:
-            pass
+        async with self._get_wb_lock(workbook_id):
+            self.active_workbooks.pop(workbook_id, None)
+            try:
+                entry["workbook_object"].close()
+            except (OSError, AttributeError):
+                pass
+        self._drop_wb_locks(workbook_id)
 
         temp_file = entry.get("temp_file")
         if temp_file and temp_file in self._owned_temp_files:
             try:
                 if temp_file.exists():
                     temp_file.unlink()
-            except Exception:
+            except OSError:
                 pass
             self._owned_temp_files.discard(temp_file)
 
@@ -323,21 +342,46 @@ class ExcelIOMixin:
     ) -> Dict[str, Any]:
         entry = self._get_entry(workbook_id)
         workbook_id = entry["metadata"]["workbook_id"]
-        wb = entry["workbook_object"]
-        if sheet_name in wb.sheetnames:
-            raise ValueError(f"Worksheet '{sheet_name}' already exists")
+        async with self._get_wb_lock(workbook_id):
+            wb = entry["workbook_object"]
+            if sheet_name in wb.sheetnames:
+                raise ValueError(f"Worksheet '{sheet_name}' already exists")
 
-        ws = wb.create_sheet(sheet_name, position) if position is not None else wb.create_sheet(sheet_name)
-        self._sync_metadata(entry)
-        await self._save_working_copy(entry)
+            ws = wb.create_sheet(sheet_name, position) if position is not None else wb.create_sheet(sheet_name)
+            self._sync_metadata(entry)
+            await self._save_working_copy(entry)
+            idx = wb.worksheets.index(ws)
+            names = list(wb.sheetnames)
 
         return {
             "status": "success",
             "workbook_id": workbook_id,
             "sheet_name": ws.title,
-            "sheet_index": wb.worksheets.index(ws),
-            "worksheets": list(wb.sheetnames),
+            "sheet_index": idx,
+            "worksheets": names,
         }
+
+    @staticmethod
+    def _rewrite_formula_sheet_rename(formula: str, old_name: str, new_name: str) -> str:
+        """Rewrite cross-sheet references from old_name! / 'old_name'! to new_name outside string literals."""
+        if not isinstance(formula, str) or not formula.startswith("=") or "!" not in formula:
+            return formula
+        needs_q = (
+            not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", new_name)
+            or bool(re.match(r"^[A-Za-z]{1,3}[0-9]+$", new_name))
+        )
+        repl_ref = f"'{new_name.replace(chr(39), chr(39)*2)}'!" if needs_q else f"{new_name}!"
+        old_escaped_q = re.escape(old_name.replace("'", "''"))
+        old_escaped_raw = re.escape(old_name)
+        token_re = re.compile(r'("(?:""|[^"])*")')
+        parts = token_re.split(formula)
+        q_pat = re.compile(r"'" + old_escaped_q + r"'!", re.IGNORECASE)
+        u_pat = re.compile(r"(^|[=(,+\-*/:; &<>^])" + old_escaped_raw + r"!", re.IGNORECASE)
+        for idx in range(0, len(parts), 2):
+            seg = q_pat.sub(lambda _m: repl_ref, parts[idx])
+            seg = u_pat.sub(lambda m: m.group(1) + repl_ref, seg)
+            parts[idx] = seg
+        return "".join(parts)
 
     async def rename_worksheet(
         self,
@@ -347,37 +391,53 @@ class ExcelIOMixin:
     ) -> Dict[str, Any]:
         entry = self._get_entry(workbook_id)
         workbook_id = entry["metadata"]["workbook_id"]
-        wb = entry["workbook_object"]
-        if old_name not in wb.sheetnames:
-            raise ValueError(f"Worksheet '{old_name}' not found")
-        if new_name in wb.sheetnames:
-            raise ValueError(f"Worksheet '{new_name}' already exists")
+        clean_new = (new_name or "").strip()
+        if not clean_new or len(clean_new) > 31 or re.search(r"[:\\/?*\[\]]", clean_new):
+            raise ValueError(
+                f"Invalid Excel worksheet name '{new_name}' (must be 1-31 chars and cannot contain : \\ / ? * [ ])"
+            )
+        async with self._get_wb_lock(workbook_id):
+            wb = entry["workbook_object"]
+            if old_name not in wb.sheetnames:
+                raise ValueError(f"Worksheet '{old_name}' not found")
+            if any(s.lower() == clean_new.lower() and s != old_name for s in wb.sheetnames):
+                raise ValueError(f"Worksheet '{clean_new}' already exists")
 
-        ws = wb[old_name]
-        ws.title = new_name
-        self._sync_metadata(entry)
-        await self._save_working_copy(entry)
+            ws = wb[old_name]
+            if old_name != clean_new:
+                if old_name.lower() == clean_new.lower():
+                    ws.title = f"_tmp_{uuid.uuid4().hex[:6]}"
+                ws.title = clean_new
+                for s_ws in wb.worksheets:
+                    for cell_obj in s_ws._cells.values():
+                        val = cell_obj.value
+                        if isinstance(val, str) and val.startswith("=") and "!" in val:
+                            cell_obj.value = self._rewrite_formula_sheet_rename(val, old_name, ws.title)
+            self._sync_metadata(entry)
+            await self._save_working_copy(entry)
+            names = list(wb.sheetnames)
 
         return {
             "status": "success",
             "workbook_id": workbook_id,
             "old_name": old_name,
             "new_name": ws.title,
-            "worksheets": list(wb.sheetnames),
+            "worksheets": names,
         }
 
     async def delete_worksheet(self, workbook_id: str, sheet_name: str) -> Dict[str, Any]:
         entry = self._get_entry(workbook_id)
         workbook_id = entry["metadata"]["workbook_id"]
-        wb = entry["workbook_object"]
-        if sheet_name not in wb.sheetnames:
-            raise ValueError(f"Worksheet '{sheet_name}' not found")
-        if len(wb.worksheets) <= 1:
-            raise ValueError("Cannot delete the only remaining worksheet in a workbook")
+        async with self._get_wb_lock(workbook_id):
+            wb = entry["workbook_object"]
+            if sheet_name not in wb.sheetnames:
+                raise ValueError(f"Worksheet '{sheet_name}' not found")
+            if len(wb.worksheets) <= 1:
+                raise ValueError("Cannot delete the only remaining worksheet in a workbook")
 
-        del wb[sheet_name]
-        self._sync_metadata(entry)
-        await self._save_working_copy(entry)
+            del wb[sheet_name]
+            self._sync_metadata(entry)
+            await self._save_working_copy(entry)
 
         return {
             "status": "success",
@@ -603,13 +663,17 @@ class ExcelIOMixin:
                     f"Worksheet '{ws.title}' has 0 formulas; populate calculated cells with dynamic Excel formulas before saving."
                 )
             # Detect exact-share-count (>=1M) mixed with $M-scaled monetary inputs (<10K) on Assumptions
+            sparse_ws = ws._cells
             if any(kw in ws.title.lower() for kw in ("assumption", "input", "driver")):
                 max_shares = 0.0
                 max_money_in = 0.0
-                for (r_i, c_i), c_obj in ws._cells.items():
+                for (r_i, c_i), c_obj in list(sparse_ws.items()):
                     v_i = c_obj.value
                     if isinstance(v_i, (int, float)) and not isinstance(v_i, bool) and abs(v_i) > 0:
-                        lbl_i = str(ws.cell(row=r_i, column=max(1, c_i - 1)).value or "").strip().lower()
+                        blk_i = lay.block_at(r_i, c_i)
+                        lbl_col = blk_i.label_col if blk_i is not None else max(1, c_i - 1)
+                        lbl_cell = sparse_ws.get((r_i, lbl_col))
+                        lbl_i = str((lbl_cell.value if lbl_cell is not None else None) or "").strip().lower()
                         if "share" in lbl_i:
                             max_shares = max(max_shares, abs(float(v_i)))
                         elif any(k in lbl_i for k in ("revenue", "debt", "cash", "capex", "lease", "minority", "salvage")):
@@ -628,7 +692,7 @@ class ExcelIOMixin:
                     if len(data_rows_blk) >= 4:
                         labeled_cnt = sum(
                             1 for ri in data_rows_blk
-                            if ws.cell(row=ri, column=blk.label_col).value not in (None, "")
+                            if (lc_obj := sparse_ws.get((ri, blk.label_col))) is not None and lc_obj.value not in (None, "")
                         )
                         if labeled_cnt == 0:
                             warnings.append(
@@ -638,10 +702,10 @@ class ExcelIOMixin:
             if max_c >= 2 and non_empty >= 4:
                 label_cols = {b.label_col for b in lay.data_blocks()} or {1}
                 has_long_label = any(
-                    len(str(ws.cell(row=ri, column=lc).value or "")) > 11
-                    for lc in label_cols
-                    for ri in range(1, max_r + 1)
-                    if (ri, lc) not in lay.overflow_banner_cells
+                    c_i in label_cols
+                    and (r_i, c_i) not in lay.overflow_banner_cells
+                    and len(str(c_obj.value or "")) > 11
+                    for (r_i, c_i), c_obj in sparse_ws.items()
                 )
                 if max_c >= 3 or has_long_label:
                     has_any_width = any(
@@ -701,7 +765,21 @@ class ExcelIOMixin:
         save_path.parent.mkdir(parents=True, exist_ok=True)
 
         if fmt in ("xlsx", "xlsm"):
-            live_sync_mode = self.get_live_sync_mode()
+            target_ext = save_path.suffix.lower()
+            has_vba = bool(entry["metadata"].get("keep_vba") or getattr(wb, "vba_archive", None))
+            if target_ext == ".xlsm" and not has_vba:
+                raise ValueError(
+                    "Cannot save a non-macro workbook as '.xlsm' (Excel rejects .xlsm without a VBA archive). "
+                    "Save as format='xlsx' with a '.xlsx' filename."
+                )
+            if target_ext == ".xlsx" and has_vba:
+                raise ValueError(
+                    "Workbook contains VBA macros (.xlsm); save with format='xlsm' and a '.xlsm' filename "
+                    "so Excel can open it and preserve macros."
+                )
+            from utils.config import DEFAULT_CONFIG
+
+            live_sync_mode = self.get_live_sync_mode() if DEFAULT_CONFIG.get("enable_applescript", True) else "off"
             reloaded_in_excel = False
             view_restored = False
             live_sync_warning: Optional[str] = None
@@ -713,6 +791,8 @@ class ExcelIOMixin:
                     open_live_wb = await self.applescript.find_open_excel_workbook_by_path(
                         str(save_path)
                     )
+                except (TimeoutError, PermissionError):
+                    raise
                 except Exception as exc:
                     live_sync_warning = f"Could not check live Excel open state: {exc}"
                     logger.warning(live_sync_warning)
@@ -741,13 +821,19 @@ class ExcelIOMixin:
                         open_live_wb = None
 
             async with self._get_wb_lock(workbook_id):
-                self._ensure_valid_excel_table_headers(wb)
-                sanity_warnings = self._quick_save_sanity_warnings(wb)
-                await asyncio.to_thread(atomic_save_via_temp, wb.save, save_path)
+                def _prepare_and_save() -> List[str]:
+                    wb.template = False
+                    self._ensure_valid_excel_table_headers(wb)
+                    warnings_local = self._quick_save_sanity_warnings(wb)
+                    atomic_save_via_temp(wb.save, save_path)
+                    return warnings_local
+
+                sanity_warnings = await asyncio.to_thread(_prepare_and_save)
                 entry["working_path"] = save_path
                 entry["metadata"]["file_path"] = str(save_path)
                 entry["metadata"]["is_temporary"] = False
                 entry["dirty"] = False
+                entry.pop("_eval_cache", None)
             logger.info(f"Saved workbook to {save_path}")
 
             reopen_timed_out = False
@@ -806,18 +892,69 @@ class ExcelIOMixin:
             return sanitize_for_json(out)
 
         if fmt == "csv":
-            ws = self._get_sheet(entry, sheet_name)
+            async with self._get_wb_lock(workbook_id):
+                ws = self._get_sheet(entry, sheet_name)
+                working_path: Path = entry["working_path"]
+                can_read_cache = (
+                    not entry.get("dirty")
+                    and working_path.exists()
+                    and working_path.suffix.lower() in (".xlsx", ".xlsm")
+                )
 
-            def _write_csv() -> int:
-                count = 0
-                with open(save_path, "w", encoding="utf-8", newline="") as f:
-                    writer = csv.writer(f)
-                    for row in ws.iter_rows(values_only=True):
-                        writer.writerow(["" if v is None else v for v in row])
-                        count += 1
-                return count
+                def _export_csv() -> int:
+                    populated = [
+                        (r, c)
+                        for (r, c), cell_obj in ws._cells.items()
+                        if cell_obj.value is not None
+                    ]
+                    if not populated:
+                        atomic_save_via_temp(lambda p: Path(p).write_text("", encoding="utf-8"), save_path)
+                        return 0
+                    max_r = max(r for r, _ in populated)
+                    max_c = max(c for _, c in populated)
+                    wb_eval = None
+                    ws_eval = None
+                    if can_read_cache:
+                        try:
+                            wb_eval = load_workbook(str(working_path), data_only=True, read_only=True)
+                            if ws.title in wb_eval.sheetnames:
+                                ws_eval = wb_eval[ws.title]
+                        except Exception:
+                            wb_eval = None
+                    try:
+                        eval_grid: Dict[tuple[int, int], Any] = {}
+                        if ws_eval is not None:
+                            for r_idx, row_vals in enumerate(
+                                ws_eval.iter_rows(min_row=1, max_row=max_r, min_col=1, max_col=max_c, values_only=True),
+                                start=1,
+                            ):
+                                for c_idx, val in enumerate(row_vals, start=1):
+                                    if val is not None:
+                                        eval_grid[(r_idx, c_idx)] = val
 
-            rows_exported = await asyncio.to_thread(_write_csv)
+                        def _save_fn(tmp_p: str) -> None:
+                            with open(tmp_p, "w", encoding="utf-8", newline="") as f:
+                                writer = csv.writer(f)
+                                for r_idx in range(1, max_r + 1):
+                                    out_row = []
+                                    for c_idx in range(1, max_c + 1):
+                                        c_obj = ws._cells.get((r_idx, c_idx))
+                                        v = c_obj.value if c_obj is not None else None
+                                        if isinstance(v, str) and v.startswith("=") and (r_idx, c_idx) in eval_grid:
+                                            v = eval_grid[(r_idx, c_idx)]
+                                        out_row.append("" if v is None else v)
+                                    writer.writerow(out_row)
+
+                        atomic_save_via_temp(_save_fn, save_path)
+                        return max_r
+                    finally:
+                        if wb_eval is not None:
+                            try:
+                                wb_eval.close()
+                            except (OSError, AttributeError):
+                                pass
+
+                rows_exported = await asyncio.to_thread(_export_csv)
             return {
                 "status": "success",
                 "workbook_id": workbook_id,
@@ -828,6 +965,13 @@ class ExcelIOMixin:
             }
 
         if fmt == "pdf":
+            from utils.config import DEFAULT_CONFIG
+
+            if not DEFAULT_CONFIG.get("enable_applescript", True):
+                raise RuntimeError(
+                    "PDF export requires Microsoft Excel AppleScript automation, which is disabled "
+                    "(M365_MCP_ENABLE_APPLESCRIPT=false). Save as 'xlsx' or 'csv', or enable AppleScript."
+                )
             pdf_staging: Optional[Path] = None
             source_for_pdf = Path(entry["working_path"])
             in_trusted_project = is_within_trusted_project_dir(save_path)
@@ -837,22 +981,33 @@ class ExcelIOMixin:
                 or not source_for_pdf.exists()
                 or (in_trusted_project and not is_within_trusted_project_dir(source_for_pdf))
             )
-            if needs_staging:
-                ext = ".xlsm" if entry["metadata"].get("keep_vba") else ".xlsx"
-                # Stage inside save_path.parent when exporting within the trusted Project Working Folder
-                # so LaunchServices opens it cleanly with zero stray Grant Access prompts; unlink in finally.
-                stage_dir = save_path.parent if in_trusted_project else self.temp_dir
-                stage_prefix = ".m365_pdf_stage_" if in_trusted_project else "pdf_stage_"
-                pdf_staging = stage_dir / f"{stage_prefix}{uuid.uuid4()}{ext}"
-                await asyncio.to_thread(wb.save, str(pdf_staging))
-                source_for_pdf = pdf_staging
-            open_res = await self.applescript.open_excel_file(
-                str(source_for_pdf),
-                read_only=not in_trusted_project,
-                activate=False,
-            )
-            live_name = open_res["workbook_name"]
+            if not needs_staging:
+                open_existing = await self.applescript.find_open_excel_workbook_by_path(str(source_for_pdf))
+                if open_existing is not None and not open_existing.get("saved", True):
+                    raise RuntimeError(
+                        f"File '{open_existing.get('name') or source_for_pdf.name}' is currently open in Microsoft Excel "
+                        "with unsaved manual changes. Save in Excel first (Cmd+S or excel_live_save) before exporting PDF."
+                    )
+            live_name = ""
+            was_already_open = True
             try:
+                if needs_staging:
+                    ext = ".xlsm" if entry["metadata"].get("keep_vba") else ".xlsx"
+                    stage_dir = save_path.parent if in_trusted_project else self.temp_dir
+                    stage_prefix = ".m365_pdf_stage_" if in_trusted_project else "pdf_stage_"
+                    pdf_staging = stage_dir / f"{stage_prefix}{uuid.uuid4()}{ext}"
+                    async with self._get_wb_lock(workbook_id):
+                        wb.template = False
+                        self._ensure_valid_excel_table_headers(wb)
+                        await asyncio.to_thread(wb.save, str(pdf_staging))
+                    source_for_pdf = pdf_staging
+                open_res = await self.applescript.open_excel_file(
+                    str(source_for_pdf),
+                    read_only=not in_trusted_project,
+                    activate=False,
+                )
+                live_name = open_res["workbook_name"]
+                was_already_open = bool(open_res.get("already_open"))
                 if sheet_name:
                     await self.applescript.activate_live_excel_worksheet(
                         sheet_name=sheet_name, workbook_name=live_name
@@ -863,16 +1018,17 @@ class ExcelIOMixin:
                     file_format="pdf",
                 )
             finally:
-                try:
-                    await self.applescript.close_excel_workbook(
-                        workbook_name=live_name, save_changes="no"
-                    )
-                except Exception:
-                    pass
+                if not was_already_open and live_name:
+                    try:
+                        await self.applescript.close_excel_workbook(
+                            workbook_name=live_name, save_changes="no"
+                        )
+                    except Exception as exc:
+                        logger.debug(f"Cleanup close_excel_workbook skipped for '{live_name}': {exc}")
                 if pdf_staging and pdf_staging.exists():
                     try:
                         pdf_staging.unlink()
-                    except Exception:
+                    except OSError:
                         pass
             return {
                 "status": "success",
@@ -884,11 +1040,8 @@ class ExcelIOMixin:
 
         raise ValueError(f"Unsupported format: '{format}'. Supported: xlsx, xlsm, csv, pdf.")
 
-    async def get_workbook_info(self, workbook_id: str) -> Dict[str, Any]:
-        entry = self._get_entry(workbook_id)
-        workbook_id = entry["metadata"]["workbook_id"]
-        self._sync_metadata(entry)
-        return sanitize_for_json(entry["metadata"])
-
     async def list_workbooks(self) -> List[Dict[str, Any]]:
-        return [sanitize_for_json(data["metadata"]) for data in self.active_workbooks.values()]
+        return [
+            sanitize_for_json(data["metadata"])
+            for data in self._visible_entries(self.active_workbooks).values()
+        ]

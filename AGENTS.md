@@ -20,9 +20,11 @@ Whenever updating GitHub for this repository, **always** cut a versioned release
 3. **Sync All Version References**:
    - `src/__init__.py` → `__version__`
    - `src/m365_mac_mcp_server.py` → `server_version`
+   - `antigravity/plugins/*/plugin.json` → `version` and `displayName` (`(vX.Y.Z)` suffix; keep `name` slug stable, then run `python3 antigravity/install.py`)
+   - `antigravity/plugins/*/app/settings_core.py` → `VERSION` (and `antigravity/plugins/*/README.md` heading)
    - `README.md` → version badge
    - `CHANGELOG.md` → dated `## [vX.Y.Z] - YYYY-MM-DD` release entry
-4. **Verify Before Push**: Run `.venv/bin/pytest tests/test_basic.py tests/test_word_excel_rw.py -v` and confirm all tests pass.
+4. **Verify Before Push**: Run `.venv/bin/pytest tests/test_basic.py tests/test_excel.py tests/test_frontier_mode.py tests/test_antigravity_suite.py tests/test_word_excel_rw.py -v` and confirm all tests pass.
 5. **Commit, Tag & Push**:
    - Commit the release changes cleanly.
    - Create an annotated tag: `git tag -a vX.Y.Z -m "Release vX.Y.Z: <summary>"`

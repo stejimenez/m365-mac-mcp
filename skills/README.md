@@ -1,10 +1,10 @@
 # Finance Skills Guide — Microsoft 365 for Mac MCP (`m365-mac-mcp`)
 
 > **Status: Work in Progress (Active Development)**  
-> These Finance Skills are actively evolving as we test new workflows on local Apple Silicon models and refine accounting/modeling edge cases. Feedback, real-world test cases, and suggestions are welcome (`stejimenez@gmail.com`).
+> These Finance Skills are actively evolving as we test new workflows on local Apple Silicon and cloud Frontier models and refine accounting/modeling edge cases. Feedback, real-world test cases, and suggestions are welcome (`development@sterlingjimenez.com`).
 
-**Author:** Sterling Jimenez, Ph.D. (stejimenez@gmail.com)  
-**Finance Skills Suite Version:** `v2.4.0` *(each skill carries an independent project-anchored version `<ProjectVer><Letter>`, e.g., `2.3.1A` → `2.3.1B`, visible in Bionic's Skills UI via `[v2.3.1A]` in `description:`)*
+**Author:** Sterling Jimenez, Ph.D. (development@sterlingjimenez.com)  
+**Finance Skills Suite Version:** `v3.0.0` *(each skill carries an independent project-anchored version `<ProjectVer><Letter>`, e.g., `2.3.1A` -> `2.3.1B`, visible in Bionic's Skills UI via `[v2.3.1A]` in `description:`)*
 
 This folder contains **9 ready-to-use**, pure-Markdown (**2.5–4.0 KB** each) **Finance Skills (`SKILL.md`)** supporting **natural-language prompts in English, French, and Spanish (EN / FR / ES)** so **non-technical finance professionals** can run institutional Excel, Word, and PowerPoint workflows—powered by **`m365-mac-mcp`**.
 
@@ -37,9 +37,13 @@ Recommended MCP environment variables *(all optional — if omitted or left blan
 4. **Disable Shell Commands in Bionic (Strongly Recommended):** In the Bionic chat composer (next to `+`), set **Command approvals → `Off` (*Don't allow shell commands*)** so the agent cannot fall back to ad-hoc Python/shell scripts and always routes Office files cleanly through `m365-mac-mcp`.
 5. Toggle your `m365-mac-mcp` MCP connection **OFF → ON** if you changed any environment variables.
 
-### Option B: Claude Desktop / Cline (VS Code)
-- **Claude Desktop Projects:** Upload the relevant `SKILL.md` file(s) into your Claude Project's **Project Knowledge** (or reference them directly when working in a local workspace).
-- **Cline / VS Code / Antigravity:** Point your workspace skills directory to `skills/`—each subfolder contains a standard YAML-frontmatter `SKILL.md` (`name`, `description`) that is auto-discovered.
+### Option B: Google Antigravity (`python3 antigravity/install.py` + `/sjr-agwsofficeinit`)
+1. Run `python3 antigravity/install.py` once from the repository root to install **`Sjr Excel 365 Mac MCP (v3.0.0)`**, **`Sjr Word and PPT 365 MCP (v3.0.0)`**, and the global **`/sjr-agwsofficeinit`** skill (see [`../antigravity/README.md`](../antigravity/README.md)).
+2. Open your target project folder in Antigravity, run **`/sjr-agwsofficeinit`**, and answer **Yes** when asked to enable the 9 Finance Playbooks. The generated hidden `.agents/rules/work-agent.md` loads each matching playbook dynamically via `check_office_status(working_dir="<WORKSPACE>", skill_name="<name>")` as the single source of truth (zero duplicate skill copies and zero Finance skill noise in non-finance coding workspaces).
+
+### Option C: Claude Desktop / Cline (VS Code)
+- **Claude Desktop Projects:** Upload the relevant `SKILL.md` file(s) into your Claude Project's **Project Knowledge** (or load them dynamically via `check_office_status(skill_name=...)`).
+- **Cline / VS Code:** Point your workspace skills directory to `skills/` (each subfolder contains a standard YAML-frontmatter `SKILL.md`).
 
 ---
 

@@ -7,9 +7,49 @@ import json
 import os
 import tempfile
 import zipfile
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional, Sequence, Union
+
+_MAX_TEMPLATE_UNCOMPRESSED_BYTES = 100 * 1024 * 1024  # 100 MB corporate template zip-bomb ceiling
+_MAX_OFFICE_UNCOMPRESSED_BYTES = 500 * 1024 * 1024  # 500 MB default Office archive ceiling (supports 25-sheet models)
+
+
+def get_max_office_uncompressed_bytes() -> int:
+    """Return uncompressed ZIP safety limit in bytes (default 500 MB, overridable via M365_MCP_MAX_UNCOMPRESSED_MB)."""
+    raw = (os.getenv("M365_MCP_MAX_UNCOMPRESSED_MB") or "").strip()
+    if raw:
+        try:
+            mb = float(raw)
+            if mb > 0:
+                return int(mb * 1024 * 1024)
+        except ValueError:
+            pass
+    return _MAX_OFFICE_UNCOMPRESSED_BYTES
+
+
+def assert_safe_zip_size(path: Path, max_bytes: Optional[int] = None) -> None:
+    """Fast (<1ms) ZIP central-directory check blocking zip-bomb Office files before XML/DOM parsing."""
+    ext = path.suffix.lower()
+    if ext not in (".xlsx", ".xlsm", ".xltx", ".xltm", ".docx", ".dotx", ".pptx", ".potx"):
+        return
+    limit = max_bytes if max_bytes is not None else get_max_office_uncompressed_bytes()
+    limit_mb = round(limit / (1024 * 1024), 1)
+    try:
+        with zipfile.ZipFile(path, "r") as zf:
+            total = 0
+            for info in zf.infolist():
+                if info.file_size > limit:
+                    raise ValueError(
+                        f"Office archive '{path.name}' entry '{info.filename}' exceeds {limit_mb:g} MB uncompressed safety limit."
+                    )
+                total += info.file_size
+                if total > limit:
+                    raise ValueError(
+                        f"Office archive '{path.name}' exceeds {limit_mb:g} MB uncompressed safety limit."
+                    )
+    except zipfile.BadZipFile as exc:
+        raise ValueError(f"Invalid or corrupted Office ZIP archive '{path.name}': {exc}") from exc
 
 
 @dataclass
@@ -23,11 +63,38 @@ class ServerConfig:
     max_workbooks: int = 20
     applescript_timeout: float = 30.0
     enable_applescript: bool = True
-    enable_cloud_api: bool = False
     templates_dir: Optional[str] = None
     ppt_template: Optional[str] = None
     word_template: Optional[str] = None
     output_dir: Optional[str] = None
+
+
+_ENV_KEY_MAP = {
+    "log_level": ("M365_MCP_LOG_LEVEL", "OFFICE365_MCP_LOG_LEVEL"),
+    "temp_dir": ("M365_MCP_TEMP_DIR", "OFFICE365_MCP_TEMP_DIR"),
+    "max_presentations": ("M365_MCP_MAX_PRESENTATIONS", "OFFICE365_MCP_MAX_PRESENTATIONS"),
+    "max_documents": ("M365_MCP_MAX_DOCUMENTS", "OFFICE365_MCP_MAX_DOCUMENTS"),
+    "max_workbooks": ("M365_MCP_MAX_WORKBOOKS", "OFFICE365_MCP_MAX_WORKBOOKS"),
+    "applescript_timeout": ("M365_MCP_APPLESCRIPT_TIMEOUT", "OFFICE365_MCP_APPLESCRIPT_TIMEOUT"),
+    "enable_applescript": ("M365_MCP_ENABLE_APPLESCRIPT", "OFFICE365_MCP_ENABLE_APPLESCRIPT"),
+    "templates_dir": ("M365_MCP_TEMPLATES_DIR", "OFFICE365_MCP_TEMPLATES_DIR"),
+    "ppt_template": ("M365_MCP_PPT_TEMPLATE", "OFFICE365_MCP_PPT_TEMPLATE"),
+    "word_template": ("M365_MCP_WORD_TEMPLATE", "OFFICE365_MCP_WORD_TEMPLATE"),
+    "output_dir": ("M365_MCP_OUTPUT_DIR", "OFFICE365_MCP_OUTPUT_DIR"),
+}
+
+
+def _coerce_config_value(key: str, raw: str) -> Any:
+    val = raw.strip()
+    if key in ("max_presentations", "max_documents", "max_workbooks"):
+        return int(val)
+    if key == "applescript_timeout":
+        return float(val)
+    if key == "enable_applescript":
+        return val.lower() in ("true", "1", "yes", "on")
+    if key == "temp_dir":
+        return str(Path(val).expanduser())
+    return val
 
 
 class Config:
@@ -60,60 +127,40 @@ class Config:
                     f"Ignoring invalid config file '{self.config_file}': {exc}"
                 )
 
-        env_overrides = {
-            "log_level": os.getenv("M365_MCP_LOG_LEVEL") or os.getenv("OFFICE365_MCP_LOG_LEVEL"),
-            "temp_dir": os.getenv("M365_MCP_TEMP_DIR") or os.getenv("OFFICE365_MCP_TEMP_DIR"),
-            "max_presentations": os.getenv("M365_MCP_MAX_PRESENTATIONS") or os.getenv("OFFICE365_MCP_MAX_PRESENTATIONS"),
-            "max_documents": os.getenv("M365_MCP_MAX_DOCUMENTS") or os.getenv("OFFICE365_MCP_MAX_DOCUMENTS"),
-            "max_workbooks": os.getenv("M365_MCP_MAX_WORKBOOKS") or os.getenv("OFFICE365_MCP_MAX_WORKBOOKS"),
-            "applescript_timeout": os.getenv("M365_MCP_APPLESCRIPT_TIMEOUT") or os.getenv("OFFICE365_MCP_APPLESCRIPT_TIMEOUT"),
-            "enable_applescript": os.getenv("M365_MCP_ENABLE_APPLESCRIPT") or os.getenv("OFFICE365_MCP_ENABLE_APPLESCRIPT"),
-            "enable_cloud_api": os.getenv("M365_MCP_ENABLE_CLOUD_API") or os.getenv("OFFICE365_MCP_ENABLE_CLOUD_API"),
-            "templates_dir": os.getenv("M365_MCP_TEMPLATES_DIR") or os.getenv("OFFICE365_MCP_TEMPLATES_DIR"),
-            "ppt_template": os.getenv("M365_MCP_PPT_TEMPLATE") or os.getenv("OFFICE365_MCP_PPT_TEMPLATE"),
-            "word_template": os.getenv("M365_MCP_WORD_TEMPLATE") or os.getenv("OFFICE365_MCP_WORD_TEMPLATE"),
-            "output_dir": os.getenv("M365_MCP_OUTPUT_DIR") or os.getenv("OFFICE365_MCP_OUTPUT_DIR"),
-        }
-
-        for key, value in env_overrides.items():
-            if value is None or not value.strip():
+        for key, env_names in _ENV_KEY_MAP.items():
+            value = next((os.getenv(n) for n in env_names if os.getenv(n) and os.getenv(n).strip()), None)
+            if value is None:
                 continue
-            value = value.strip()
-            if key in ("max_presentations", "max_documents", "max_workbooks"):
-                try:
-                    config_data[key] = int(value)
-                except ValueError:
-                    continue
-            elif key == "applescript_timeout":
-                try:
-                    config_data[key] = float(value)
-                except ValueError:
-                    continue
-            elif key in ("enable_applescript", "enable_cloud_api"):
-                config_data[key] = value.lower() in ("true", "1", "yes")
-            else:
-                config_data[key] = value
+            try:
+                config_data[key] = _coerce_config_value(key, value)
+            except ValueError:
+                continue
 
-        if "temp_dir" in config_data:
-            config_data["temp_dir"] = str(Path(config_data["temp_dir"]).expanduser())
+        if "temp_dir" in config_data and config_data["temp_dir"]:
+            config_data["temp_dir"] = str(Path(str(config_data["temp_dir"])).expanduser())
 
         return ServerConfig(**config_data)
 
-    def save_config(self) -> None:
-        """Save current configuration to file."""
-        config_path = Path(self.config_file).expanduser()
-        config_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(config_path, "w", encoding="utf-8") as f:
-            json.dump(asdict(self.settings), f, indent=2)
-
     def get(self, key: str, default: Any = None) -> Any:
-        """Get a configuration value."""
+        """Get a configuration value (honoring live env overrides over config.json)."""
+        env_names = _ENV_KEY_MAP.get(key, ())
+        for env_name in env_names:
+            raw = os.getenv(env_name)
+            if raw is not None and raw.strip():
+                try:
+                    return _coerce_config_value(key, raw)
+                except ValueError:
+                    break
         return getattr(self.settings, key, default)
 
-    def set(self, key: str, value: Any) -> None:
-        """Set a configuration value."""
-        if hasattr(self.settings, key):
-            setattr(self.settings, key, value)
+
+DEFAULT_CONFIG = Config()
+
+
+def get_temp_root() -> Path:
+    """Return the configured MCP temporary directory root."""
+    raw = DEFAULT_CONFIG.get("temp_dir") or str(Path(tempfile.gettempdir()) / "m365-mac-mcp")
+    return Path(str(raw)).expanduser()
 
 
 def resolve_template_path(
@@ -133,13 +180,15 @@ def resolve_template_path(
     raw = (explicit_path or "").strip()
     is_explicit = bool(raw)
     if not raw:
-        raw = (os.getenv(default_env_var) or "").strip()
+        cfg_key = {
+            "M365_MCP_PPT_TEMPLATE": "ppt_template",
+            "M365_MCP_WORD_TEMPLATE": "word_template",
+        }.get(default_env_var)
+        raw = str(os.getenv(default_env_var) or (DEFAULT_CONFIG.get(cfg_key) if cfg_key else "") or "").strip()
     if not raw:
         return None
 
-    templates_dir_raw = (
-        os.getenv("M365_MCP_TEMPLATES_DIR") or os.getenv("OFFICE365_MCP_TEMPLATES_DIR") or ""
-    ).strip()
+    templates_dir_raw = str(DEFAULT_CONFIG.get("templates_dir") or "").strip()
     templates_dir = Path(templates_dir_raw).expanduser().resolve() if templates_dir_raw else None
 
     candidate = Path(raw).expanduser()
@@ -179,6 +228,7 @@ def open_office_template(path: Path) -> Union[str, io.BytesIO]:
     """
     ext = path.suffix.lower()
     if ext not in (".potx", ".dotx"):
+        assert_safe_zip_size(path, max_bytes=_MAX_TEMPLATE_UNCOMPRESSED_BYTES)
         return str(path)
 
     replacements = {
@@ -193,9 +243,17 @@ def open_office_template(path: Path) -> Union[str, io.BytesIO]:
     }
     old_ct, new_ct = replacements[ext]
     buf = io.BytesIO()
+    total_bytes = 0
     with zipfile.ZipFile(path, "r") as zin, zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zout:
         for item in zin.infolist():
-            data = zin.read(item.filename)
+            if item.file_size > _MAX_TEMPLATE_UNCOMPRESSED_BYTES:
+                raise ValueError(f"Template '{path.name}' exceeds 100 MB uncompressed safety limit")
+            with zin.open(item, "r") as entry_fh:
+                remaining = _MAX_TEMPLATE_UNCOMPRESSED_BYTES - total_bytes
+                data = entry_fh.read(remaining + 1)
+            total_bytes += len(data)
+            if total_bytes > _MAX_TEMPLATE_UNCOMPRESSED_BYTES:
+                raise ValueError(f"Template '{path.name}' exceeds 100 MB uncompressed safety limit")
             if item.filename == "[Content_Types].xml":
                 data = data.replace(old_ct, new_ct)
             zout.writestr(item, data)

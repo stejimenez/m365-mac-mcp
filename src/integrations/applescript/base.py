@@ -2,6 +2,7 @@
 
 import asyncio
 import plistlib
+import weakref
 from pathlib import Path
 from typing import (
     Any,
@@ -10,6 +11,7 @@ from typing import (
     Sequence,
 )
 
+from utils.config import DEFAULT_CONFIG
 from utils.logger import setup_logger
 
 logger = setup_logger(__name__)
@@ -34,22 +36,69 @@ class AppleScriptTimeoutError(TimeoutError):
 class AppleScriptBaseMixin:
     """Core osascript runner and macOS Office bundle/status helpers."""
 
-    def __init__(self, default_timeout: float = 30.0):
+    _LOCK_BY_LOOP: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]" = (
+        weakref.WeakKeyDictionary()
+    )
+
+    def __init__(self, default_timeout: Optional[float] = None):
         self.powerpoint_app = _OFFICE_APPS["powerpoint"]
         self.word_app = _OFFICE_APPS["word"]
         self.excel_app = _OFFICE_APPS["excel"]
-        self.default_timeout = default_timeout
-        self._lock_by_loop: Dict[int, asyncio.Lock] = {}
+        self.default_timeout = (
+            float(default_timeout)
+            if default_timeout is not None
+            else float(DEFAULT_CONFIG.get("applescript_timeout", 30.0))
+        )
 
     def _get_loop_lock(self) -> asyncio.Lock:
-        """Return an asyncio.Lock bound to the active event loop to serialize AppleEvents safely."""
+        """Return a shared asyncio.Lock bound to the active event loop across all bridge instances."""
         loop = asyncio.get_running_loop()
-        loop_id = id(loop)
-        lock = self._lock_by_loop.get(loop_id)
+        lock = self._LOCK_BY_LOOP.get(loop)
         if lock is None:
             lock = asyncio.Lock()
-            self._lock_by_loop[loop_id] = lock
+            self._LOCK_BY_LOOP[loop] = lock
         return lock
+
+    @staticmethod
+    def _normalize_office_full_name(raw_full_name: str) -> str:
+        """Convert macOS HFS path ('Macintosh HD:Users:...' or 'ExternalSSD:Work:...') to POSIX."""
+        if not raw_full_name:
+            return ""
+        s = raw_full_name.strip()
+        if s.startswith("/") or s.startswith("http://") or s.startswith("https://"):
+            return s
+        if ":" in s:
+            parts = s.split(":")
+            if len(parts) >= 2:
+                vol = parts[0]
+                rel = [p for p in parts[1:] if p]
+                if vol:
+                    vol_root = Path("/Volumes") / vol
+                    try:
+                        if vol_root.exists():
+                            resolved_vol = vol_root.resolve()
+                            if str(resolved_vol) == "/":
+                                return "/" + "/".join(rel)
+                            return str(resolved_vol.joinpath(*rel))
+                    except OSError:
+                        pass
+                return "/" + "/".join(rel)
+        return s
+
+    @staticmethod
+    async def _terminate_and_reap(
+        proc: asyncio.subprocess.Process, wait_timeout: float = 2.0
+    ) -> None:
+        """Kill a timed-out or cancelled child process and reap it to prevent zombie leaks."""
+        if proc.returncode is None:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+        try:
+            await asyncio.shield(asyncio.wait_for(proc.wait(), timeout=wait_timeout))
+        except (asyncio.TimeoutError, ProcessLookupError, OSError):
+            pass
 
     async def execute_applescript(
         self,
@@ -86,24 +135,14 @@ class AppleScriptBaseMixin:
                     timeout=effective_timeout,
                 )
             except asyncio.TimeoutError:
-                try:
-                    process.kill()
-                except ProcessLookupError:
-                    pass
-                try:
-                    await asyncio.wait_for(process.wait(), timeout=5.0)
-                except Exception:
-                    pass
+                await self._terminate_and_reap(process, wait_timeout=5.0)
                 raise AppleScriptTimeoutError(
                     f"AppleScript timed out after {effective_timeout}s. "
                     "Check if Microsoft Word/Excel is showing a modal dialog or "
                     "waiting for macOS Automation permission."
                 )
             except asyncio.CancelledError:
-                try:
-                    process.kill()
-                except ProcessLookupError:
-                    pass
+                await self._terminate_and_reap(process, wait_timeout=2.0)
                 raise
 
         if process.returncode != 0:
@@ -115,7 +154,7 @@ class AppleScriptBaseMixin:
                 )
             raise RuntimeError(f"AppleScript execution failed: {error_msg}")
 
-        return stdout.decode("utf-8", errors="replace").strip()
+        return stdout.decode("utf-8", errors="replace").rstrip("\r\n")
 
     def get_app_bundle_info(self, app_name: str) -> Dict[str, Any]:
         """Inspect an Office app's Info.plist without launching it."""
@@ -161,85 +200,41 @@ class AppleScriptBaseMixin:
             logger.warning(f"Could not check running state for {app_name}: {exc}")
             return False
 
-    async def check_word_status(self) -> Dict[str, Any]:
-        """Check Microsoft Word installation, version, and running status."""
-        info = self.get_app_bundle_info(self.word_app)
-        info["running"] = await self.is_app_running(self.word_app) if info["installed"] else False
-        return info
-
-    async def check_excel_status(self) -> Dict[str, Any]:
-        """Check Microsoft Excel installation, version, and running status."""
-        info = self.get_app_bundle_info(self.excel_app)
-        info["running"] = await self.is_app_running(self.excel_app) if info["installed"] else False
-        return info
-
-    async def check_powerpoint_status(self) -> Dict[str, Any]:
-        """Check Microsoft PowerPoint installation, version, and running status."""
-        info = self.get_app_bundle_info(self.powerpoint_app)
-        info["running"] = await self.is_app_running(self.powerpoint_app) if info["installed"] else False
-        return info
-
     async def get_office_version_info(self) -> Dict[str, Any]:
-        """Return non-intrusive version & status info for Word, Excel, and PowerPoint."""
-        word_info, excel_info, ppt_info = await asyncio.gather(
-            self.check_word_status(),
-            self.check_excel_status(),
-            self.check_powerpoint_status(),
-        )
+        """Return non-intrusive version & status info for Word, Excel, and PowerPoint in 1 osascript call."""
+        word_info = self.get_app_bundle_info(self.word_app)
+        excel_info = self.get_app_bundle_info(self.excel_app)
+        ppt_info = self.get_app_bundle_info(self.powerpoint_app)
+
+        if any(i["installed"] for i in (word_info, excel_info, ppt_info)):
+            script = """
+            on run argv
+                set us to character id 31
+                set wRun to (application "Microsoft Word" is running) as text
+                set eRun to (application "Microsoft Excel" is running) as text
+                set pRun to (application "Microsoft PowerPoint" is running) as text
+                return wRun & us & eRun & us & pRun
+            end run
+            """
+            try:
+                raw = await self.execute_applescript(script, timeout=10.0)
+                parts = raw.strip().split(_US)
+                w_run, e_run, p_run = (parts + ["false", "false", "false"])[:3]
+            except Exception:
+                w_run = e_run = p_run = "false"
+            word_info["running"] = word_info["installed"] and w_run.lower() == "true"
+            excel_info["running"] = excel_info["installed"] and e_run.lower() == "true"
+            ppt_info["running"] = ppt_info["installed"] and p_run.lower() == "true"
+        else:
+            word_info["running"] = False
+            excel_info["running"] = False
+            ppt_info["running"] = False
+
         return {
             "word": word_info,
             "excel": excel_info,
             "powerpoint": ppt_info,
         }
-
-    async def _get_frontmost_app_name(self) -> str:
-        """Return the name of the currently frontmost macOS application process (best-effort)."""
-        try:
-            script = """
-            on run argv
-                tell application "System Events"
-                    try
-                        return (name of first application process whose frontmost is true) as text
-                    end try
-                end tell
-                return ""
-            end run
-            """
-            res = await self.execute_applescript(script, args=[""], timeout=4.0)
-            return str(res).strip() if res else ""
-        except Exception:
-            return ""
-
-    async def _is_app_frontmost(self, app_name: str) -> bool:
-        """Return True ONLY when `app_name` is currently the frontmost macOS application."""
-        try:
-            if not await self.is_app_running(app_name):
-                return False
-            front = await self._get_frontmost_app_name()
-            return front == app_name
-        except Exception:
-            return False
-
-    async def _hide_app_process(self, app_name: str) -> None:
-        """Hide an Office process in the background when no user files are open and another app is frontmost."""
-        try:
-            if not await self.is_app_running(app_name):
-                return
-            script = """
-            on run argv
-                set targetApp to item 1 of argv
-                tell application "System Events"
-                    try
-                        if exists process targetApp then
-                            set visible of process targetApp to false
-                        end if
-                    end try
-                end tell
-            end run
-            """
-            await self.execute_applescript(script, args=[app_name], timeout=4.0)
-        except Exception:
-            pass
 
     async def _open_via_launchservices(
         self,
@@ -268,7 +263,16 @@ class AppleScriptBaseMixin:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        _, stderr_bytes = await asyncio.wait_for(proc.communicate(), timeout=15.0)
+        try:
+            _, stderr_bytes = await asyncio.wait_for(proc.communicate(), timeout=15.0)
+        except asyncio.TimeoutError as exc:
+            await self._terminate_and_reap(proc, wait_timeout=2.0)
+            raise AppleScriptTimeoutError(
+                f"LaunchServices open timed out after 15.0s for '{resolved.name}'."
+            ) from exc
+        except asyncio.CancelledError:
+            await self._terminate_and_reap(proc, wait_timeout=2.0)
+            raise
         if proc.returncode != 0:
             err_txt = stderr_bytes.decode("utf-8", errors="replace").strip()
             raise RuntimeError(f"LaunchServices open failed ({proc.returncode}): {err_txt}")

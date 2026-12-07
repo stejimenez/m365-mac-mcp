@@ -1,7 +1,7 @@
 # Hardware, Local Model & MCP Profile Guide — Microsoft 365 for Mac MCP (`m365-mac-mcp`)
 
-**Author:** Sterling Jimenez, Ph.D. (stejimenez@gmail.com)  
-**Target Stack:** Apple Silicon (M4 / M4 Pro / M4 Max) · Bionic / LM Studio (MLX & GGUF) · Microsoft 365 for Mac (`16.x`) · `m365-mac-mcp` (`v2.1+`)
+**Author:** Sterling Jimenez, Ph.D. (development@sterlingjimenez.com)  
+**Target Stack:** Apple Silicon (M4 / M4 Pro / M4 Max) · Bionic / LM Studio (MLX & GGUF) · Google Antigravity (Frontier Mode) · Microsoft 365 for Mac (`16.x`) · `m365-mac-mcp` (`v3.0+`)
 
 This guide provides realistic, benchmark-grounded recommendations for pairing **Apple Silicon Unified Memory tiers (16 GB, 32 GB, 64 GB)** with the right **local LLM**, **System Prompt**, and **`M365_MCP_PROFILE`** — balancing speed, token efficiency, and minimal hallucination/loop risk.
 
@@ -89,8 +89,9 @@ Every `M365_MCP_PROFILE` value is **case-insensitive** and composable (comma-sep
    - **Disable Shell Commands in Bionic:** Set **Command approvals → `Off` (*Don't allow shell commands*)** in the Bionic chat bar so local models cannot bypass `m365-mac-mcp` with ad-hoc Python/bash scripts.
 2. **When to Use `M365_MCP_PROFILE=EXCEL` (50 tools, ~5.1K tokens):**
    - Only if you specifically need Excel custom views (`excel_live_custom_views`), named style inspection (`list_cell_styles`), or prefer single-cell/single-range tools alongside batch tools on a **32 GB / 64 GB** Mac.
-3. **When to Use `M365_MCP_PROFILE=FULL` (83 tools, ~7.8K tokens):**
-   - On **64 GB M4 Pro / Max** (with `Qwen3.6 35B A3B — Q8_0`) or cloud clients (Claude Desktop / Cline) when you want seamless Excel + Word + PowerPoint in a single MCP entry without `@`-mentioning a second server.
+3. **When to Use `M365_MCP_PROFILE=FULL` (83 standard tools / 88 Frontier tools) or `M365_MCP_MODE=frontier`:**
+   - On **64 GB M4 Pro / Max** (with `Qwen3.6 35B A3B` `Q8_0`) or cloud clients (Claude Desktop / Cline) when you want Excel + Word + PowerPoint in a single MCP entry.
+   - On **Google Antigravity** (see [`../antigravity/README.md`](../antigravity/README.md)), enable **`M365_MCP_MODE=frontier`** on `EXCEL,COMPACT` (`30` tools: 25 Compact + 5 `excel_frontier_*` large-workbook tools) alongside `WORD,POWERPOINT` (`34` tools); Antigravity lazy-loads tool schemas on demand, giving zero context overhead alongside 15-to-25-tab Frontier analysis.
 4. **Why `excel,compact` Actually *Reduces* Hallucinations vs. `excel` or `full`:**
    - Exposing 50–82 overlapping tools (`format_range` + `format_worksheet` + `batch_format_workbook`, `add_formula` + `write_cell` + `write_range` + `batch_write_ranges`) increases tool-selection entropy on local models and leads to invented hybrid names (like `batch_write_cells`).
    - `excel,compact` keeps **one canonical tool per action** (`create_workbook(sheet_names=...)`, `batch_write_ranges`, `batch_format_workbook`, `excel_live_batch_read_ranges`, `excel_live_batch_write_cells`), cutting Turn-1 latency by **~43%** while improving first-try tool accuracy.

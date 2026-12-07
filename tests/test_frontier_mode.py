@@ -1,0 +1,352 @@
+"""
+Tests for isolated Frontier Mode (M365_MCP_MODE=frontier).
+
+Verifies:
+1. Strict isolation: standard/default mode never imports `frontier` and registers 0 Frontier tools.
+2. Profile interaction: Frontier tools register on EXCEL / EXCEL,COMPACT / full and skip WORD,POWERPOINT.
+3. 25-sheet (150 rows x 55 cols) synthetic workbook benchmark & correctness for all 5 Frontier tools:
+   - excel_frontier_map (TOC, dependency graph, warm cache speed)
+   - excel_frontier_read_sheets (col BC / row 150 zero truncation, coordinate-keyed sparse rows)
+   - excel_frontier_search (values, formulas, regex across all 25 tabs)
+   - excel_frontier_trace (multi-hop cross-sheet precedents & dependents + range dependents)
+   - excel_frontier_audit (errors, broken sheet refs, circular refs, R1C1 breaks, hardcoded literals)
+4. Fallback parity: openpyxl-only fallback matches calamine+openpyxl output identically.
+5. Read-only live_fallback behavior and AFK HARD STOP propagation on TimeoutError.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+from unittest.mock import AsyncMock
+
+import pytest
+from openpyxl import Workbook
+from openpyxl.utils import get_column_letter
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+SRC_DIR = ROOT_DIR / "src"
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+
+from controllers.excel_controller import ExcelController
+from frontier.analyzer import FrontierExcelAnalyzer
+from frontier.register import FRONTIER_TOOL_NAMES
+import frontier.snapshot_cache as snapshot_cache_mod
+
+
+def _build_25_sheet_workbook(path: Path) -> Path:
+    """Create a realistic 25-sheet workbook with wide 55-column (A..BC) & 150-row sheets."""
+    wb = Workbook()
+
+    # Sheet 1: Assumptions (inputs)
+    ws_assump = wb.active
+    ws_assump.title = "Assumptions"
+    ws_assump["A1"] = "Driver"
+    ws_assump["B1"] = "Value"
+    ws_assump["A2"] = "Revenue Growth"
+    ws_assump["B2"] = 0.12
+    ws_assump["A3"] = "EBITDA Margin"
+    ws_assump["B3"] = 0.30
+    ws_assump["A4"] = "Discount Rate (WACC)"
+    ws_assump["B4"] = 0.095
+
+    # Sheet 2: Wide_Schedule (150 rows x 55 columns A..BC)
+    ws_wide = wb.create_sheet("Wide_Schedule")
+    ws_wide["A1"] = "Line Item"
+    for col_idx in range(2, 56):  # B (2) through BC (55)
+        ws_wide.cell(row=1, column=col_idx, value=f"P{col_idx - 1}")
+    # Row 2: Base Revenue growing across all 54 periods using Assumptions!B2
+    ws_wide["A2"] = "Revenue"
+    ws_wide["B2"] = 1000
+    for col_idx in range(3, 56):
+        prev_col = get_column_letter(col_idx - 1)
+        ws_wide.cell(row=2, column=col_idx, value=f"={prev_col}2*(1+Assumptions!$B$2)")
+    # Row 3: EBITDA with intentional R1C1 break at column J (col 10) and hardcoded literal at column K (col 11)
+    ws_wide["A3"] = "EBITDA"
+    for col_idx in range(2, 56):
+        c_let = get_column_letter(col_idx)
+        if col_idx == 10:
+            ws_wide.cell(row=3, column=col_idx, value=f"={c_let}2*0.25")  # R1C1 break
+        elif col_idx == 11:
+            ws_wide.cell(row=3, column=col_idx, value=999)  # hardcoded literal in formula row
+        else:
+            ws_wide.cell(row=3, column=col_idx, value=f"={c_let}2*Assumptions!$B$3")
+    # Populate row 150 col BC (55) to verify zero truncation at 150x55
+    ws_wide["A150"] = "Terminal Check"
+    ws_wide["BC150"] = "=SUM(B2:BC2)"
+
+    # Sheet 3: Summary (references Wide_Schedule + intentional audit defects)
+    ws_sum = wb.create_sheet("Summary")
+    ws_sum["A1"] = "Metric"
+    ws_sum["B1"] = "Value"
+    ws_sum["A2"] = "Final Period EBITDA"
+    ws_sum["B2"] = "=Wide_Schedule!BC3"
+    ws_sum["A3"] = "Broken Link Test"
+    ws_sum["B3"] = "=NonExistentTab!A1"
+    ws_sum["A4"] = "Error Token Test"
+    ws_sum["B4"] = "#REF!"
+    ws_sum["A5"] = "Self Circular Test"
+    ws_sum["B5"] = "=B5+1"
+
+    # Sheets 4..25: 22 supporting tabs (including 1 hidden tab)
+    for idx in range(4, 26):
+        ws = wb.create_sheet(f"Segment_{idx - 3:02d}")
+        ws["A1"] = "Metric"
+        ws["B1"] = "FY25"
+        ws["C1"] = "FY26"
+        ws["A2"] = f"Segment {idx - 3} Revenue"
+        ws["B2"] = 100 * idx
+        ws["C2"] = f"=B2*(1+Assumptions!$B$2)"
+        if idx == 25:
+            ws.sheet_state = "hidden"
+
+    wb.save(str(path))
+    wb.close()
+    return path
+
+
+def _inspect_server_subprocess(env_overrides: dict[str, str]) -> dict:
+    """Import m365_mac_mcp_server in a fresh subprocess with controlled env vars."""
+    env = os.environ.copy()
+    env.pop("M365_MCP_MODE", None)
+    env.pop("M365_MCP_PROFILE", None)
+    env.update(env_overrides)
+    code = (
+        "import json, sys; "
+        f"sys.path.insert(0, {str(SRC_DIR)!r}); "
+        "import m365_mac_mcp_server as srv; "
+        "print(json.dumps({"
+        "'mode': srv._ACTIVE_MODE, "
+        "'frontier_imported': 'frontier' in sys.modules, "
+        "'tools': list(srv._REGISTERED_TOOL_NAMES), "
+        "'read_only_has_map': 'excel_frontier_map' in srv._READ_ONLY_TOOLS, "
+        "'anyof_tools': [n for n, t in getattr(getattr(srv.mcp, '_tool_manager', None), '_tools', {}).items() "
+        "if 'anyOf' in json.dumps(getattr(t, 'parameters', {})) or 'oneOf' in json.dumps(getattr(t, 'parameters', {}))]"
+        "}))"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return json.loads(proc.stdout.strip())
+
+
+def test_isolation_standard_mode_never_imports_frontier():
+    """Default/standard mode must never import src/frontier or register Frontier tools."""
+    res = _inspect_server_subprocess({"M365_MCP_PROFILE": "EXCEL,COMPACT"})
+    assert res["mode"] == "standard"
+    assert res["frontier_imported"] is False
+    for name in FRONTIER_TOOL_NAMES:
+        assert name not in res["tools"]
+    assert res["read_only_has_map"] is False
+
+
+def test_frontier_mode_profile_gating():
+    """Frontier tools register on EXCEL,COMPACT and skip WORD,POWERPOINT."""
+    res_excel = _inspect_server_subprocess(
+        {"M365_MCP_MODE": "frontier", "M365_MCP_PROFILE": "EXCEL,COMPACT"}
+    )
+    assert res_excel["mode"] == "frontier"
+    assert res_excel["frontier_imported"] is True
+    assert res_excel["read_only_has_map"] is True
+    for name in FRONTIER_TOOL_NAMES:
+        assert name in res_excel["tools"]
+
+    res_wp = _inspect_server_subprocess(
+        {"M365_MCP_MODE": "frontier", "M365_MCP_PROFILE": "WORD,POWERPOINT"}
+    )
+    assert res_wp["mode"] == "frontier"
+    for name in FRONTIER_TOOL_NAMES:
+        assert name not in res_wp["tools"]
+
+
+@pytest.mark.asyncio
+async def test_frontier_25_sheet_map_read_search_trace_audit(tmp_path: Path):
+    """End-to-end 25-sheet (150 x 55) test covering all 5 Frontier tools and warm caching."""
+    wb_path = _build_25_sheet_workbook(tmp_path / "institutional_25_tabs.xlsx")
+    excel = ExcelController()
+    applescript = AsyncMock()
+    analyzer = FrontierExcelAnalyzer(excel, applescript)
+
+    # 1. Map (cold load)
+    t0 = time.perf_counter()
+    toc = await analyzer.map_workbook(file_path=str(wb_path))
+    cold_sec = time.perf_counter() - t0
+    assert toc["status"] == "success"
+    assert toc["sheet_count"] == 25
+    assert toc["cache_hit"] is False
+    assert cold_sec < 5.0
+    assert "Assumptions" in toc["sheet_dependency_graph"]["Wide_Schedule"]
+    assert "Wide_Schedule" in toc["sheet_dependency_graph"]["Summary"]
+    hidden_tabs = [s["sheet_name"] for s in toc["sheets"] if s.get("hidden")]
+    assert hidden_tabs == ["Segment_22"]
+
+    # Warm cache check (<100ms)
+    t1 = time.perf_counter()
+    toc_warm = await analyzer.map_workbook(file_path=str(wb_path))
+    warm_ms = (time.perf_counter() - t1) * 1000
+    assert toc_warm["cache_hit"] is True
+    assert warm_ms < 100.0
+
+    # 2. Read wide 150x55 sheet without truncation
+    read_res = await analyzer.read_sheets(
+        sheet_names=["Wide_Schedule"], file_path=str(wb_path)
+    )
+    assert read_res["status"] == "success"
+    assert read_res["cache_hit"] is True
+    sh = read_res["sheets"][0]
+    assert sh["total_rows"] == 150
+    assert sh["total_cols"] == 55
+    assert "truncated" not in sh
+    assert sh["rows"]["1"]["BC"] == "P54"
+    assert sh["rows"]["150"]["A"] == "Terminal Check"
+    assert sh["formulas"]["BC150"] == "=SUM(B2:BC2)"
+    assert sh["rows"]["3"]["K"] == 999
+
+    # 3. Cross-sheet search (values + formulas + regex)
+    srch = await analyzer.search_workbook(query="WACC", file_path=str(wb_path))
+    assert srch["total_matches"] == 1
+    assert srch["hits"][0]["sheet"] == "Assumptions"
+    assert srch["hits"][0]["cell"] == "A4"
+
+    srch_fml = await analyzer.search_workbook(
+        query=r"Assumptions!\$B\$3", file_path=str(wb_path), scope="formulas", regex=True
+    )
+    assert srch_fml["total_matches"] == 52  # 54 cols minus col J (break) and col K (hardcode)
+
+    # 4. Multi-hop cross-sheet trace (Summary!B2 -> Wide_Schedule!BC3 -> Assumptions!B3)
+    tr = await analyzer.trace_dependencies(
+        sheet_name="Summary", cell="B2", file_path=str(wb_path), direction="precedents", max_depth=3
+    )
+    assert tr["status"] == "success"
+    prec_targets = {(p["to_sheet"], p["to_ref"]) for p in tr["precedents"]}
+    assert ("Wide_Schedule", "BC3") in prec_targets
+    assert ("Assumptions", "B3") in prec_targets
+
+    # Dependents trace from Assumptions!B3 -> Wide_Schedule!BC3 -> Summary!B2
+    tr_dep = await analyzer.trace_dependencies(
+        sheet_name="Assumptions", cell="B3", file_path=str(wb_path), direction="dependents", max_depth=2
+    )
+    dep_targets = {(d["dependent_sheet"], d["dependent_cell"]) for d in tr_dep["dependents"]}
+    assert ("Wide_Schedule", "BC3") in dep_targets
+    assert ("Summary", "B2") in dep_targets
+
+    # Range dependent trace from Wide_Schedule!B2 -> Wide_Schedule!BC150 via SUM(B2:BC2)
+    tr_rng = await analyzer.trace_dependencies(
+        sheet_name="Wide_Schedule", cell="B2", file_path=str(wb_path), direction="dependents", max_depth=1
+    )
+    assert any(
+        d["dependent_cell"] == "BC150" and d["via"] == "via_range"
+        for d in tr_rng["dependents"]
+    )
+
+    # 5. Full 25-tab audit
+    aud = await analyzer.audit_workbook(file_path=str(wb_path))
+    assert aud["status"] == "success"
+    assert aud["sheets_audited"] == 25
+    assert aud["clean"] is False
+    assert aud["summary"]["error_cells"] >= 1
+    assert any(e["cell"] == "B4" and e["error"] == "#REF!" for e in aud["error_cells"])
+    assert any(b["missing_sheet"] == "NonExistentTab" for b in aud["broken_sheet_refs"])
+    assert any(c["cell"] == "B5" for c in aud["self_circular_refs"])
+    assert any(r["cell"] == "J3" for r in aud["r1c1_inconsistencies"])
+    assert any(h["cell"] == "K3" and h["value"] == 999 for h in aud["suspicious_literals"])
+
+
+@pytest.mark.asyncio
+async def test_frontier_openpyxl_fallback_parity(tmp_path: Path, monkeypatch):
+    """Disabling python-calamine must seamlessly fall back to openpyxl with identical output."""
+    wb_path = _build_25_sheet_workbook(tmp_path / "parity.xlsx")
+    excel = ExcelController()
+    applescript = AsyncMock()
+
+    analyzer_fast = FrontierExcelAnalyzer(excel, applescript)
+    res_fast = await analyzer_fast.read_sheets(sheet_names=["Assumptions", "Summary"], file_path=str(wb_path))
+
+    monkeypatch.setattr(snapshot_cache_mod, "_try_import_calamine", lambda: None)
+    analyzer_fb = FrontierExcelAnalyzer(excel, applescript)
+    res_fb = await analyzer_fb.read_sheets(sheet_names=["Assumptions", "Summary"], file_path=str(wb_path))
+
+    assert res_fb["engine"] == "openpyxl"
+    assert res_fast["sheets"] == res_fb["sheets"]
+
+
+@pytest.mark.asyncio
+async def test_frontier_live_fallback_read_only_and_afk_hard_stop(tmp_path: Path):
+    """live_fallback=True opens read-only, closes what it opened, and propagates AFK HARD STOP on timeout."""
+    wb_path = _build_25_sheet_workbook(tmp_path / "live_fb.xlsx")
+    excel = ExcelController()
+
+    # Case A: Successful read-only live fallback
+    as_ok = AsyncMock()
+    as_ok.find_open_excel_workbook_by_path.return_value = None
+    as_ok.open_excel_file.return_value = {"workbook_name": "live_fb.xlsx"}
+    as_ok.batch_read_live_excel_ranges.return_value = {
+        "results": [
+            {
+                "sheet_name": "Summary",
+                "values": [
+                    ["Metric", "Value"],
+                    ["Final Period EBITDA", 12345.67],
+                ],
+            }
+        ]
+    }
+    analyzer_ok = FrontierExcelAnalyzer(excel, as_ok)
+    res_ok = await analyzer_ok.read_sheets(
+        sheet_names=["Summary"], file_path=str(wb_path), live_fallback=True
+    )
+    assert res_ok["live_fallback_used"] is True
+    assert res_ok["sheets"][0]["rows"]["2"]["B"] == 12345.67
+    as_ok.open_excel_file.assert_awaited_once_with(str(wb_path.resolve()), read_only=True, activate=False)
+    as_ok.close_excel_workbook.assert_awaited_once_with(workbook_name="live_fb.xlsx", save_changes="no")
+
+    # Case B: TimeoutError triggers AFK HARD STOP
+    as_to = AsyncMock()
+    as_to.find_open_excel_workbook_by_path.return_value = None
+    as_to.open_excel_file.side_effect = TimeoutError("AppleScript timed out waiting on Grant Access")
+    analyzer_to = FrontierExcelAnalyzer(excel, as_to)
+    res_to = await analyzer_to.read_sheets(
+        sheet_names=["Summary"], file_path=str(wb_path), live_fallback=True
+    )
+    assert res_to["awaiting_user_action"] is True
+    assert "HARD STOP" in res_to["hint"]
+    as_to.close_excel_workbook.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_frontier_regex_redos_guards_and_read_sheets_annotation(tmp_path: Path):
+    """Frontier search rejects nested-quantifier ReDoS/invalid/oversized regexes and annotations reflect live_fallback."""
+    wb_path = _build_25_sheet_workbook(tmp_path / "regex_guard.xlsx")
+    excel = ExcelController()
+    analyzer = FrontierExcelAnalyzer(excel, AsyncMock())
+
+    with pytest.raises(ValueError, match="nested-quantifier"):
+        await analyzer.search_workbook(query=r"(a+)+$", file_path=str(wb_path), regex=True)
+
+    with pytest.raises(ValueError, match="exceeds"):
+        await analyzer.search_workbook(query="a" * 300, file_path=str(wb_path), regex=True)
+
+    with pytest.raises(ValueError, match="Invalid regular expression"):
+        await analyzer.search_workbook(query="[unclosed", file_path=str(wb_path), regex=True)
+
+    res_sub = _inspect_server_subprocess(
+        {"M365_MCP_MODE": "frontier", "M365_MCP_PROFILE": "EXCEL,COMPACT"}
+    )
+    assert res_sub["read_only_has_map"] is True
+    assert res_sub["anyof_tools"] == []
+
+    res_full = _inspect_server_subprocess(
+        {"M365_MCP_MODE": "frontier", "M365_MCP_PROFILE": "FULL", "M365_MCP_ENABLE_APPLESCRIPT": "false"}
+    )
+    assert res_full["anyof_tools"] == []
+
+

@@ -81,38 +81,9 @@ class AppleScriptWordMixin:
                 if winCount > 0 then
                     repeat with i from 1 to winCount
                         try
-                            set d to document of window i
-                            set dName to ""
-                            set dFull to ""
-                            set dPath to ""
-                            set dSaved to "false"
-                            set pCount to 0
-                            try
-                                set rawName to name of d
-                                if rawName is not missing value then set dName to rawName as text
-                            end try
-                            try
-                                set rawFull to full name of d
-                                if rawFull is not missing value then set dFull to rawFull as text
-                            end try
-                            try
-                                set rawPath to path of d
-                                if rawPath is not missing value then set dPath to rawPath as text
-                            end try
-                            try
-                                set rawSaved to saved of d
-                                if rawSaved is not missing value then set dSaved to rawSaved as text
-                            end try
-                            try
-                                set rawCount to count of paragraphs of d
-                                if rawCount is not missing value then set pCount to rawCount
-                            end try
-                            if dName is not "" or dFull is not "" then
-                                set isAct to "false"
-                                if (activeFull is not "" and dFull is activeFull) or (activeName is not "" and dName is activeName) then
-                                    set isAct to "true"
-                                end if
-                                set end of outRows to (dName & uSep & dFull & uSep & dPath & uSep & dSaved & uSep & (pCount as text) & uSep & isAct)
+                            set rowStr to my extract_word_doc_row(document of window i, activeFull, activeName, false, uSep)
+                            if rowStr is not "" then
+                                set end of outRows to rowStr
                                 set hasRows to true
                             end if
                         end try
@@ -130,38 +101,9 @@ class AppleScriptWordMixin:
                     if docCount > 0 then
                         repeat with i from 1 to docCount
                             try
-                                set d to document i
-                                set dName to ""
-                                set dFull to ""
-                                set dPath to ""
-                                set dSaved to "false"
-                                set pCount to 0
-                                try
-                                    set rawName to name of d
-                                    if rawName is not missing value then set dName to rawName as text
-                                end try
-                                try
-                                    set rawFull to full name of d
-                                    if rawFull is not missing value then set dFull to rawFull as text
-                                end try
-                                try
-                                    set rawPath to path of d
-                                    if rawPath is not missing value then set dPath to rawPath as text
-                                end try
-                                try
-                                    set rawSaved to saved of d
-                                    if rawSaved is not missing value then set dSaved to rawSaved as text
-                                end try
-                                try
-                                    set rawCount to count of paragraphs of d
-                                    if rawCount is not missing value then set pCount to rawCount
-                                end try
-                                if dName is not "" or dFull is not "" then
-                                    set isAct to "false"
-                                    if (activeFull is not "" and dFull is activeFull) or (activeName is not "" and dName is activeName) then
-                                        set isAct to "true"
-                                    end if
-                                    set end of outRows to (dName & uSep & dFull & uSep & dPath & uSep & dSaved & uSep & (pCount as text) & uSep & isAct)
+                                set rowStr to my extract_word_doc_row(document i, activeFull, activeName, false, uSep)
+                                if rowStr is not "" then
+                                    set end of outRows to rowStr
                                     set hasRows to true
                                 end if
                             end try
@@ -187,39 +129,15 @@ class AppleScriptWordMixin:
             if (not hasRows) and ((count of fallbackNames) > 0) then
                 repeat with i from 1 to (count of fallbackNames)
                     set dName to (item i of fallbackNames) as text
-                    set dFull to ""
-                    set dPath to ""
-                    set dSaved to "false"
-                    set pCount to 0
                     tell application "Microsoft Word"
                         try
-                            set d to document dName
-                            try
-                                set rawFull to full name of d
-                                if rawFull is not missing value then set dFull to rawFull as text
-                            end try
-                            try
-                                set rawPath to path of d
-                                if rawPath is not missing value then set dPath to rawPath as text
-                            end try
-                            try
-                                set rawSaved to saved of d
-                                if rawSaved is not missing value then set dSaved to rawSaved as text
-                            end try
-                            try
-                                set rawCount to count of paragraphs of d
-                                if rawCount is not missing value then set pCount to rawCount
-                            end try
+                            set rowStr to my extract_word_doc_row(document dName, activeFull, activeName, false, uSep)
+                            if rowStr is not "" then
+                                set end of outRows to rowStr
+                                set hasRows to true
+                            end if
                         end try
                     end tell
-                    if dName is not "" or dFull is not "" then
-                        set isAct to "false"
-                        if (activeFull is not "" and dFull is activeFull) or (activeName is not "" and dName is activeName) then
-                            set isAct to "true"
-                        end if
-                        set end of outRows to (dName & uSep & dFull & uSep & dPath & uSep & dSaved & uSep & (pCount as text) & uSep & isAct)
-                        set hasRows to true
-                    end if
                 end repeat
             end if
 
@@ -227,34 +145,9 @@ class AppleScriptWordMixin:
             if not hasRows then
                 tell application "Microsoft Word"
                     try
-                        set d to active document
-                        set dName to ""
-                        set dFull to ""
-                        set dPath to ""
-                        set dSaved to "false"
-                        set pCount to 0
-                        try
-                            set rawName to name of d
-                            if rawName is not missing value then set dName to rawName as text
-                        end try
-                        try
-                            set rawFull to full name of d
-                            if rawFull is not missing value then set dFull to rawFull as text
-                        end try
-                        try
-                            set rawPath to path of d
-                            if rawPath is not missing value then set dPath to rawPath as text
-                        end try
-                        try
-                            set rawSaved to saved of d
-                            if rawSaved is not missing value then set dSaved to rawSaved as text
-                        end try
-                        try
-                            set rawCount to count of paragraphs of d
-                            if rawCount is not missing value then set pCount to rawCount
-                        end try
-                        if dName is not "" or dFull is not "" then
-                            set end of outRows to (dName & uSep & dFull & uSep & dPath & uSep & dSaved & uSep & (pCount as text) & uSep & "true")
+                        set rowStr to my extract_word_doc_row(active document, activeFull, activeName, true, uSep)
+                        if rowStr is not "" then
+                            set end of outRows to rowStr
                         end if
                     end try
                 end tell
@@ -266,6 +159,42 @@ class AppleScriptWordMixin:
             set AppleScript's text item delimiters to prevDelims
             return joinedOut
         end run
+
+        on extract_word_doc_row(d, activeFull, activeName, forceAct, uSep)
+            set dName to ""
+            set dFull to ""
+            set dPath to ""
+            set dSaved to "false"
+            set pCount to 0
+            tell application "Microsoft Word"
+                try
+                    set rawName to name of d
+                    if rawName is not missing value then set dName to rawName as text
+                end try
+                try
+                    set rawFull to full name of d
+                    if rawFull is not missing value then set dFull to rawFull as text
+                end try
+                try
+                    set rawPath to path of d
+                    if rawPath is not missing value then set dPath to rawPath as text
+                end try
+                try
+                    set rawSaved to saved of d
+                    if rawSaved is not missing value then set dSaved to rawSaved as text
+                end try
+                try
+                    set rawCount to count of paragraphs of d
+                    if rawCount is not missing value then set pCount to rawCount
+                end try
+            end tell
+            if dName is "" and dFull is "" then return ""
+            set isAct to "false"
+            if forceAct or (activeFull is not "" and dFull is activeFull) or (activeName is not "" and dName is activeName) then
+                set isAct to "true"
+            end if
+            return dName & uSep & dFull & uSep & dPath & uSep & dSaved & uSep & (pCount as text) & uSep & isAct
+        end extract_word_doc_row
         """
         raw = await self.execute_applescript(script, timeout=15.0)
         if not raw:
@@ -333,13 +262,26 @@ class AppleScriptWordMixin:
         except Exception:
             return ""
 
-    async def _find_open_word_doc_name_fast(self, target_name_low: str) -> Optional[str]:
-        """Lightweight poll helper checking only open Word document names (avoids full paragraph/table scan every 50ms)."""
+    def _matches_open_word_doc(self, doc_name: str, doc_full: str, target_resolved: Path) -> bool:
+        """Match an open Word document by full path (including macOS HFS paths) before basename fallback."""
+        target_str = str(target_resolved)
+        norm_full = self._normalize_office_full_name(doc_full)
+        if norm_full.startswith("/"):
+            try:
+                return str(Path(norm_full).resolve()) == target_str
+            except Exception:
+                return norm_full == target_str
+        # CloudStorage URL or unsaved document without local disk path: fallback to basename
+        return bool(doc_name and doc_name.strip().lower() == target_resolved.name.lower())
+
+    async def _find_open_word_doc_name_fast(self, target_resolved: Path) -> Optional[str]:
+        """Lightweight poll helper checking open Word document names + paths (avoids full paragraph/table scan every 50ms)."""
         try:
             script = """
             on run argv
+                set uSep to character id 31
                 set rSep to character id 30
-                set outNames to {}
+                set outRows to {}
                 tell application "System Events"
                     if not (exists process "Microsoft Word") then return ""
                 end tell
@@ -348,31 +290,46 @@ class AppleScriptWordMixin:
                         set wCount to count of windows
                         repeat with i from 1 to wCount
                             try
-                                set dName to (name of document of window i) as text
-                                if dName is not "" then set end of outNames to dName
+                                set d to document of window i
+                                set dName to (name of d) as text
+                                set dFull to ""
+                                try
+                                    set dFull to (full name of d) as text
+                                end try
+                                if dName is not "" then set end of outRows to (dName & uSep & dFull)
                             end try
                         end repeat
                     end try
-                    if (count of outNames) is 0 then
+                    if (count of outRows) is 0 then
                         try
-                            set actN to (name of active document) as text
-                            if actN is not "" then set end of outNames to actN
+                            set actD to active document
+                            set actN to (name of actD) as text
+                            set actF to ""
+                            try
+                                set actF to (full name of actD) as text
+                            end try
+                            if actN is not "" then set end of outRows to (actN & uSep & actF)
                         end try
                     end if
                 end tell
                 set prevDelims to AppleScript's text item delimiters
                 set AppleScript's text item delimiters to rSep
-                set joined to outNames as text
+                set joined to outRows as text
                 set AppleScript's text item delimiters to prevDelims
                 return joined
             end run
             """
             raw = await self.execute_applescript(script, args=[""], timeout=5.0)
-            for name in (raw or "").split(_RS):
-                if name and name.strip().lower() == target_name_low:
-                    return name.strip()
-        except Exception:
-            pass
+            for row in (raw or "").split(_RS):
+                if not row:
+                    continue
+                parts = row.split(_US, 1)
+                d_name = parts[0].strip()
+                d_full = parts[1].strip() if len(parts) > 1 else ""
+                if d_name and self._matches_open_word_doc(d_name, d_full, target_resolved):
+                    return d_name
+        except Exception as exc:
+            logger.debug(f"Fast live Word document lookup skipped: {exc}")
         return None
 
     async def open_word_file(
@@ -384,7 +341,6 @@ class AppleScriptWordMixin:
         """Open an existing Word document (.docx/.doc/.rtf) in live Microsoft Word."""
         resolved = resolve_file_path(file_path, must_exist=True)
         target_str = str(resolved)
-        target_name_low = resolved.name.lower()
         bg_mode = get_background_mode()
         effective_activate = bool(activate) and bg_mode == "off"
         prev_front = ""
@@ -399,22 +355,23 @@ class AppleScriptWordMixin:
                     doc_name = str(doc.get("name") or "")
                     if doc.get("is_active") and doc_name and not prev_front:
                         prev_front = doc_name
-                    if doc_name.lower() == target_name_low or (
-                        doc_full.startswith("/") and str(Path(doc_full).resolve()) == target_str
-                    ):
+                    if self._matches_open_word_doc(doc_name, doc_full, resolved):
                         if effective_activate:
                             await self.execute_applescript('tell application "Microsoft Word" to activate', timeout=10.0)
                         return {
                             "status": "success",
                             "document_name": doc_name or resolved.name,
                             "file_path": target_str,
+                            "saved": bool(doc.get("saved", True)),
                             "read_only": read_only,
                             "already_open": True,
                             "background_mode": bg_mode,
                             "method": "already_open+applescript",
                         }
-        except Exception:
-            pass
+        except (TimeoutError, PermissionError):
+            raise
+        except Exception as exc:
+            logger.debug(f"Pre-open live Word lookup skipped for '{target_str}': {exc}")
 
         # 2. Strictly scoped to active client/Bionic Project Working Folder ONLY (waives Grant Access inside project)
         if not read_only and is_within_trusted_project_dir(resolved):
@@ -430,7 +387,7 @@ class AppleScriptWordMixin:
                 while asyncio.get_running_loop().time() < deadline:
                     elapsed = asyncio.get_running_loop().time() - start_t
                     await asyncio.sleep(0.05 if elapsed < 2.0 else 0.2)
-                    doc_name = await self._find_open_word_doc_name_fast(target_name_low)
+                    doc_name = await self._find_open_word_doc_name_fast(resolved)
                     if doc_name:
                             if bg_mode != "off":
                                 isolate_script = """
@@ -500,8 +457,8 @@ class AppleScriptWordMixin:
                                         args=[doc_name, bg_mode, prev_front, prev_front_app],
                                         timeout=10.0,
                                     )
-                                except Exception:
-                                    pass
+                                except Exception as exc:
+                                    logger.debug(f"Background Word window isolation skipped for '{doc_name}': {exc}")
                             return {
                                 "status": "success",
                                 "document_name": doc_name,
@@ -777,9 +734,11 @@ class AppleScriptWordMixin:
                     repeat with ti from 1 to tCount
                         set tbl to table ti of targetDoc
                         set rCount to count of rows of tbl
+                        set maxR to rCount
+                        if maxR > 101 then set maxR to 101
                         set cCount to count of columns of tbl
                         set rowStrings to {}
-                        repeat with ri from 1 to rCount
+                        repeat with ri from 1 to maxR
                             set cellStrings to {}
                             repeat with ci from 1 to cCount
                                 set cText to ""
@@ -1001,6 +960,58 @@ class AppleScriptWordMixin:
             "method": "applescript",
         }
 
+    async def _assert_live_word_inplace_write_allowed(
+        self, document_name: Optional[str]
+    ) -> str:
+        """Verify an in-place live Word save/save-on-close targets a saved file allowed by write fences."""
+        from utils.validators import assert_safe_write_path
+
+        probe_script = """
+        on run argv
+            set targetName to item 1 of argv
+            set us to character id 31
+            tell application "Microsoft Word"
+                if targetName is "" then
+                    try
+                        set targetDoc to active document
+                    on error
+                        error "No open Word documents"
+                    end try
+                else
+                    set targetDoc to document targetName
+                end if
+                set docName to ""
+                set docPath to ""
+                set docFull to ""
+                try
+                    set docName to (name of targetDoc) as text
+                end try
+                try
+                    set docPath to (path of targetDoc) as text
+                end try
+                try
+                    set docFull to (full name of targetDoc) as text
+                end try
+                return docName & us & docPath & us & docFull
+            end tell
+        end run
+        """
+        raw = await self.execute_applescript(
+            probe_script, args=[document_name or ""], timeout=10.0
+        )
+        parts = raw.split(_US)
+        doc_label = (parts[0] if parts and parts[0] else (document_name or "Document1")).strip()
+        doc_dir = parts[1].strip() if len(parts) > 1 else ""
+        doc_full = parts[2].strip() if len(parts) > 2 else ""
+        if not doc_dir or (not doc_full) or ("/" not in doc_full and ":" not in doc_full):
+            raise ValueError(
+                f"Live Word document '{doc_label}' has never been saved to disk; "
+                "pass an explicit file_path to word_live_save (or save_changes='no' on close)."
+            )
+        posix_path = self._normalize_office_full_name(doc_full)
+        safe_path = assert_safe_write_path(Path(posix_path))
+        return str(safe_path)
+
     async def save_word_document(
         self,
         document_name: Optional[str] = None,
@@ -1009,6 +1020,7 @@ class AppleScriptWordMixin:
     ) -> Dict[str, Any]:
         """Save a live Word document in-place or Save As (.docx, .pdf, .rtf, .txt, .doc)."""
         resolved_path = ""
+        inplace_verified_path = ""
         target_path_obj: Optional[Path] = None
         created_placeholder = False
         if file_path:
@@ -1016,6 +1028,8 @@ class AppleScriptWordMixin:
             p.parent.mkdir(parents=True, exist_ok=True)
             target_path_obj = p
             resolved_path = str(p)
+        else:
+            inplace_verified_path = await self._assert_live_word_inplace_write_allowed(document_name)
 
         fmt_key = file_format.lower().lstrip(".")
         valid_formats = {"docx", "pdf", "rtf", "txt", "doc"}
@@ -1029,7 +1043,7 @@ class AppleScriptWordMixin:
             try:
                 target_path_obj.touch()
                 created_placeholder = True
-            except Exception:
+            except OSError:
                 pass
 
         bg_mode = get_background_mode()
@@ -1117,13 +1131,13 @@ class AppleScriptWordMixin:
                 try:
                     if target_path_obj.stat().st_size == 0:
                         target_path_obj.unlink()
-                except Exception:
+                except OSError:
                     pass
             raise
         return {
             "status": "success",
             "document_name": saved_name,
-            "file_path": resolved_path or "(saved in place)",
+            "file_path": resolved_path or inplace_verified_path or "(saved in place)",
             "format": fmt_key,
             "method": "applescript",
         }
@@ -1136,6 +1150,8 @@ class AppleScriptWordMixin:
         """Close a live Word document cleanly without triggering an unsaved-changes dialog."""
         if save_changes not in ("no", "yes"):
             raise ValueError("save_changes must be 'no' or 'yes'")
+        if save_changes == "yes":
+            await self._assert_live_word_inplace_write_allowed(document_name)
 
         script = """
         on run argv

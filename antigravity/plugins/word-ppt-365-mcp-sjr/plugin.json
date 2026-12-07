@@ -1,0 +1,13 @@
+{
+  "name": "word-ppt-365-mcp-sjr",
+  "displayName": "Sjr Word and PPT 365 MCP (v3.0.0)",
+  "version": "3.0.0",
+  "description": "Sjr's m365-mac-mcp (Word & PowerPoint Frontier, 34 tools) for creating, reading, styling, and exporting .docx/.pdf/.rtf documents, live Microsoft Word automation, and building .pptx slide decks on macOS, with the Word and PPT MCP Settings left-panel app.",
+  "author": "Sterling Jimenez, Ph.D.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Check Microsoft Word and PowerPoint status, active Frontier mode, and open documents",
+    "Create, style, and export an executive briefing document in Word (.docx and .pdf)",
+    "Build a formatted board presentation deck in PowerPoint (.pptx) with speaker notes"
+  ]
+}

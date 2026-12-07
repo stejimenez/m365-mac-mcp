@@ -23,6 +23,8 @@ _SESSION_ID_CTX: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
     "m365_mcp_session_id", default=None
 )
 _SESSION_PROJECT_DIRS: Dict[str, Optional[Path]] = {}
+_SESSION_AUTHORITATIVE_ROOTS: Dict[str, List[Path]] = {}
+_SESSION_ROOTS_CHECKED: set[str] = set()
 _MAX_TRACKED_SESSIONS = 128
 
 
@@ -38,8 +40,13 @@ def _is_inside_project_root(resolved: Path) -> bool:
 
 
 def set_current_session_id(session_id: Optional[str]) -> contextvars.Token:
-    """Bind the active MCP session identifier for async-safe working_dir isolation."""
+    """Bind the active MCP session identifier for async-safe working_dir and handle isolation."""
     return _SESSION_ID_CTX.set(session_id)
+
+
+def get_current_session_id() -> Optional[str]:
+    """Return the active MCP session identifier, or None for direct single-process Python calls."""
+    return _SESSION_ID_CTX.get()
 
 
 def reset_current_session_id(token: contextvars.Token) -> None:
@@ -47,9 +54,19 @@ def reset_current_session_id(token: contextvars.Token) -> None:
     _SESSION_ID_CTX.reset(token)
 
 
-def get_current_session_id() -> Optional[str]:
-    """Return the active MCP session identifier, or None outside an MCP request context."""
-    return _SESSION_ID_CTX.get()
+def is_session_roots_checked() -> bool:
+    """Return True if roots/list was already queried for the active MCP session."""
+    sess_id = _SESSION_ID_CTX.get()
+    return bool(sess_id and sess_id in _SESSION_ROOTS_CHECKED)
+
+
+def mark_session_roots_checked() -> None:
+    """Record that roots/list was queried for the active MCP session."""
+    sess_id = _SESSION_ID_CTX.get()
+    if sess_id:
+        if len(_SESSION_ROOTS_CHECKED) >= _MAX_TRACKED_SESSIONS:
+            _SESSION_ROOTS_CHECKED.pop()
+        _SESSION_ROOTS_CHECKED.add(sess_id)
 
 
 def clear_session_project_dir(session_id: Optional[str] = None) -> None:
@@ -57,33 +74,119 @@ def clear_session_project_dir(session_id: Optional[str] = None) -> None:
     target = session_id if session_id is not None else _SESSION_ID_CTX.get()
     if target is not None:
         _SESSION_PROJECT_DIRS.pop(target, None)
+        _SESSION_AUTHORITATIVE_ROOTS.pop(target, None)
+        _SESSION_ROOTS_CHECKED.discard(target)
+
+
+def _normalize_project_dir_uri_or_path(raw_input: str | Path) -> Optional[Path]:
+    """Resolve and validate a candidate project working directory outside broad OS/home/blocked roots."""
+    raw = str(raw_input).strip()
+    if not raw or "\x00" in raw:
+        return None
+    if raw.startswith("file://"):
+        from urllib.parse import unquote, urlparse
+
+        raw = unquote(urlparse(raw).path)
+    if not raw:
+        return None
+    try:
+        candidate = Path(raw).expanduser().resolve()
+    except Exception:
+        return None
+
+    if _is_inside_project_root(candidate):
+        return None
+    if candidate.exists() and not candidate.is_dir():
+        return None
+    if candidate.parent == candidate:
+        return None
+
+    exact_disallowed: set[Path] = set()
+    for p in (
+        Path.home(),
+        Path("/Users"),
+        Path("/home"),
+        Path(tempfile.gettempdir()),
+        Path(tempfile.gettempdir()) / "m365-mac-mcp",
+        Path("/tmp"),
+        Path("/var"),
+        Path("/var/tmp"),
+    ):
+        try:
+            exact_disallowed.add(p.resolve())
+        except Exception:
+            continue
+    if candidate in exact_disallowed:
+        return None
+
+    for sys_tree in ("/System", "/Library", "/Applications", "/bin", "/sbin", "/usr", "/etc", "/private/etc"):
+        try:
+            resolved_tree = Path(sys_tree).resolve()
+            if _is_path_inside(candidate, resolved_tree):
+                return None
+        except Exception:
+            continue
+
+    for blocked in get_blocked_write_dirs():
+        if _is_path_inside(candidate, blocked):
+            return None
+
+    return candidate
+
+
+def register_session_authoritative_roots(uris_or_paths: List[str | Path]) -> Optional[Path]:
+    """Pin authoritative MCP client workspace roots (from roots/list) for the active session."""
+    sess_id = _SESSION_ID_CTX.get()
+    if sess_id is None:
+        return None
+    valid_roots: List[Path] = []
+    for item in uris_or_paths:
+        cand = _normalize_project_dir_uri_or_path(item)
+        if cand is not None and cand not in valid_roots:
+            valid_roots.append(cand)
+    if not valid_roots:
+        return None
+    if len(_SESSION_AUTHORITATIVE_ROOTS) >= _MAX_TRACKED_SESSIONS and sess_id not in _SESSION_AUTHORITATIVE_ROOTS:
+        oldest_auth = next(iter(_SESSION_AUTHORITATIVE_ROOTS))
+        _SESSION_AUTHORITATIVE_ROOTS.pop(oldest_auth, None)
+    _SESSION_AUTHORITATIVE_ROOTS[sess_id] = valid_roots
+    if len(_SESSION_PROJECT_DIRS) >= _MAX_TRACKED_SESSIONS and sess_id not in _SESSION_PROJECT_DIRS:
+        oldest_key = next(iter(_SESSION_PROJECT_DIRS))
+        _SESSION_PROJECT_DIRS.pop(oldest_key, None)
+    _SESSION_PROJECT_DIRS[sess_id] = valid_roots[0]
+    return valid_roots[0]
 
 
 def set_client_project_dir(project_dir: Optional[str | Path]) -> Optional[Path]:
     """Register the active client/Bionic Project Working Folder (Priority #2; never inside MCP project root).
 
     Isolated per MCP session when an async session context is active; falls back to
-    process-wide storage for single-client / direct Python callers.
+    process-wide storage for single-client / direct Python callers. When an MCP client
+    already supplied authoritative roots via ``roots/list``, tool-supplied ``working_dir``
+    values cannot escape those roots.
     """
     global _ACTIVE_CLIENT_PROJECT_DIR
     sess_id = _SESSION_ID_CTX.get()
 
     if project_dir is None or not str(project_dir).strip():
         if sess_id is not None:
+            auth_roots = _SESSION_AUTHORITATIVE_ROOTS.get(sess_id)
+            if auth_roots:
+                _SESSION_PROJECT_DIRS[sess_id] = auth_roots[0]
+                return auth_roots[0]
             _SESSION_PROJECT_DIRS[sess_id] = None
         else:
             _ACTIVE_CLIENT_PROJECT_DIR = None
         return None
 
-    raw = str(project_dir).strip()
-    if raw.startswith("file://"):
-        from urllib.parse import unquote, urlparse
-        raw = unquote(urlparse(raw).path)
-    candidate = Path(raw).expanduser().resolve()
-    if _is_inside_project_root(candidate):
+    candidate = _normalize_project_dir_uri_or_path(project_dir)
+    if candidate is None:
         return None
 
     if sess_id is not None:
+        auth_roots = _SESSION_AUTHORITATIVE_ROOTS.get(sess_id)
+        if auth_roots and not any(_is_path_inside(candidate, root) for root in auth_roots):
+            return None
         if len(_SESSION_PROJECT_DIRS) >= _MAX_TRACKED_SESSIONS and sess_id not in _SESSION_PROJECT_DIRS:
             oldest_key = next(iter(_SESSION_PROJECT_DIRS))
             _SESSION_PROJECT_DIRS.pop(oldest_key, None)
@@ -96,14 +199,13 @@ def set_client_project_dir(project_dir: Optional[str | Path]) -> Optional[Path]:
 def get_client_project_dir() -> Optional[Path]:
     """Return the active client/Bionic Project Working Folder if safely configured outside MCP project root."""
     sess_id = _SESSION_ID_CTX.get()
-    if sess_id is not None:
-        candidate = _SESSION_PROJECT_DIRS.get(sess_id)
-        if candidate is not None and not _is_inside_project_root(candidate):
-            return candidate
+    candidate = _SESSION_PROJECT_DIRS.get(sess_id) if sess_id is not None else _ACTIVE_CLIENT_PROJECT_DIR
+    if candidate is None or _is_inside_project_root(candidate):
         return None
-    if _ACTIVE_CLIENT_PROJECT_DIR is not None and not _is_inside_project_root(_ACTIVE_CLIENT_PROJECT_DIR):
-        return _ACTIVE_CLIENT_PROJECT_DIR
-    return None
+    for blocked in get_blocked_write_dirs():
+        if _is_path_inside(candidate, blocked):
+            return None
+    return candidate
 
 
 def get_blocked_write_dirs() -> List[Path]:
@@ -176,8 +278,15 @@ def get_background_mode() -> str:
 
 
 def get_default_output_dir() -> Optional[Path]:
-    """Return the optional safe default output folder from M365_MCP_OUTPUT_DIR (Priority #3; never inside MCP project root)."""
-    raw = (os.getenv("M365_MCP_OUTPUT_DIR") or os.getenv("OFFICE365_MCP_OUTPUT_DIR") or "").strip()
+    """Return the optional safe default output folder from M365_MCP_OUTPUT_DIR / config.json (Priority #3; never inside MCP project root)."""
+    from utils.config import DEFAULT_CONFIG
+
+    raw = str(
+        os.getenv("M365_MCP_OUTPUT_DIR")
+        or os.getenv("OFFICE365_MCP_OUTPUT_DIR")
+        or DEFAULT_CONFIG.get("output_dir")
+        or ""
+    ).strip()
     if not raw:
         return None
     candidate = Path(raw).expanduser().resolve()
@@ -188,6 +297,8 @@ def get_default_output_dir() -> Optional[Path]:
 
 def assert_safe_write_path(path: Path, raw_input: Optional[str] = None) -> Path:
     """Block writing user Office deliverables inside the MCP project folder or outside configured write fences."""
+    from utils.config import get_temp_root
+
     resolved = path.expanduser().resolve()
     if _is_inside_project_root(resolved):
         rel_note = ""
@@ -207,8 +318,9 @@ def assert_safe_write_path(path: Path, raw_input: Optional[str] = None) -> Path:
             )
 
     if is_write_restricted_to_project_dir():
-        temp_staging_root = (Path(tempfile.gettempdir()) / "m365-mac-mcp").resolve()
-        if not _is_path_inside(resolved, temp_staging_root):
+        sys_temp_root = (Path(tempfile.gettempdir()) / "m365-mac-mcp").resolve()
+        cfg_temp_root = get_temp_root().resolve()
+        if not (_is_path_inside(resolved, sys_temp_root) or _is_path_inside(resolved, cfg_temp_root)):
             proj = get_client_project_dir()
             allowed_root = proj if proj is not None else get_default_output_dir()
             if allowed_root is None:
@@ -296,13 +408,20 @@ def resolve_file_path(
     return path
 
 
-def validate_file_path(
-    file_path: str,
-    must_exist: bool = False,
-    extensions: Optional[List[str]] = None,
-) -> str:
-    """Validate and return a resolved file path as a string."""
-    return str(resolve_file_path(file_path, must_exist=must_exist, extensions=extensions))
+def _check_a1_bounds(cleaned_cell: str, original: str) -> None:
+    """Enforce Excel OOXML limits: column A..XFD (1..16384) and row 1..1048576."""
+    m = re.match(r"^([A-Z]{1,3})([1-9][0-9]*)$", cleaned_cell)
+    if not m:
+        raise ValueError(f"Invalid Excel cell reference: '{original}'")
+    col_str, row_str = m.group(1), m.group(2)
+    col_idx = 0
+    for ch in col_str:
+        col_idx = col_idx * 26 + (ord(ch) - 64)
+    row_idx = int(row_str)
+    if col_idx > 16384 or row_idx > 1048576:
+        raise ValueError(
+            f"Excel cell reference out of bounds: '{original}' (max column XFD=16384, max row 1048576)"
+        )
 
 
 def validate_cell_ref(cell: str) -> str:
@@ -312,6 +431,7 @@ def validate_cell_ref(cell: str) -> str:
     cleaned = cell.strip().upper().replace("$", "")
     if not _CELL_REF_RE.match(cleaned):
         raise ValueError(f"Invalid Excel cell reference: '{cell}' (expected e.g. 'A1')")
+    _check_a1_bounds(cleaned, cell)
     return cleaned
 
 
@@ -320,7 +440,13 @@ def validate_range_ref(range_ref: str) -> str:
     if not range_ref or not isinstance(range_ref, str):
         raise ValueError("Range reference must be a non-empty string")
     cleaned = range_ref.strip().upper().replace("$", "")
-    if _CELL_REF_RE.match(cleaned) or _RANGE_REF_RE.match(cleaned):
+    if _CELL_REF_RE.match(cleaned):
+        _check_a1_bounds(cleaned, range_ref)
+        return cleaned
+    if _RANGE_REF_RE.match(cleaned):
+        left, right = cleaned.split(":", 1)
+        _check_a1_bounds(left, range_ref)
+        _check_a1_bounds(right, range_ref)
         return cleaned
     raise ValueError(
         f"Invalid Excel range reference: '{range_ref}' (expected e.g. 'A1' or 'A1:D10')"
@@ -365,16 +491,15 @@ def sanitize_excel_write_value(value: Any) -> Any:
 
 
 _EXCEL_FORMULA_QUOTE_TOKEN_RE = re.compile(
-    r'("(?:""|[^"])*"|\'(?:\'\'|[^\'])*\'!|\'(?:\'\'|[^\'])*\')'
+    r'("(?:\\"|""|[^"\\])*"|\\"(?:[^\\]|\\(?!"))*\\"|\'(?:\'\'|[^\'])*\'!|\'(?:\'\'|[^\'])*\')'
 )
 
 
 def sanitize_excel_formula_quotes(formula: str) -> str:
     """Repair common LLM/JSON-wrapper quote bugs inside Excel formulas.
 
-    1. Unescapes backslash-escaped double quotes (``\\"`` -> ``"``), which are never valid in
-       Excel formula syntax (Excel escapes quotes via ``""``) and are commonly leaked when
-       double-encoded JSON wrappers (such as Bionic's ``params_json``) triple-escape quotes.
+    1. Inside valid double-quoted strings (``"Say \\"Hi\\""``), converts ``\\"`` to Excel's ``""``;
+       outside strings (``=IF(C16>0, \\"ACCEPT\\", \\"REJECT\\")``), unescapes ``\\"`` to ``"``.
     2. Converts standalone single-quoted string literals (e.g., ``=IF(B2>0,'Go','No-Go')``)
        into valid Excel double-quoted string literals (``=IF(B2>0,"Go","No-Go")``), while
        strictly preserving quoted sheet references (``'Project Cash Flows'!``) and apostrophes
@@ -383,30 +508,40 @@ def sanitize_excel_formula_quotes(formula: str) -> str:
     if not isinstance(formula, str) or not formula.startswith("="):
         return formula
 
-    fixed = formula
+    if '\\"' not in formula and "'" not in formula:
+        return formula
+
+    def _repl(match: re.Match) -> str:
+        tok = match.group(1)
+        if tok.startswith('"'):
+            if '\\"' in tok:
+                return '"' + tok[1:-1].replace('\\"', '""') + '"'
+            return tok
+        if tok.startswith('\\"') and tok.endswith('\\"'):
+            return '"' + tok[2:-2] + '"'
+        if tok.endswith("'!"):
+            return tok
+        inner = tok[1:-1].replace("''", "'").replace('"', '""')
+        return f'"{inner}"'
+
+    fixed = _EXCEL_FORMULA_QUOTE_TOKEN_RE.sub(_repl, formula)
     if '\\"' in fixed:
         fixed = fixed.replace('\\"', '"')
-
-    if "'" in fixed:
-        def _repl(match: re.Match) -> str:
-            tok = match.group(1)
-            # Keep valid double-quoted strings and valid 'Sheet Name'! references untouched
-            if tok.startswith('"') or tok.endswith("'!"):
-                return tok
-            # Standalone '...' is ALWAYS invalid Excel syntax -> convert to "..."
-            inner = tok[1:-1].replace("''", "'").replace('"', '""')
-            return f'"{inner}"'
-
-        fixed = _EXCEL_FORMULA_QUOTE_TOKEN_RE.sub(_repl, fixed)
-
     return fixed
 
 
 def has_invalid_excel_formula_quotes(formula: str) -> bool:
-    """Return True if an Excel formula contains illegal ``\\"`` or standalone ``'text'`` literals."""
+    """Return True if an Excel formula contains illegal ``\\"``, unescaped inner quotes, or standalone ``'text'`` literals."""
     if not isinstance(formula, str) or not formula.startswith("="):
         return False
-    return sanitize_excel_formula_quotes(formula) != formula
+    if sanitize_excel_formula_quotes(formula) != formula:
+        return True
+    if '"' in formula:
+        stripped = re.sub(r"'(?:''|[^'])*'!", "S", formula)
+        stripped = re.sub(r'"(?:""|[^"])*"', "\x00", stripped)
+        if '"' in stripped or re.search(r"\x00[A-Za-z0-9_]|[A-Za-z0-9_]\x00", stripped):
+            return True
+    return False
 
 
 def atomic_save_via_temp(save_fn, target_path: Path) -> None:
@@ -427,7 +562,7 @@ def atomic_save_via_temp(save_fn, target_path: Path) -> None:
         try:
             if tmp_path.exists():
                 tmp_path.unlink()
-        except Exception:
+        except OSError:
             pass
         raise
 
@@ -457,48 +592,3 @@ def sanitize_for_json(value: Any) -> Any:
     if isinstance(value, (list, tuple, set)):
         return [sanitize_for_json(v) for v in value]
     return str(value)
-
-
-def validate_input(data: Dict[str, Any], schema: Dict[str, Any]) -> Dict[str, Any]:
-    """Validate input data against a simple field schema."""
-    validated: Dict[str, Any] = {}
-
-    for field, rules in schema.items():
-        value = data.get(field)
-
-        if rules.get("required", False) and value is None:
-            raise ValueError(f"Required field '{field}' is missing")
-
-        if value is None:
-            continue
-
-        expected_type = rules.get("type")
-        if expected_type and not isinstance(value, expected_type):
-            raise ValueError(f"Field '{field}' must be of type {expected_type}")
-
-        if isinstance(value, str):
-            min_length = rules.get("min_length")
-            max_length = rules.get("max_length")
-            if min_length and len(value) < min_length:
-                raise ValueError(f"Field '{field}' must be at least {min_length} characters")
-            if max_length and len(value) > max_length:
-                raise ValueError(f"Field '{field}' must be at most {max_length} characters")
-            pattern = rules.get("pattern")
-            if pattern and not re.match(pattern, value):
-                raise ValueError(f"Field '{field}' does not match required pattern")
-
-        if isinstance(value, (int, float)) and not isinstance(value, bool):
-            min_value = rules.get("min_value")
-            max_value = rules.get("max_value")
-            if min_value is not None and value < min_value:
-                raise ValueError(f"Field '{field}' must be at least {min_value}")
-            if max_value is not None and value > max_value:
-                raise ValueError(f"Field '{field}' must be at most {max_value}")
-
-        choices = rules.get("choices")
-        if choices and value not in choices:
-            raise ValueError(f"Field '{field}' must be one of {choices}")
-
-        validated[field] = value
-
-    return validated

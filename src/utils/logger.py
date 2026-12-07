@@ -33,10 +33,12 @@ def setup_logger(
     if logger.handlers:
         return logger
 
-    effective_level = (
+    from utils.config import DEFAULT_CONFIG
+
+    effective_level = str(
         level
-        or os.getenv("M365_MCP_LOG_LEVEL")
-        or os.getenv("OFFICE365_MCP_LOG_LEVEL", "INFO")
+        or DEFAULT_CONFIG.get("log_level", "INFO")
+        or "INFO"
     ).upper()
     logger.setLevel(getattr(logging, effective_level, logging.INFO))
     logger.propagate = False

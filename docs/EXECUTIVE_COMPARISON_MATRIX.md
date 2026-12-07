@@ -1,7 +1,7 @@
 # Executive Comparison Matrix (M4 / M4 Pro / M4 Max)
 
-**Project:** Microsoft 365 for Mac MCP (`m365-mac-mcp`)  
-**Author:** Sterling Jimenez, Ph.D. (stejimenez@gmail.com)
+**Project:** Microsoft 365 for Mac MCP (`m365-mac-mcp` `v3.0+`)  
+**Author:** Sterling Jimenez, Ph.D. (development@sterlingjimenez.com)
 
 | Spec / Metric | **16 GB M4** *(Entry)* | **32 GB M4 / M4 Pro** *(Sweet Spot)* | **64 GB M4 Pro / Max** *(Reference / Pro)* |
 | --- | --- | --- | --- |

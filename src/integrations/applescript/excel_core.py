@@ -69,28 +69,6 @@ class AppleScriptExcelCoreMixin:
         except Exception:
             return "", ""
 
-    async def _get_front_excel_workbook_name(self) -> str:
-        """Return the currently active Excel workbook name if Excel is running (best-effort, non-intrusive)."""
-        try:
-            if not await self.is_app_running(self.excel_app):
-                return ""
-            script = """
-            on run argv
-                tell application "Microsoft Excel"
-                    try
-                        if (count of workbooks) > 0 then
-                            return (name of active workbook) as text
-                        end if
-                    end try
-                end tell
-                return ""
-            end run
-            """
-            raw = await self.execute_applescript(script, args=[""], timeout=5.0)
-            return raw.strip() if isinstance(raw, str) else ""
-        except Exception:
-            return ""
-
     async def launch_excel(self, activate: bool = False) -> bool:
         """Launch Microsoft Excel without stealing focus unless allowed by M365_MCP_BACKGROUND_MODE."""
         bg_mode = get_background_mode()
@@ -267,8 +245,10 @@ class AppleScriptExcelCoreMixin:
                     "background_mode": bg_mode,
                     "method": "already_open+applescript",
                 }
-        except Exception:
-            pass
+        except (TimeoutError, PermissionError):
+            raise
+        except Exception as exc:
+            logger.debug(f"Pre-open live Excel lookup skipped for '{target_str}': {exc}")
 
         # 2. Strictly scoped to active client/Bionic Project Working Folder ONLY (waives Grant Access inside project)
         if not read_only and is_within_trusted_project_dir(resolved):
@@ -900,32 +880,78 @@ class AppleScriptExcelCoreMixin:
             "method": "applescript",
         }
 
-    @staticmethod
-    def _normalize_excel_full_name(raw_full_name: str) -> str:
+    @classmethod
+    def _normalize_excel_full_name(cls, raw_full_name: str) -> str:
         """Convert macOS HFS path ('Macintosh HD:Users:...') to POSIX ('/Users/...') for path matching."""
-        if not raw_full_name:
-            return ""
-        s = raw_full_name.strip()
-        if s.startswith("/") or s.startswith("http://") or s.startswith("https://"):
-            return s
-        # HFS paths use ':' as separator and start with volume name (e.g. 'Macintosh HD:Users:...')
-        if ":" in s:
-            parts = s.split(":")
-            if len(parts) >= 2:
-                return "/" + "/".join(parts[1:])
-        return s
+        return cls._normalize_office_full_name(raw_full_name)
 
     async def find_open_excel_workbook_by_path(self, file_path: str) -> Optional[Dict[str, Any]]:
-        """Return matching open live Excel workbook metadata if `file_path` is currently open in Excel."""
+        """Return matching open live Excel workbook metadata if `file_path` is currently open in Excel (fast 1-script header scan)."""
         if not await self.is_app_running(self.excel_app):
             return None
         target = Path(file_path).expanduser().resolve()
         target_str = str(target)
         target_name = target.name.lower()
 
-        open_wbs = await self.list_open_excel_workbooks()
-        for wb in open_wbs:
-            norm_full = self._normalize_excel_full_name(wb.get("full_name", ""))
+        script = """
+        on run argv
+            set us to character id 31
+            set rs to character id 30
+            set outRows to {}
+            tell application "Microsoft Excel"
+                set wbCount to 0
+                try
+                    set wbCount to count of workbooks
+                end try
+                repeat with i from 1 to wbCount
+                    try
+                        set wb to workbook i
+                        set wbName to ""
+                        set wbFull to ""
+                        set wbSaved to "false"
+                        set activeSh to ""
+                        try
+                            set wbName to (name of wb) as text
+                        end try
+                        try
+                            set wbFull to (full name of wb) as text
+                        end try
+                        try
+                            set wbSaved to (saved of wb) as text
+                        end try
+                        try
+                            set activeSh to (name of active sheet of wb) as text
+                        end try
+                        if wbName is not "" or wbFull is not "" then
+                            set end of outRows to (wbName & us & wbFull & us & wbSaved & us & activeSh)
+                        end if
+                    end try
+                end repeat
+            end tell
+            set prevDelims to AppleScript's text item delimiters
+            set AppleScript's text item delimiters to rs
+            set joinedOut to outRows as text
+            set AppleScript's text item delimiters to prevDelims
+            return joinedOut
+        end run
+        """
+        raw = await self.execute_applescript(script, timeout=10.0)
+        if not raw:
+            return None
+        for row in raw.split(_RS):
+            if not row:
+                continue
+            parts = row.split(_US)
+            if len(parts) < 4:
+                continue
+            wb_name, wb_full, wb_saved, active_sh = parts[:4]
+            wb = {
+                "name": wb_name,
+                "full_name": wb_full,
+                "saved": wb_saved.lower() == "true",
+                "active_sheet": active_sh,
+            }
+            norm_full = self._normalize_excel_full_name(wb_full)
             if norm_full.startswith("/"):
                 try:
                     if str(Path(norm_full).resolve()) == target_str:
@@ -933,10 +959,10 @@ class AppleScriptExcelCoreMixin:
                 except Exception:
                     if norm_full == target_str:
                         return wb
-            # CloudStorage / OneDrive URLs or basename-only full_name fallback
-            if wb.get("name", "").lower() == target_name:
-                if not norm_full or norm_full.startswith(("http://", "https://")) or ":" not in wb.get("full_name", ""):
-                    return wb
+                continue
+            # CloudStorage / OneDrive URLs or unsaved/empty full_name fallback
+            if wb_name.lower() == target_name:
+                return wb
         return None
 
     async def capture_excel_workbook_view_state(self, workbook_name: str) -> Dict[str, Any]:
@@ -1174,6 +1200,57 @@ class AppleScriptExcelCoreMixin:
             logger.warning(f"Could not restore Excel view state for '{workbook_name}': {exc}")
             return False
 
+    async def _assert_live_excel_inplace_write_allowed(
+        self, workbook_name: Optional[str]
+    ) -> str:
+        """Verify an in-place live Excel save/save-on-close targets a saved file allowed by write fences."""
+        from utils.validators import assert_safe_write_path
+
+        probe_script = """
+        on run argv
+            set wbTarget to item 1 of argv
+            set us to character id 31
+            tell application "Microsoft Excel"
+                if (count of workbooks) is 0 then
+                    error "No open Excel workbooks"
+                end if
+                if wbTarget is "" then
+                    set wb to active workbook
+                else
+                    set wb to workbook wbTarget
+                end if
+                set wbName to ""
+                set wbPath to ""
+                set wbFull to ""
+                try
+                    set wbName to (name of wb) as text
+                end try
+                try
+                    set wbPath to (path of wb) as text
+                end try
+                try
+                    set wbFull to (full name of wb) as text
+                end try
+                return wbName & us & wbPath & us & wbFull
+            end tell
+        end run
+        """
+        raw = await self.execute_applescript(
+            probe_script, args=[workbook_name or ""], timeout=10.0
+        )
+        parts = raw.split(_US)
+        wb_label = (parts[0] if parts and parts[0] else (workbook_name or "Workbook1")).strip()
+        wb_dir = parts[1].strip() if len(parts) > 1 else ""
+        wb_full = parts[2].strip() if len(parts) > 2 else ""
+        if not wb_dir or (not wb_full) or ("/" not in wb_full and ":" not in wb_full):
+            raise ValueError(
+                f"Live Excel workbook '{wb_label}' has never been saved to disk; "
+                "pass an explicit file_path to excel_live_save (or save_changes='no' on close)."
+            )
+        posix_path = self._normalize_office_full_name(wb_full)
+        safe_path = assert_safe_write_path(Path(posix_path))
+        return str(safe_path)
+
     async def save_excel_workbook(
         self,
         workbook_name: Optional[str] = None,
@@ -1182,10 +1259,13 @@ class AppleScriptExcelCoreMixin:
     ) -> Dict[str, Any]:
         """Save a live Excel workbook in-place or Save As (.xlsx, .xlsm, .csv, .pdf)."""
         resolved_path = ""
+        inplace_verified_path = ""
         if file_path:
             p = resolve_file_path(file_path, must_exist=False, for_write=True)
             p.parent.mkdir(parents=True, exist_ok=True)
             resolved_path = str(p)
+        else:
+            inplace_verified_path = await self._assert_live_excel_inplace_write_allowed(workbook_name)
 
         fmt_key = file_format.lower().lstrip(".")
         valid_formats = {"xlsx", "xlsm", "csv", "pdf"}
@@ -1283,7 +1363,7 @@ class AppleScriptExcelCoreMixin:
         return {
             "status": "success",
             "workbook_name": saved_name,
-            "file_path": resolved_path or "(saved in place)",
+            "file_path": resolved_path or inplace_verified_path or "(saved in place)",
             "format": fmt_key,
             "method": "applescript",
         }
@@ -1296,6 +1376,8 @@ class AppleScriptExcelCoreMixin:
         """Close a live Excel workbook cleanly without unsaved-change dialog hangs."""
         if save_changes not in ("no", "yes"):
             raise ValueError("save_changes must be 'no' or 'yes'")
+        if save_changes == "yes":
+            await self._assert_live_excel_inplace_write_allowed(workbook_name)
 
         script = """
         on run argv

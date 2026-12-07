@@ -8,7 +8,9 @@ Supports both:
 - Live application control via hardened AppleScript (Microsoft Word & Excel)
 """
 
+import argparse
 import functools
+import hmac
 import inspect
 import json
 import os
@@ -30,18 +32,27 @@ try:
 except ImportError:
     from mcp.server.fastmcp import FastMCP as _ServerClass  # type: ignore
 
+try:
+    from mcp.types import ToolAnnotations as _ToolAnnotations
+except ImportError:
+    _ToolAnnotations = None  # type: ignore[assignment,misc]
+
 from controllers.excel_controller import ExcelController
 from controllers.powerpoint_controller import PowerPointController
 from controllers.word_controller import WordController
 from integrations.applescript_bridge import AppleScriptBridge
 from utils.config import Config
+from utils.handle_store import HandleLockMixin
 from utils.logger import setup_logger
 from utils.validators import (
     get_background_mode,
     get_blocked_write_dirs,
     get_client_project_dir,
     get_default_output_dir,
+    is_session_roots_checked,
     is_write_restricted_to_project_dir,
+    mark_session_roots_checked,
+    register_session_authoritative_roots,
     reset_current_session_id,
     sanitize_for_json,
     set_client_project_dir,
@@ -134,6 +145,7 @@ async def _sync_client_roots_from_context(ctx: Any) -> None:
         session = getattr(ctx, "session", None)
         if session is None:
             return
+        mark_session_roots_checked()
         caps = getattr(session, "client_capabilities", None)
         if caps is None or getattr(caps, "roots", None) is None:
             return
@@ -143,13 +155,15 @@ async def _sync_client_roots_from_context(ctx: Any) -> None:
             warnings.simplefilter("ignore", DeprecationWarning)
             roots_result = await asyncio.wait_for(session.list_roots(), timeout=1.5)
         roots = getattr(roots_result, "roots", None) or []
-        for root in roots:
-            uri = str(getattr(root, "uri", "") or "")
-            if uri.startswith("file://"):
-                if set_client_project_dir(uri) is not None:
-                    return
-    except Exception:
-        pass
+        file_uris = [
+            str(getattr(root, "uri", "") or "")
+            for root in roots
+            if str(getattr(root, "uri", "") or "").startswith("file://")
+        ]
+        if file_uris:
+            register_session_authoritative_roots(file_uris)
+    except Exception as exc:
+        logger.debug(f"MCP roots/list sync skipped: {exc}")
 
 
 class _M365MCPServer(_ServerClass):  # type: ignore[misc,valid-type]
@@ -157,19 +171,30 @@ class _M365MCPServer(_ServerClass):  # type: ignore[misc,valid-type]
 
     @staticmethod
     def _extract_session_key(ctx: Any) -> Optional[str]:
-        """Return a stable per-connection session key across MCP SDK v1 and v2.
+        """Return a stable per-connection session key across MCP SDK v1, v2 handshake, and v2 modern (2026-07-28+).
 
-        In MCP SDK v2, ``ctx.session`` is a per-request ``ServerSession`` wrapper around
-        a persistent ``_connection`` object; keying on ``id(_connection)`` preserves
-        ``working_dir`` / ``roots/list`` across tool calls on the same connection while
-        still isolating concurrent client connections.
+        In MCP SDK v2's modern ``2026-07-28`` loop (e.g. Antigravity), ``Connection.from_envelope`` is
+        instantiated fresh per request while ``conn.outbound`` wraps the persistent per-connection
+        ``JSONRPCDispatcher`` via ``NotifyOnlyOutbound(dispatcher)``. Keying on ``explicit session_id``
+        or the unwrapped connection dispatcher keeps in-memory handles and ``working_dir`` persistent
+        across tool calls on the same connection while isolating concurrent client connections.
         """
         session = getattr(ctx, "session", None)
         if session is None:
             return None
         conn = getattr(session, "_connection", None)
-        target = conn if conn is not None else session
-        return f"mcp_session_{id(target)}"
+        if conn is not None:
+            explicit_sid = getattr(conn, "session_id", None)
+            if isinstance(explicit_sid, str) and explicit_sid.strip():
+                return f"mcp_session_{explicit_sid.strip()}"
+            outbound = getattr(conn, "outbound", None)
+            if outbound is not None:
+                inner_outbound = getattr(outbound, "_outbound", outbound)
+                if type(inner_outbound).__name__ == "_NoChannelOutbound":
+                    return "mcp_session_stateless"
+                return f"mcp_session_{id(inner_outbound)}"
+            return f"mcp_session_{id(conn)}"
+        return f"mcp_session_{id(session)}"
 
     async def _handle_call_tool(self, ctx: Any, params: Any) -> Any:
         sess_key = self._extract_session_key(ctx)
@@ -177,7 +202,10 @@ class _M365MCPServer(_ServerClass):  # type: ignore[misc,valid-type]
         try:
             tool_name = getattr(params, "name", "")
             tool_args = getattr(params, "arguments", None) or {}
-            if (tool_name == "check_office_status" and not tool_args.get("working_dir")) or get_client_project_dir() is None:
+            if (
+                (tool_name == "check_office_status" and not tool_args.get("working_dir"))
+                or (get_client_project_dir() is None and not is_session_roots_checked())
+            ):
                 await _sync_client_roots_from_context(ctx)
             return await super()._handle_call_tool(ctx, params)
         finally:
@@ -194,9 +222,9 @@ mcp = _M365MCPServer(
 )
 
 applescript = AppleScriptBridge(default_timeout=config.get("applescript_timeout", 30.0))
-word = WordController(max_documents=config.get("max_documents", 20))
-excel = ExcelController(max_workbooks=config.get("max_workbooks", 20))
-powerpoint = PowerPointController()
+word = WordController(max_documents=config.get("max_documents", 20), applescript=applescript)
+excel = ExcelController(max_workbooks=config.get("max_workbooks", 20), applescript=applescript)
+powerpoint = PowerPointController(max_presentations=config.get("max_presentations", 20))
 
 
 def _compact_json_schema(node: Any, is_properties_map: bool = False) -> None:
@@ -211,14 +239,27 @@ def _compact_json_schema(node: Any, is_properties_map: bool = False) -> None:
             if (
                 "anyOf" in node
                 and isinstance(node["anyOf"], list)
-                and len(node["anyOf"]) == 2
+                and len(node["anyOf"]) >= 2
             ):
                 non_null = [item for item in node["anyOf"] if item != {"type": "null"}]
+                non_null_types = {
+                    item.get("type") for item in non_null if isinstance(item, dict)
+                }
                 if len(non_null) == 1 and isinstance(non_null[0], dict):
                     merged = dict(non_null[0])
                     for k, v in node.items():
                         if k != "anyOf":
                             merged[k] = v
+                    node.clear()
+                    node.update(merged)
+                elif len(non_null) == 2 and non_null_types in (
+                    {"boolean", "string"},
+                    {"array", "string"},
+                ):
+                    # Normalize Union[bool, str] and Optional[Union[str, Sequence[...]]] to 'string'
+                    # in JSON schema for strict Gemini/Antigravity validators while preserving runtime validation.
+                    merged = {k: v for k, v in node.items() if k != "anyOf"}
+                    merged["type"] = "string"
                     node.clear()
                     node.update(merged)
             if "default" in node and node["default"] is None:
@@ -274,7 +315,7 @@ def _append_debug_log(tool_name: str, args: tuple, kwargs: Dict[str, Any], resul
         record["response_preview"] = res_str[:1200] + ("...<truncated>" if len(res_str) > 1200 else "")
         with log_path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(record, separators=(",", ":"), ensure_ascii=False) + "\n")
-    except Exception:
+    except (OSError, TypeError, ValueError):
         pass
 
 
@@ -299,19 +340,100 @@ def _wrap_compact_json(fn):
     return wrapped
 
 
+_READ_ONLY_TOOLS = set({
+    "check_office_status",
+    "read_document",
+    "word_live_list_documents",
+    "word_live_read",
+    "list_worksheets",
+    "read_cell",
+    "read_range",
+    "read_tables",
+    "inspect_workbook",
+    "audit_workbook_formulas",
+    "list_cell_styles",
+    "list_data_validations",
+    "excel_live_list_workbooks",
+    "excel_live_list_worksheets",
+    "excel_live_read_range",
+    "excel_live_batch_read_ranges",
+    "excel_view_capabilities",
+    "list_active_documents",
+    "list_active_workbooks",
+    "list_active_presentations",
+})
+
+_DESTRUCTIVE_TOOLS = frozenset({
+    "delete_paragraph",
+    "delete_worksheet",
+    "clear_data_validations",
+    "save_document",
+    "save_workbook",
+    "save_presentation",
+    "word_live_write",
+    "word_live_save",
+    "excel_live_write_cell",
+    "excel_live_write_range",
+    "excel_live_batch_write_cells",
+    "excel_live_save",
+    "close_document",
+    "close_workbook",
+    "word_live_close",
+    "excel_live_close",
+    "replace_document_text",
+    "word_live_replace_text",
+})
+
+
+def _build_tool_annotations(tool_name: str) -> Any:
+    """Build MCP ToolAnnotations (readOnlyHint, destructiveHint, openWorldHint) across SDK v1/v2."""
+    if _ToolAnnotations is None:
+        return None
+    is_read_only = tool_name in _READ_ONLY_TOOLS
+    is_destructive = (not is_read_only) and (tool_name in _DESTRUCTIVE_TOOLS)
+    is_idempotent = is_read_only and (tool_name != "check_office_status")
+    kwargs: Dict[str, Any] = {
+        "read_only_hint": is_read_only,
+        "destructive_hint": is_destructive,
+        "open_world_hint": False,
+    }
+    if is_read_only:
+        kwargs["idempotent_hint"] = is_idempotent
+    try:
+        return _ToolAnnotations(**kwargs)
+    except TypeError:
+        # Fallback for older MCP SDK v1 camelCase ToolAnnotations fields
+        camel_kwargs: Dict[str, Any] = {
+            "readOnlyHint": is_read_only,
+            "destructiveHint": is_destructive,
+            "openWorldHint": False,
+        }
+        if is_read_only:
+            camel_kwargs["idempotentHint"] = is_idempotent
+        try:
+            return _ToolAnnotations(**camel_kwargs)
+        except Exception:
+            return None
+
+
 def _tool(app: str = "core", compact: bool = True):
-    """Register an MCP tool respecting M365_MCP_PROFILE (full, compact, excel, word, powerpoint, combos)."""
+    """Register an MCP tool respecting M365_MCP_PROFILE and M365_MCP_ENABLE_APPLESCRIPT."""
     def decorator(fn):
         app_allowed = (_PROFILE_APPS is None) or (app == "core") or (app in _PROFILE_APPS)
         compact_allowed = (not _PROFILE_COMPACT) or compact
-        if app_allowed and compact_allowed:
+        live_allowed = config.get("enable_applescript", True) or ("_live_" not in fn.__name__)
+        if app_allowed and compact_allowed and live_allowed:
             _REGISTERED_TOOL_NAMES.append(fn.__name__)
             wrapped = _wrap_compact_json(fn)
+            annotations = _build_tool_annotations(fn.__name__)
             try:
-                mcp.tool(structured_output=False)(wrapped)
+                mcp.tool(structured_output=False, annotations=annotations)(wrapped)
             except TypeError:
-                # Fallback for MCP SDK v1 (FastMCP) which does not accept structured_output
-                mcp.tool()(wrapped)
+                try:
+                    mcp.tool(annotations=annotations)(wrapped)
+                except TypeError:
+                    # Fallback for MCP SDK v1 (FastMCP) without structured_output/annotations
+                    mcp.tool()(wrapped)
             tool_mgr = getattr(mcp, "_tool_manager", None)
             tools_map = getattr(tool_mgr, "_tools", None)
             if isinstance(tools_map, dict) and fn.__name__ in tools_map:
@@ -365,10 +487,13 @@ def _error_response(action: str, exc: Exception) -> Dict[str, Any]:
         )
     elif "unsaved manual changes" in msg.lower():
         awaiting_user_action = True
+        is_word_err = "microsoft word" in msg.lower() or action.startswith("word") or "document" in action
+        app_label = "Microsoft Word" if is_word_err else "Microsoft Excel"
+        live_prefix = "word_live" if is_word_err else "excel_live"
         hint = (
-            "HARD STOP IMMEDIATELY: the user has unsaved manual edits open in Microsoft Excel. "
-            "Do NOT call excel_live_save, do NOT call excel_live_close(save_changes='no'), and do NOT save alternate copies elsewhere. "
-            "Ask the user to save (Cmd+S) or discard their changes in Excel and reply 'continue'."
+            f"HARD STOP IMMEDIATELY: the user has unsaved manual edits open in {app_label}. "
+            f"Do NOT call {live_prefix}_save, do NOT call {live_prefix}_close(save_changes='no'), and do NOT save alternate copies elsewhere. "
+            f"Ask the user to save (Cmd+S) or discard their changes in {app_label} and reply 'continue'."
         )
     elif action == "excel_live_open" and ("-50" in msg or "parameter error" in msg.lower()):
         hint = (
@@ -792,7 +917,7 @@ def _reject_internal_temp_live_open(file_path: str, app_name: str, save_tool: st
                 )
     except ValueError:
         raise
-    except Exception:
+    except OSError:
         pass
 
 
@@ -824,6 +949,61 @@ async def word_live_create(
         return _error_response("word_live_create", exc)
 
 
+def _find_dirty_in_memory_item(
+    active_map: Dict[str, Dict[str, Any]],
+    item_name: Optional[str] = None,
+    file_path: Optional[str] = None,
+) -> Optional[str]:
+    """Return the id of a matching active in-memory workbook/document with unsaved file-level edits."""
+    targets: set[str] = set()
+    if item_name and str(item_name).strip():
+        targets.add(Path(str(item_name).strip()).name.lower())
+    if file_path and str(file_path).strip():
+        targets.add(Path(str(file_path).strip()).expanduser().name.lower())
+
+    dirty_ids: List[str] = []
+    for item_id, entry in active_map.items():
+        if not HandleLockMixin._entry_visible_to_session(entry):
+            continue
+        if not entry.get("dirty"):
+            continue
+        dirty_ids.append(item_id)
+        if targets:
+            meta = entry.get("metadata") or {}
+            candidates = {
+                Path(str(entry.get("working_path") or "")).name.lower(),
+                Path(str(meta.get("file_path") or "")).name.lower(),
+                Path(str(meta.get("source_path") or "")).name.lower(),
+            }
+            candidates.discard("")
+            if targets & candidates:
+                return item_id
+    if not targets and dirty_ids:
+        return dirty_ids[0]
+    return None
+
+
+def _attach_dirty_in_memory_warning(
+    result: Dict[str, Any],
+    active_map: Dict[str, Dict[str, Any]],
+    live_key: str,
+    noun: str,
+    save_call: str,
+    live_write_tool: str,
+) -> Dict[str, Any]:
+    """Attach a warning when a live read hits a file that also has unsaved file-level edits in memory."""
+    if not isinstance(result, dict) or result.get("status") != "success":
+        return result
+    live_name = str(result.get(live_key) or "").strip()
+    matched_id = _find_dirty_in_memory_item(active_map, item_name=live_name) if live_name else None
+    if matched_id:
+        result["warning"] = (
+            f"In-memory {noun} '{matched_id}' has unsaved file-level edits not yet visible in the live app. "
+            f"Call {save_call} first, or use {live_write_tool} for direct live edits."
+        )
+    return result
+
+
 @_tool(app="word")
 async def word_live_read(
     document_name: Optional[str] = None,
@@ -834,12 +1014,15 @@ async def word_live_read(
 ) -> Dict[str, Any]:
     """Read paragraphs, selection/cursor state, and tables from a live Word document (paginated via max_paragraphs/start_paragraph; pass include_full_text=True only if raw joined text is needed)."""
     try:
-        return await applescript.read_live_word_document(
+        res = await applescript.read_live_word_document(
             document_name=document_name,
             include_tables=include_tables,
             include_full_text=include_full_text,
             max_paragraphs=max_paragraphs,
             start_paragraph=start_paragraph,
+        )
+        return _attach_dirty_in_memory_warning(
+            res, word.active_documents, "document_name", "Word document", "save_document()", "word_live_write"
         )
     except Exception as exc:
         return _error_response("word_live_read", exc)
@@ -887,30 +1070,7 @@ def _find_dirty_in_memory_document(
     document_name: Optional[str] = None,
     file_path: Optional[str] = None,
 ) -> Optional[str]:
-    """Return the document_id of a matching active in-memory Word document with unsaved edits."""
-    targets: set[str] = set()
-    if document_name and str(document_name).strip():
-        targets.add(Path(str(document_name).strip()).name.lower())
-    if file_path and str(file_path).strip():
-        targets.add(Path(str(file_path).strip()).expanduser().name.lower())
-
-    dirty_ids: List[str] = []
-    for doc_id, entry in word.active_documents.items():
-        if not entry.get("dirty"):
-            continue
-        dirty_ids.append(doc_id)
-        if targets:
-            meta = entry.get("metadata") or {}
-            candidates = {
-                Path(str(entry.get("working_path") or "")).name.lower(),
-                Path(str(meta.get("file_path") or "")).name.lower(),
-                Path(str(meta.get("source_path") or "")).name.lower(),
-            }
-            if targets & candidates:
-                return doc_id
-    if not targets and len(dirty_ids) == 1:
-        return dirty_ids[0]
-    return None
+    return _find_dirty_in_memory_item(word.active_documents, item_name=document_name, file_path=file_path)
 
 
 @_tool(app="word")
@@ -957,9 +1117,23 @@ async def word_live_close(
 ) -> Dict[str, Any]:
     """Close a live Word document cleanly without triggering unsaved-changes dialogs."""
     try:
+        norm_save = _normalize_save_changes(save_changes)
+        if norm_save == "yes":
+            dirty_doc_id = _find_dirty_in_memory_document(document_name=document_name)
+            if dirty_doc_id:
+                return {
+                    "status": "error",
+                    "action": "word_live_close",
+                    "error_type": "UnsavedInMemoryEditsError",
+                    "error": (
+                        f"In-memory Word document '{dirty_doc_id}' has unsaved file-level edits. "
+                        "Closing with save_changes='yes' would overwrite disk with Word's stale copy."
+                    ),
+                    "hint": f"Call save_document(document_id='{dirty_doc_id}') first, or pass save_changes='no'.",
+                }
         return await applescript.close_word_document(
             document_name=document_name,
-            save_changes=_normalize_save_changes(save_changes),
+            save_changes=norm_save,
         )
     except Exception as exc:
         return _error_response("word_live_close", exc)
@@ -1693,29 +1867,10 @@ async def excel_live_activate_worksheet(
         return _error_response("excel_live_activate_worksheet", exc)
 
 
-def _attach_dirty_in_memory_warning(result: Dict[str, Any]) -> Dict[str, Any]:
-    """Warn if an in-memory workbook matching the live Excel workbook has unsaved file-level edits."""
-    if not isinstance(result, dict) or result.get("status") != "success":
-        return result
-    live_name = str(result.get("workbook_name") or "").strip().lower()
-    if not live_name:
-        return result
-    for wb_id, entry in excel.active_workbooks.items():
-        if not entry.get("dirty"):
-            continue
-        meta = entry.get("metadata") or {}
-        candidates = {
-            Path(str(entry.get("working_path") or "")).name.lower(),
-            Path(str(meta.get("file_path") or "")).name.lower(),
-            Path(str(meta.get("original_path") or "")).name.lower(),
-        }
-        if live_name in candidates:
-            result["warning"] = (
-                f"In-memory workbook '{wb_id}' has unsaved file-level edits not yet visible in live Excel. "
-                "Call save_workbook() first so live Excel reloads them, or use excel_live_batch_write_cells for direct live edits."
-            )
-            break
-    return result
+def _attach_dirty_in_memory_excel_warning(result: Dict[str, Any]) -> Dict[str, Any]:
+    return _attach_dirty_in_memory_warning(
+        result, excel.active_workbooks, "workbook_name", "workbook", "save_workbook()", "excel_live_batch_write_cells"
+    )
 
 
 @_tool(app="excel", compact=False)
@@ -1741,7 +1896,7 @@ async def excel_live_read_range(
         if include_display_values is not None:
             kwargs["include_display_values"] = include_display_values
         res = await applescript.read_live_excel_range(**kwargs)
-        return _attach_dirty_in_memory_warning(res)
+        return _attach_dirty_in_memory_excel_warning(res)
     except Exception as exc:
         return _error_response("excel_live_read_range", exc)
 
@@ -1842,7 +1997,7 @@ async def excel_live_batch_read_ranges(
         if include_display_values is not None:
             kwargs["include_display_values"] = include_display_values
         res = await applescript.batch_read_live_excel_ranges(**kwargs)
-        return _attach_dirty_in_memory_warning(res)
+        return _attach_dirty_in_memory_excel_warning(res)
     except Exception as exc:
         return _error_response("excel_live_batch_read_ranges", exc)
 
@@ -1851,30 +2006,7 @@ def _find_dirty_in_memory_workbook(
     workbook_name: Optional[str] = None,
     file_path: Optional[str] = None,
 ) -> Optional[str]:
-    """Return the workbook_id of a matching active in-memory workbook with unsaved file-level edits."""
-    targets: set[str] = set()
-    if workbook_name and str(workbook_name).strip():
-        targets.add(Path(str(workbook_name).strip()).name.lower())
-    if file_path and str(file_path).strip():
-        targets.add(Path(str(file_path).strip()).expanduser().name.lower())
-
-    dirty_ids: List[str] = []
-    for wb_id, entry in excel.active_workbooks.items():
-        if not entry.get("dirty"):
-            continue
-        dirty_ids.append(wb_id)
-        if targets:
-            meta = entry.get("metadata") or {}
-            candidates = {
-                Path(str(entry.get("working_path") or "")).name.lower(),
-                Path(str(meta.get("file_path") or "")).name.lower(),
-                Path(str(meta.get("original_path") or "")).name.lower(),
-            }
-            if targets & candidates:
-                return wb_id
-    if not targets and len(dirty_ids) == 1:
-        return dirty_ids[0]
-    return None
+    return _find_dirty_in_memory_item(excel.active_workbooks, item_name=workbook_name, file_path=file_path)
 
 
 @_tool(app="excel")
@@ -1917,9 +2049,23 @@ async def excel_live_close(
 ) -> Dict[str, Any]:
     """Close a live Excel workbook cleanly without triggering unsaved-changes dialogs."""
     try:
+        norm_save = _normalize_save_changes(save_changes)
+        if norm_save == "yes":
+            dirty_wb_id = _find_dirty_in_memory_workbook(workbook_name=workbook_name)
+            if dirty_wb_id:
+                return {
+                    "status": "error",
+                    "action": "excel_live_close",
+                    "error_type": "UnsavedInMemoryEditsError",
+                    "error": (
+                        f"In-memory workbook '{dirty_wb_id}' has unsaved file-level edits. "
+                        "Closing with save_changes='yes' would overwrite disk with Excel's stale copy."
+                    ),
+                    "hint": f"Call save_workbook(workbook_id='{dirty_wb_id}') first, or pass save_changes='no'.",
+                }
         return await applescript.close_excel_workbook(
             workbook_name=workbook_name,
-            save_changes=_normalize_save_changes(save_changes),
+            save_changes=norm_save,
         )
     except Exception as exc:
         return _error_response("excel_live_close", exc)
@@ -1985,14 +2131,43 @@ async def excel_live_update_table_style(
 @_tool(app="excel", compact=False)
 async def excel_view_capabilities() -> Dict[str, Any]:
     """Report supported Excel 16.115 / openpyxl features vs. manual UI-only View ribbon controls (e.g. Focus Cell)."""
-    return sanitize_for_json(applescript.get_excel_view_capabilities())
+    try:
+        return sanitize_for_json(applescript.get_excel_view_capabilities())
+    except Exception as exc:
+        return _error_response("excel_view_capabilities", exc)
+
+
+# ======================================================================
+# ISOLATED FRONTIER MODE (M365_MCP_MODE=frontier)
+# Never imported or registered in standard/local mode.
+# ======================================================================
+
+_RAW_MCP_MODE = os.environ.get("M365_MCP_MODE", "standard").strip().lower()
+if not _RAW_MCP_MODE or _RAW_MCP_MODE in ("standard", "local", "default"):
+    _ACTIVE_MODE = "standard"
+elif _RAW_MCP_MODE == "frontier":
+    _ACTIVE_MODE = "frontier"
+    from frontier.register import register_frontier_tools as _register_frontier_tools
+
+    _FRONTIER_TOOLS = _register_frontier_tools(
+        tool_decorator=_tool,
+        excel_controller=excel,
+        applescript_bridge=applescript,
+        error_response_fn=_error_response,
+        read_only_tools_set=_READ_ONLY_TOOLS,
+    )
+    globals().update(_FRONTIER_TOOLS)
+else:
+    raise ValueError(
+        f"Invalid M365_MCP_MODE='{_RAW_MCP_MODE}'. Valid values: standard, frontier."
+    )
 
 
 # ======================================================================
 # POWERPOINT TOOLS (preserved)
 # ======================================================================
 
-@_tool(app="powerpoint", compact=False)
+@_tool(app="powerpoint")
 async def create_presentation(
     title: str,
     theme: str = "default",
@@ -2095,13 +2270,13 @@ async def add_speaker_notes(slide_id: Optional[str] = None, notes: str = "") -> 
         return _error_response("add_speaker_notes", exc)
 
 
-@_tool(app="powerpoint", compact=False)
+@_tool(app="powerpoint")
 async def save_presentation(
     presentation_id: Optional[str] = None,
     file_path: str = "",
     format: str = "pptx",
 ) -> Dict[str, Any]:
-    """Save a PowerPoint presentation to file. presentation_id auto-resolves if 1 presentation is active."""
+    """Save a PowerPoint presentation (.pptx) to file. presentation_id auto-resolves if 1 presentation is active."""
     try:
         return sanitize_for_json(
             await powerpoint.save_presentation(
@@ -2117,32 +2292,47 @@ async def save_presentation(
 # ======================================================================
 
 @_tool(app="word", compact=False)
-async def list_active_documents() -> List[Dict[str, Any]]:
+async def list_active_documents() -> Union[List[Dict[str, Any]], Dict[str, Any]]:
     """List all in-memory Word documents currently managed by the server."""
-    return await word.list_documents()
+    try:
+        return await word.list_documents()
+    except Exception as exc:
+        return _error_response("list_active_documents", exc)
 
 
 @_tool(app="excel", compact=False)
-async def list_active_workbooks() -> List[Dict[str, Any]]:
+async def list_active_workbooks() -> Union[List[Dict[str, Any]], Dict[str, Any]]:
     """List all in-memory Excel workbooks currently managed by the server."""
-    return await excel.list_workbooks()
+    try:
+        return await excel.list_workbooks()
+    except Exception as exc:
+        return _error_response("list_active_workbooks", exc)
 
 
 @_tool(app="powerpoint", compact=False)
-async def list_active_presentations() -> List[Dict[str, Any]]:
+async def list_active_presentations() -> Union[List[Dict[str, Any]], Dict[str, Any]]:
     """List all in-memory PowerPoint presentations currently managed by the server."""
-    return sanitize_for_json(await powerpoint.list_presentations())
+    try:
+        return sanitize_for_json(await powerpoint.list_presentations())
+    except Exception as exc:
+        return _error_response("list_active_presentations", exc)
 
 
 _SKILLS_DIR = Path(__file__).resolve().parent.parent / "skills"
+_SKILLS_CACHE: tuple[tuple[tuple[str, int], ...], List[Dict[str, str]]] = ((), [])
 
 
 def _discover_finance_skills() -> List[Dict[str, str]]:
-    """Scan skills/*/SKILL.md live from disk so models always see current versions and slugs."""
-    skills: List[Dict[str, str]] = []
+    """Scan skills/*/SKILL.md from disk with mtime caching so models always see current versions."""
+    global _SKILLS_CACHE
     if not _SKILLS_DIR.is_dir():
-        return skills
-    for skill_md in sorted(_SKILLS_DIR.glob("*/SKILL.md")):
+        return []
+    files = sorted(_SKILLS_DIR.glob("*/SKILL.md"))
+    sig = tuple((str(p), p.stat().st_mtime_ns) for p in files if p.exists())
+    if sig and sig == _SKILLS_CACHE[0]:
+        return _SKILLS_CACHE[1]
+    skills: List[Dict[str, str]] = []
+    for skill_md in files:
         try:
             txt = skill_md.read_text(encoding="utf-8")
             fm = txt.split("---", 2)[1] if txt.startswith("---") and txt.count("---") >= 2 else ""
@@ -2156,6 +2346,7 @@ def _discover_finance_skills() -> List[Dict[str, str]]:
             skills.append({"name": slug, "version": ver, "summary": desc[:110], "_path": str(skill_md)})
         except Exception:
             continue
+    _SKILLS_CACHE = (sig, skills)
     return skills
 
 
@@ -2168,7 +2359,13 @@ async def check_office_status(
     try:
         if working_dir and str(working_dir).strip():
             set_client_project_dir(str(working_dir).strip())
-        versions = await applescript.get_office_version_info()
+        if config.get("enable_applescript", True):
+            versions = await applescript.get_office_version_info()
+        else:
+            versions = {
+                k: {**applescript.get_app_bundle_info(app_n), "running": False}
+                for k, app_n in (("word", applescript.word_app), ("excel", applescript.excel_app), ("powerpoint", applescript.powerpoint_app))
+            }
         discovered = _discover_finance_skills()
         active_proj_dir = get_client_project_dir()
         default_out = get_default_output_dir()
@@ -2176,6 +2373,8 @@ async def check_office_status(
         restrict_to_proj = is_write_restricted_to_project_dir()
         profile_info: Dict[str, Any] = {
             "active_profile": _ACTIVE_PROFILE_LABEL,
+            "active_mode": _ACTIVE_MODE,
+            "available_modes": ["standard", "frontier"],
             "registered_tool_count": len(_REGISTERED_TOOL_NAMES),
             "registered_tools": list(_REGISTERED_TOOL_NAMES),
             "available_profiles": list(_AVAILABLE_PROFILES),
@@ -2196,16 +2395,16 @@ async def check_office_status(
             profile_info["restrict_write_to_project_dir"] = True
         payload: Dict[str, Any] = {
             "status": "running",
-            "server_version": "2.4.0",
+            "server_version": "3.0.0",
             "word_available": versions["word"]["installed"],
             "excel_available": versions["excel"]["installed"],
             "powerpoint_available": versions["powerpoint"]["installed"],
             "profile": profile_info,
             "applications": versions,
             "active_in_memory": {
-                "documents": len(word.active_documents),
-                "workbooks": len(excel.active_workbooks),
-                "presentations": len(powerpoint.active_presentations),
+                "documents": len(word._visible_entries(word.active_documents)),
+                "workbooks": len(excel._visible_entries(excel.active_workbooks)),
+                "presentations": len(powerpoint._visible_entries(powerpoint.active_presentations)),
             },
         }
         if skill_name and str(skill_name).strip():
@@ -2261,17 +2460,292 @@ async def get_server_status() -> str:
     return json.dumps(status, separators=(",", ":"), ensure_ascii=False, default=str)
 
 
-def main() -> None:
-    """Start the m365-mac-mcp stdio server."""
+_VALID_TRANSPORTS = ("stdio", "streamable-http", "sse")
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+class _BearerAuthMiddleware:
+    """Lightweight ASGI Bearer-token guard for opt-in HTTP MCP transports."""
+
+    def __init__(self, app: Any, token: str) -> None:
+        self.app = app
+        self._expected_token = token.encode("utf-8")
+
+    async def __call__(self, scope: Dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        auth_header = b""
+        for k, v in scope.get("headers") or ():
+            if k.lower() == b"authorization":
+                auth_header = v
+                break
+
+        parts = auth_header.strip().split(None, 1) if auth_header else []
+        is_valid = (
+            len(parts) == 2
+            and parts[0].lower() == b"bearer"
+            and hmac.compare_digest(parts[1], self._expected_token)
+        )
+        if not is_valid:
+            body = b'{"error":"Unauthorized","detail":"Valid Authorization: Bearer <token> header required."}'
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": 401,
+                    "headers": [
+                        (b"content-type", b"application/json"),
+                        (b"www-authenticate", b'Bearer realm="m365-mac-mcp"'),
+                        (b"content-length", str(len(body)).encode("ascii")),
+                    ],
+                }
+            )
+            await send({"type": "http.response.body", "body": body})
+            return
+
+        await self.app(scope, receive, send)
+
+
+def _resolve_transport_settings(argv: Optional[List[str]] = None) -> Dict[str, Any]:
+    """Resolve transport settings from CLI flags (highest priority) and M365_MCP_* env vars.
+
+    Defaults to ``stdio`` with zero flags/env vars so existing stdio clients
+    (Antigravity, Bionic, LM Studio, Gemini CLI, Claude Desktop) are 100% unaffected.
+    """
+    parser = argparse.ArgumentParser(
+        prog="m365-mac-mcp",
+        description="Microsoft 365 for Mac MCP server (stdio default; opt-in streamable-http / sse).",
+    )
+    parser.add_argument(
+        "--transport",
+        choices=_VALID_TRANSPORTS,
+        default=None,
+        help="MCP transport protocol (default: M365_MCP_TRANSPORT or 'stdio').",
+    )
+    parser.add_argument(
+        "--host",
+        default=None,
+        help="Bind host for HTTP transports (default: M365_MCP_HOST or '127.0.0.1').",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=None,
+        help="Bind port for HTTP transports (default: M365_MCP_PORT or 8000).",
+    )
+    parser.add_argument(
+        "--path",
+        default=None,
+        help="HTTP endpoint path (default: M365_MCP_HTTP_PATH or '/mcp' for streamable-http, '/sse' for sse).",
+    )
+    parser.add_argument(
+        "--stateless",
+        action="store_true",
+        default=None,
+        help="Run Streamable HTTP in stateless mode (default: stateful sessions).",
+    )
+    args = parser.parse_args(argv)
+
+    raw_transport = (args.transport or os.environ.get("M365_MCP_TRANSPORT") or "stdio").strip().lower()
+    if raw_transport == "http":
+        raw_transport = "streamable-http"
+    if raw_transport not in _VALID_TRANSPORTS:
+        raise ValueError(
+            f"Invalid M365_MCP_TRANSPORT='{raw_transport}'. Valid values: {', '.join(_VALID_TRANSPORTS)}."
+        )
+
+    host = (args.host or os.environ.get("M365_MCP_HOST") or "127.0.0.1").strip()
+    raw_port = args.port if args.port is not None else os.environ.get("M365_MCP_PORT", "8000")
+    try:
+        port = int(str(raw_port).strip())
+    except ValueError as exc:
+        raise ValueError(f"Invalid M365_MCP_PORT='{raw_port}': must be an integer 1..65535.") from exc
+    if not (1 <= port <= 65535):
+        raise ValueError(f"Invalid port {port}: must be between 1 and 65535.")
+
+    default_path = "/sse" if raw_transport == "sse" else "/mcp"
+    http_path = (args.path or os.environ.get("M365_MCP_HTTP_PATH") or default_path).strip()
+    if not http_path.startswith("/"):
+        http_path = "/" + http_path
+
+    if args.stateless is not None:
+        stateless_http = bool(args.stateless)
+    else:
+        stateless_http = os.environ.get("M365_MCP_HTTP_STATELESS", "").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+            "on",
+        )
+
+    auth_token = os.environ.get("M365_MCP_AUTH_TOKEN", "").strip() or None
+    raw_allowed = os.environ.get("M365_MCP_ALLOWED_HOSTS", "").strip()
+    allowed_hosts = [h.strip() for h in raw_allowed.split(",") if h.strip()] if raw_allowed else []
+    raw_origins = os.environ.get("M365_MCP_ALLOWED_ORIGINS", "").strip()
+    allowed_origins = [o.strip() for o in raw_origins.split(",") if o.strip()] if raw_origins else []
+    allow_unauth_remote = os.environ.get("M365_MCP_ALLOW_UNAUTHENTICATED_REMOTE", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+    if raw_transport != "stdio" and host not in _LOOPBACK_HOSTS and not auth_token and not allow_unauth_remote:
+        raise PermissionError(
+            f"Refusing to bind HTTP MCP server to non-loopback host '{host}' without M365_MCP_AUTH_TOKEN. "
+            f"Keep M365_MCP_HOST=127.0.0.1 (recommended) or set M365_MCP_AUTH_TOKEN before binding remotely."
+        )
+
+    return {
+        "transport": raw_transport,
+        "host": host,
+        "port": port,
+        "http_path": http_path,
+        "stateless_http": stateless_http,
+        "auth_token": auth_token,
+        "allowed_hosts": allowed_hosts,
+        "allowed_origins": allowed_origins,
+    }
+
+
+def _build_transport_security(
+    host: str,
+    allowed_hosts: List[str],
+    allowed_origins: Optional[List[str]] = None,
+) -> Any:
+    """Build TransportSecuritySettings with matching Host and Origin allowlists for HTTP/SSE transports."""
+    extra_origins = allowed_origins or []
+    is_loopback = host in _LOOPBACK_HOSTS
+    if is_loopback and not allowed_hosts and not extra_origins:
+        return None
+    try:
+        from mcp.server.transport_security import TransportSecuritySettings
+    except ImportError:
+        return None
+
+    merged_hosts: List[str] = ["127.0.0.1:*", "localhost:*", "[::1]:*"]
+    host_candidates: List[str] = []
+    if not is_loopback and host not in ("0.0.0.0", "::"):
+        host_candidates.extend([host, f"{host}:*"] if ":" not in host else [host])
+    for h in allowed_hosts:
+        host_candidates.append(h)
+        if ":" not in h:
+            host_candidates.append(f"{h}:*")
+    for hc in host_candidates:
+        if hc not in merged_hosts:
+            merged_hosts.append(hc)
+
+    merged_origins: List[str] = [
+        "http://127.0.0.1:*",
+        "http://localhost:*",
+        "http://[::1]:*",
+        "https://127.0.0.1:*",
+        "https://localhost:*",
+    ]
+    for hc in host_candidates:
+        for scheme in ("https", "http"):
+            orig = f"{scheme}://{hc}"
+            if orig not in merged_origins:
+                merged_origins.append(orig)
+    for orig in extra_origins:
+        if orig not in merged_origins:
+            merged_origins.append(orig)
+
+    return TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=merged_hosts,
+        allowed_origins=merged_origins,
+    )
+
+
+def _run_http_server(settings: Dict[str, Any]) -> None:
+    """Run opt-in Streamable HTTP or SSE server with optional Bearer auth and DNS-rebinding config."""
+    transport = settings["transport"]
+    host = settings["host"]
+    port = settings["port"]
+    http_path = settings["http_path"]
+    auth_token = settings["auth_token"]
+    transport_security = _build_transport_security(
+        host,
+        settings["allowed_hosts"],
+        settings.get("allowed_origins"),
+    )
+
+    if auth_token:
+        import anyio
+        import uvicorn
+
+        if transport == "streamable-http":
+            app = mcp.streamable_http_app(
+                streamable_http_path=http_path,
+                stateless_http=settings["stateless_http"],
+                transport_security=transport_security,
+                host=host,
+            )
+        else:
+            app = mcp.sse_app(
+                sse_path=http_path,
+                transport_security=transport_security,
+                host=host,
+            )
+        protected_app = _BearerAuthMiddleware(app, auth_token)
+        uvicorn_cfg = uvicorn.Config(
+            protected_app,
+            host=host,
+            port=port,
+            log_level=str(config.get("log_level", "INFO")).lower(),
+        )
+        server = uvicorn.Server(uvicorn_cfg)
+        anyio.run(server.serve)
+        return
+
+    if transport == "streamable-http":
+        kwargs: Dict[str, Any] = {
+            "host": host,
+            "port": port,
+            "streamable_http_path": http_path,
+            "stateless_http": settings["stateless_http"],
+        }
+        if transport_security is not None:
+            kwargs["transport_security"] = transport_security
+        mcp.run(transport="streamable-http", **kwargs)
+    else:
+        kwargs = {
+            "host": host,
+            "port": port,
+            "sse_path": http_path,
+        }
+        if transport_security is not None:
+            kwargs["transport_security"] = transport_security
+        mcp.run(transport="sse", **kwargs)
+
+
+def main(argv: Optional[List[str]] = None) -> None:
+    """Start the m365-mac-mcp server (stdio by default; opt-in streamable-http / sse)."""
+    settings = _resolve_transport_settings(argv)
+    transport = settings["transport"]
+    endpoint_note = (
+        f" endpoint='http://{settings['host']}:{settings['port']}{settings['http_path']}'"
+        f" auth={'bearer' if settings['auth_token'] else 'none'}"
+        if transport != "stdio"
+        else ""
+    )
     logger.info(
-        f"Starting Microsoft 365 for Mac MCP (m365-mac-mcp, stdio) — profile='{_ACTIVE_PROFILE_LABEL}', "
-        f"tools={len(_REGISTERED_TOOL_NAMES)}, live_sync='{excel.get_live_sync_mode()}', "
-        f"formula_guard='{excel.get_formula_guard_mode()}', background_mode='{get_background_mode()}'. "
+        f"Starting Microsoft 365 for Mac MCP (m365-mac-mcp, {transport}{endpoint_note}) — "
+        f"profile='{_ACTIVE_PROFILE_LABEL}', mode='{_ACTIVE_MODE}', tools={len(_REGISTERED_TOOL_NAMES)}, "
+        f"live_sync='{excel.get_live_sync_mode()}', formula_guard='{excel.get_formula_guard_mode()}', "
+        f"background_mode='{get_background_mode()}'. "
         f"Valid M365_MCP_PROFILE: {', '.join(_AVAILABLE_PROFILES)}; "
+        f"M365_MCP_MODE: standard | frontier; "
+        f"M365_MCP_TRANSPORT: {', '.join(_VALID_TRANSPORTS)}; "
         f"M365_MCP_LIVE_SYNC: auto | off; M365_MCP_FORMULA_GUARD: literals_only | strict | off; "
         f"M365_MCP_BACKGROUND_MODE: no_focus | strict | off."
     )
-    mcp.run()
+    if transport == "stdio":
+        mcp.run()
+    else:
+        _run_http_server(settings)
 
 
 if __name__ == "__main__":

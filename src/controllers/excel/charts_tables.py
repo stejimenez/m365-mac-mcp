@@ -32,25 +32,57 @@ class ExcelChartsTablesMixin:
         """Create a structured Excel Table with explicit TableStyleLight/Medium/Dark and banding."""
         entry = self._get_entry(workbook_id)
         workbook_id = entry["metadata"]["workbook_id"]
-        ws = self._get_sheet(entry, sheet_name)
         clean_ref = validate_range_ref(data_range)
         if ":" not in clean_ref:
             raise ValueError("data_range must be a multi-cell range like 'A1:D10'")
 
-        safe_name = "".join(c if (c.isalnum() or c == "_") else "_" for c in table_name)
+        raw_req = (table_name or "").strip()
+        is_default_name = raw_req in ("", "Table1")
+        safe_name = "".join(c if (c.isalnum() or c == "_") else "_" for c in (raw_req or "Table1"))
         if not safe_name or not (safe_name[0].isalpha() or safe_name[0] == "_"):
             safe_name = f"Table_{safe_name}"
 
-        tbl = Table(displayName=safe_name, ref=clean_ref)
-        tbl.tableStyleInfo = TableStyleInfo(
-            name=style_name,
-            showFirstColumn=bool(show_first_column),
-            showLastColumn=bool(show_last_column),
-            showRowStripes=bool(show_row_stripes),
-            showColumnStripes=bool(show_column_stripes),
-        )
-        ws.add_table(tbl)
-        await self._save_working_copy(entry)
+        async with self._get_wb_lock(workbook_id):
+            wb = entry["workbook_object"]
+            ws = self._get_sheet(entry, sheet_name)
+            existing_names = {
+                t_name.lower()
+                for s_ws in wb.worksheets
+                for t_name in s_ws.tables.keys()
+            }
+            if safe_name.lower() in existing_names:
+                if is_default_name:
+                    idx = 2
+                    while f"table{idx}" in existing_names:
+                        idx += 1
+                    safe_name = f"Table{idx}"
+                else:
+                    raise ValueError(
+                        f"Excel Table '{safe_name}' already exists in this workbook; table names must be unique across all sheets."
+                    )
+
+            new_c1, new_r1, new_c2, new_r2 = range_boundaries(clean_ref)
+            for ex_tbl in ws.tables.values():
+                try:
+                    ec1, er1, ec2, er2 = range_boundaries(ex_tbl.ref)
+                    if not (new_c2 < ec1 or new_c1 > ec2 or new_r2 < er1 or new_r1 > er2):
+                        raise ValueError(
+                            f"Excel Table range '{clean_ref}' overlaps existing table '{ex_tbl.displayName}' ({ex_tbl.ref}) on '{ws.title}'."
+                        )
+                except ValueError as ve:
+                    if "overlaps existing table" in str(ve):
+                        raise
+
+            tbl = Table(displayName=safe_name, ref=clean_ref)
+            tbl.tableStyleInfo = TableStyleInfo(
+                name=style_name,
+                showFirstColumn=bool(show_first_column),
+                showLastColumn=bool(show_last_column),
+                showRowStripes=bool(show_row_stripes),
+                showColumnStripes=bool(show_column_stripes),
+            )
+            ws.add_table(tbl)
+            await self._save_working_copy(entry)
 
         result: Dict[str, Any] = {
             "status": "success",

@@ -1,0 +1,740 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none';"/>
+<title>Word and PPT MCP Settings</title>
+<style>
+  :root { color-scheme: light dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 16px;
+    background: var(--color-background-primary, #ffffff);
+    color: var(--color-text-primary, #1f2937);
+    font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif);
+    font-size: 13px;
+    line-height: 1.45;
+  }
+  .wrap { max-width: 680px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }
+  .header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+    border-bottom: 1px solid var(--color-border-primary, #e5e7eb);
+    padding-bottom: 10px;
+  }
+  .title-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  h1 { margin: 0; font-size: 16px; font-weight: 700; }
+  .badge {
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: var(--color-background-secondary, #eef2f7);
+    color: var(--color-text-secondary, #475569);
+    border: 1px solid var(--color-border-primary, #cbd5e1);
+    white-space: nowrap;
+  }
+  .badge.accent {
+    background: rgba(210, 71, 38, 0.14);
+    color: #c2410c;
+    border-color: rgba(210, 71, 38, 0.38);
+  }
+  [data-theme="dark"] .badge.accent { color: #fb923c; }
+  .card {
+    background: var(--color-background-secondary, #f8fafc);
+    border: 1px solid var(--color-border-primary, #e2e8f0);
+    border-radius: 8px;
+    padding: 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .card h2 {
+    margin: 0;
+    font-size: 13.5px;
+    font-weight: 700;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .subpath {
+    font-size: 11px;
+    color: var(--color-text-secondary, #64748b);
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    word-break: break-all;
+  }
+  .lock-row { display: flex; flex-wrap: wrap; gap: 6px; }
+  .lock-pill {
+    font-size: 11px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    padding: 2px 7px;
+    border-radius: 4px;
+    background: var(--color-background-tertiary, #e2e8f0);
+    color: var(--color-text-secondary, #334155);
+  }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  @media (max-width: 540px) { .grid { grid-template-columns: 1fr; } }
+  .field { display: flex; flex-direction: column; gap: 4px; }
+  .field.full { grid-column: 1 / -1; }
+  label {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--color-text-secondary, #475569);
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 6px;
+  }
+  label .env-code {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 10.5px;
+    font-weight: 500;
+    opacity: 0.8;
+  }
+  select, input[type="text"] {
+    width: 100%;
+    padding: 7px 9px;
+    border-radius: 6px;
+    border: 1px solid var(--color-border-primary, #cbd5e1);
+    background: var(--color-background-primary, #ffffff);
+    color: var(--color-text-primary, #1f2937);
+    font-size: 12.5px;
+    font-family: inherit;
+  }
+  select:disabled, input[type="text"]:disabled { opacity: 0.55; cursor: not-allowed; }
+  .custom-input { margin-top: 4px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+  details.adv-details {
+    margin-top: 2px;
+    border-top: 1px dashed var(--color-border-primary, #cbd5e1);
+    padding-top: 8px;
+  }
+  details.adv-details > summary {
+    cursor: pointer;
+    font-size: 12px;
+    font-weight: 700;
+    color: var(--color-text-secondary, #475569);
+    user-select: none;
+    padding: 2px 0;
+  }
+  details.adv-details > .grid { margin-top: 10px; }
+  .actions { display: flex; justify-content: flex-end; gap: 8px; align-items: center; }
+  button {
+    padding: 7px 14px;
+    border-radius: 6px;
+    font-size: 12.5px;
+    font-weight: 600;
+    cursor: pointer;
+    border: 1px solid var(--color-border-primary, #cbd5e1);
+    background: var(--color-background-secondary, #f1f5f9);
+    color: var(--color-text-primary, #1f2937);
+  }
+  button.primary {
+    background: #1e3a5f;
+    border-color: #1e3a5f;
+    color: #ffffff;
+  }
+  button:disabled { opacity: 0.6; cursor: not-allowed; }
+  .status { padding: 9px 11px; border-radius: 6px; font-size: 12px; border: 1px solid transparent; }
+  .status.info {
+    background: var(--color-background-info, #eff6ff);
+    color: var(--color-text-info, #1d4ed8);
+    border-color: var(--color-border-info, #bfdbfe);
+  }
+  .status.success {
+    background: var(--color-background-success, #ecfdf5);
+    color: var(--color-text-success, #047857);
+    border-color: var(--color-border-success, #a7f3d0);
+  }
+  .status.error {
+    background: var(--color-background-danger, #fef2f2);
+    color: var(--color-text-danger, #b91c1c);
+    border-color: var(--color-border-danger, #fecaca);
+  }
+  .note { font-size: 11.5px; color: var(--color-text-secondary, #64748b); }
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="header">
+      <div class="title-row">
+        <h1>Word and PPT MCP Settings</h1>
+        <span id="ver-badge" class="badge">v{{VERSION}}</span>
+      </div>
+      <button id="btn-reload" type="button">Reload Current</button>
+    </div>
+
+    <div id="status-banner" class="status info" hidden></div>
+
+    <section class="card">
+      <h2>
+        <span>Sjr Word and PPT 365 MCP (word-ppt-365-mcp-sjr)</span>
+        <span id="tools-badge" class="badge accent">34 tools</span>
+      </h2>
+      <div id="cfg-path" class="subpath"></div>
+      <div class="lock-row">
+        <span class="lock-pill">M365_MCP_TRANSPORT=stdio (locked)</span>
+        <span class="lock-pill">Antigravity Only (Bionic / CLI Untouched)</span>
+      </div>
+
+      <div class="grid">
+        <div class="field">
+          <label for="f-mode"><span>Engine Mode</span><span class="env-code">M365_MCP_MODE</span></label>
+          <select id="f-mode"></select>
+        </div>
+        <div class="field">
+          <label for="f-profile"><span>Tool Profile</span><span class="env-code">M365_MCP_PROFILE</span></label>
+          <select id="f-profile"></select>
+        </div>
+
+        <div class="field">
+          <label for="f-req-timeout"><span>Request Timeout</span><span class="env-code">timeoutSeconds</span></label>
+          <select id="f-req-timeout"></select>
+          <input id="f-req-timeout-custom" class="custom-input" type="text" placeholder="Seconds (15 to 600)" hidden/>
+        </div>
+        <div class="field">
+          <label for="f-as-timeout"><span>AppleScript Timeout</span><span class="env-code">M365_MCP_APPLESCRIPT_TIMEOUT</span></label>
+          <select id="f-as-timeout"></select>
+          <input id="f-as-timeout-custom" class="custom-input" type="text" placeholder="Seconds (5 to 300)" hidden/>
+        </div>
+
+        <div class="field">
+          <label for="f-grant-timeout"><span>Grant Access Timeout</span><span class="env-code">M365_MCP_GRANT_ACCESS_TIMEOUT</span></label>
+          <select id="f-grant-timeout"></select>
+          <input id="f-grant-timeout-custom" class="custom-input" type="text" placeholder="Seconds (15 to 55)" hidden/>
+        </div>
+        <div class="field">
+          <label for="f-bg-mode"><span>Background Focus Mode</span><span class="env-code">M365_MCP_BACKGROUND_MODE</span></label>
+          <select id="f-bg-mode"></select>
+        </div>
+
+        <div class="field">
+          <label for="f-log-level"><span>Log Verbosity</span><span class="env-code">M365_MCP_LOG_LEVEL</span></label>
+          <select id="f-log-level"></select>
+        </div>
+        <div class="field">
+          <label for="f-debug-log"><span>Wire Debug Log</span><span class="env-code">M365_MCP_DEBUG_LOG</span></label>
+          <select id="f-debug-log"></select>
+          <input id="f-debug-log-custom" class="custom-input" type="text" placeholder="/path/to/debug_private.jsonl" hidden/>
+        </div>
+      </div>
+
+      <details class="adv-details">
+        <summary>Advanced Guardrails, Limits, Paths &amp; Templates</summary>
+        <div class="grid">
+          <div class="field">
+            <label for="f-enable-as"><span>Live AppleScript Bridge</span><span class="env-code">M365_MCP_ENABLE_APPLESCRIPT</span></label>
+            <select id="f-enable-as"></select>
+          </div>
+          <div class="field">
+            <label for="f-restrict-write"><span>Write-Fence to Workspace</span><span class="env-code">M365_MCP_RESTRICT_WRITE_TO_PROJECT_DIR</span></label>
+            <select id="f-restrict-write"></select>
+          </div>
+
+          <div class="field">
+            <label for="f-max-docs"><span>Max In-Memory Documents</span><span class="env-code">M365_MCP_MAX_DOCUMENTS</span></label>
+            <select id="f-max-docs"></select>
+            <input id="f-max-docs-custom" class="custom-input" type="text" placeholder="1 to 200" hidden/>
+          </div>
+          <div class="field">
+            <label for="f-max-ppts"><span>Max In-Memory Decks</span><span class="env-code">M365_MCP_MAX_PRESENTATIONS</span></label>
+            <select id="f-max-ppts"></select>
+            <input id="f-max-ppts-custom" class="custom-input" type="text" placeholder="1 to 200" hidden/>
+          </div>
+
+          <div class="field">
+            <label for="f-max-mb"><span>Max Uncompressed ZIP (MB)</span><span class="env-code">M365_MCP_MAX_UNCOMPRESSED_MB</span></label>
+            <select id="f-max-mb"></select>
+            <input id="f-max-mb-custom" class="custom-input" type="text" placeholder="10 to 5000 MB" hidden/>
+          </div>
+          <div class="field">
+            <label for="f-unbuffered"><span>Unbuffered Python Stdio</span><span class="env-code">PYTHONUNBUFFERED</span></label>
+            <select id="f-unbuffered"></select>
+          </div>
+
+          <div class="field full">
+            <label for="f-tpl-dir"><span>Corporate Templates Folder</span><span class="env-code">M365_MCP_TEMPLATES_DIR</span></label>
+            <select id="f-tpl-dir"></select>
+            <input id="f-tpl-dir-custom" class="custom-input" type="text" placeholder="/path/to/templates" hidden/>
+          </div>
+
+          <div class="field">
+            <label for="f-word-tpl"><span>Default Word Template</span><span class="env-code">M365_MCP_WORD_TEMPLATE</span></label>
+            <select id="f-word-tpl"></select>
+            <input id="f-word-tpl-custom" class="custom-input" type="text" placeholder="Template.dotx or /full/path.dotx" hidden/>
+          </div>
+          <div class="field">
+            <label for="f-ppt-tpl"><span>Default PowerPoint Template</span><span class="env-code">M365_MCP_PPT_TEMPLATE</span></label>
+            <select id="f-ppt-tpl"></select>
+            <input id="f-ppt-tpl-custom" class="custom-input" type="text" placeholder="Deck.potx or /full/path.potx" hidden/>
+          </div>
+
+          <div class="field full">
+            <label for="f-output-dir"><span>Fallback Output Directory</span><span class="env-code">M365_MCP_OUTPUT_DIR</span></label>
+            <select id="f-output-dir"></select>
+            <input id="f-output-dir-custom" class="custom-input" type="text" placeholder="/path/to/default/output" hidden/>
+          </div>
+
+          <div class="field">
+            <label for="f-temp-dir"><span>Temp Directory</span><span class="env-code">M365_MCP_TEMP_DIR</span></label>
+            <select id="f-temp-dir"></select>
+            <input id="f-temp-dir-custom" class="custom-input" type="text" placeholder="/path/to/temp" hidden/>
+          </div>
+          <div class="field">
+            <label for="f-blocked-dirs"><span>Blocked Write Directories</span><span class="env-code">M365_MCP_BLOCKED_DIRS</span></label>
+            <select id="f-blocked-dirs"></select>
+            <input id="f-blocked-dirs-custom" class="custom-input" type="text" placeholder="~/FolderA:~/FolderB" hidden/>
+          </div>
+        </div>
+      </details>
+    </section>
+
+    <div class="actions">
+      <button id="btn-save" class="primary" type="button">Save Word and PPT Settings (0600)</button>
+    </div>
+    <div class="note">
+      After saving, toggle <strong>Sjr Word and PPT 365 MCP</strong> Off &rarr; On in Antigravity Plugins
+      (or click <strong>Restart</strong> on <code>word-ppt</code> under <strong>Additional Options (...) &gt; MCP Servers</strong>)
+      so the running server picks up your updated environment variables.
+    </div>
+  </div>
+
+<script>
+(function () {
+  "use strict";
+
+  const PROTOCOL_VERSION = "2026-01-26";
+  const RAW_VERSION = "{{VERSION}}";
+  const APP_VERSION = RAW_VERSION.indexOf("VERSION") === -1 ? RAW_VERSION : "3.0.0";
+  const CUSTOM_SENTINEL = "__custom__";
+
+  const TOOL_COUNTS = {
+    "WORD,POWERPOINT|frontier|true": 34,
+    "WORD,POWERPOINT|frontier|false": 26,
+    "WORD,POWERPOINT|standard|true": 34,
+    "WORD,POWERPOINT|standard|false": 26,
+    "WORD|frontier|true": 26,
+    "WORD|frontier|false": 18,
+    "WORD|standard|true": 26,
+    "WORD|standard|false": 18,
+    "POWERPOINT|frontier|true": 9,
+    "POWERPOINT|frontier|false": 9,
+    "POWERPOINT|standard|true": 9,
+    "POWERPOINT|standard|false": 9,
+    "COMPACT|frontier|true": 46,
+    "COMPACT|frontier|false": 30,
+    "COMPACT|standard|true": 41,
+    "COMPACT|standard|false": 25,
+    "FULL|frontier|true": 88,
+    "FULL|frontier|false": 63,
+    "FULL|standard|true": 83,
+    "FULL|standard|false": 58
+  };
+
+  class MiniMcpApp {
+    constructor(appInfo) {
+      this._appInfo = appInfo;
+      this._nextId = 1;
+      this._pending = new Map();
+      this._hostContext = null;
+      this.ontoolinput = null;
+      this.ontoolresult = null;
+      this.onhostcontextchanged = null;
+      this._onMessage = this._onMessage.bind(this);
+    }
+    _post(msg) {
+      if (window.parent && window.parent !== window) window.parent.postMessage(msg, "*");
+    }
+    _request(method, params) {
+      const id = this._nextId++;
+      return new Promise((resolve, reject) => {
+        this._pending.set(id, { resolve, reject });
+        this._post({ jsonrpc: "2.0", id, method, params });
+      });
+    }
+    _notify(method, params) { this._post({ jsonrpc: "2.0", method, params: params || {} }); }
+    _onMessage(ev) {
+      if (ev.source !== window.parent) return;
+      const msg = ev.data;
+      if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0") return;
+      if (msg.id !== undefined && ("result" in msg || "error" in msg)) {
+        const entry = this._pending.get(msg.id);
+        if (!entry) return;
+        this._pending.delete(msg.id);
+        if (msg.error) entry.reject(new Error(msg.error.message || JSON.stringify(msg.error)));
+        else entry.resolve(msg.result);
+        return;
+      }
+      if (msg.id !== undefined && msg.method) {
+        if (msg.method === "ping" || msg.method === "ui/resource-teardown") {
+          this._post({ jsonrpc: "2.0", id: msg.id, result: {} });
+        }
+        return;
+      }
+      if (msg.method === "ui/notifications/tool-input" && this.ontoolinput) this.ontoolinput(msg.params || {});
+      else if (msg.method === "ui/notifications/tool-result" && this.ontoolresult) this.ontoolresult(msg.params || {});
+      else if (msg.method === "ui/notifications/host-context-changed") {
+        this._hostContext = Object.assign({}, this._hostContext || {}, msg.params || {});
+        if (this.onhostcontextchanged) this.onhostcontextchanged(this._hostContext);
+      }
+    }
+    _setupAutoResize() {
+      let queued = false, lastW = 0, lastH = 0;
+      const measure = () => {
+        if (queued) return;
+        queued = true;
+        requestAnimationFrame(() => {
+          queued = false;
+          const root = document.documentElement;
+          const prev = root.style.height;
+          root.style.height = "max-content";
+          const h = Math.ceil(root.getBoundingClientRect().height);
+          root.style.height = prev;
+          const w = Math.ceil(window.innerWidth);
+          if (w !== lastW || h !== lastH) {
+            lastW = w; lastH = h;
+            this._notify("ui/notifications/size-changed", { width: w, height: h });
+          }
+        });
+      };
+      measure();
+      if (typeof ResizeObserver !== "undefined") {
+        const ro = new ResizeObserver(measure);
+        ro.observe(document.documentElement);
+        ro.observe(document.body);
+      }
+    }
+    getHostContext() { return this._hostContext; }
+    callServerTool(params) { return this._request("tools/call", params); }
+    async connect() {
+      window.addEventListener("message", this._onMessage);
+      const res = await this._request("ui/initialize", {
+        appCapabilities: {},
+        appInfo: this._appInfo,
+        protocolVersion: PROTOCOL_VERSION
+      });
+      this._hostContext = (res && res.hostContext) || null;
+      this._notify("ui/notifications/initialized", {});
+      this._setupAutoResize();
+    }
+  }
+
+  const app = new MiniMcpApp({ name: "Word and PPT MCP Settings", version: APP_VERSION });
+  const $ = (id) => document.getElementById(id);
+  $("ver-badge").textContent = "v" + APP_VERSION;
+
+  let hasInitialState = false;
+  let installed = false;
+
+  const OPTIONS = {
+    mode: [
+      ["frontier", "frontier (Recommended for Antigravity Frontier)"],
+      ["standard", "standard (Local / Bionic Parity)"]
+    ],
+    profile: [
+      ["WORD,POWERPOINT", "WORD,POWERPOINT (Recommended: 34 Tools)"],
+      ["WORD", "WORD (Word Only: 26 Tools)"],
+      ["POWERPOINT", "POWERPOINT (PowerPoint Only: 9 Tools)"],
+      ["COMPACT", "COMPACT (Core Excel + Word + PPT: 41 / 46)"],
+      ["FULL", "FULL (All Excel, Word & PPT: 83 / 88)"]
+    ],
+    reqTimeout: [
+      ["30", "30 seconds"],
+      ["45", "45 seconds"],
+      ["60", "60 seconds (Recommended for Word & PPT)"],
+      ["90", "90 seconds"],
+      ["120", "120 seconds (2 min)"],
+      ["180", "180 seconds (3 min)"],
+      ["300", "300 seconds (5 min)"]
+    ],
+    asTimeout: [
+      ["10", "10 seconds"],
+      ["15", "15 seconds"],
+      ["20", "20 seconds"],
+      ["30", "30 seconds (Default)"],
+      ["45", "45 seconds"],
+      ["60", "60 seconds"],
+      ["90", "90 seconds"]
+    ],
+    grantTimeout: [
+      ["", "45 seconds (Server Default / Unset)"],
+      ["15", "15 seconds (Min)"],
+      ["20", "20 seconds"],
+      ["30", "30 seconds"],
+      ["45", "45 seconds (Explicit)"],
+      ["55", "55 seconds (Max Clamped)"]
+    ],
+    bgMode: [
+      ["no_focus", "no_focus (Default: Background, Never Steal Focus)"],
+      ["strict", "strict (Hide Newly Opened MCP Windows)"],
+      ["off", "off (Foreground Windows Visible on Screen)"]
+    ],
+    logLevel: [
+      ["WARNING", "WARNING (Recommended for Word & PPT)"],
+      ["INFO", "INFO"],
+      ["DEBUG", "DEBUG"],
+      ["ERROR", "ERROR"]
+    ],
+    enableAs: [
+      ["true", "true (Default: Live Word & PDF Export Enabled)"],
+      ["false", "false (Disk / OOXML File-Level Tools Only)"]
+    ],
+    restrictWrite: [
+      ["false", "false (Default: Allow Explicit External Paths)"],
+      ["true", "true (Hard-Lock Writes to Active Workspace Only)"]
+    ],
+    maxHandles: [
+      ["", "20 (Server Default / Unset)"],
+      ["5", "5"], ["10", "10"], ["20", "20 (Explicit)"], ["50", "50"], ["100", "100"]
+    ],
+    maxMb: [
+      ["", "500 MB (Server Default)"],
+      ["100", "100 MB"], ["250", "250 MB"], ["500", "500 MB (Explicit)"], ["1000", "1000 MB (1 GB)"], ["2000", "2000 MB (2 GB)"]
+    ],
+    unbuffered: [
+      ["1", "1 (Default: Unbuffered Stdio)"],
+      ["0", "0 (Buffered)"]
+    ]
+  };
+
+  function setStatus(kind, msg) {
+    const el = $("status-banner");
+    el.className = "status " + kind;
+    el.textContent = msg || "";
+    el.hidden = !msg;
+  }
+
+  function populateFixed(selId, pairs) {
+    const sel = $(selId);
+    sel.innerHTML = "";
+    for (const [v, l] of pairs) {
+      const opt = document.createElement("option");
+      opt.value = v; opt.textContent = l;
+      sel.appendChild(opt);
+    }
+  }
+
+  function bindCustom(selId, inpId) {
+    const sel = $(selId), inp = $(inpId);
+    sel.addEventListener("change", () => {
+      const c = sel.value === CUSTOM_SENTINEL;
+      inp.hidden = !c;
+      if (c) inp.focus();
+    });
+  }
+
+  function populateSmart(selId, inpId, pairs, curVal, customLabel) {
+    const sel = $(selId), inp = $(inpId);
+    sel.innerHTML = "";
+    const s = String(curVal === undefined || curVal === null ? "" : curVal).trim();
+    let matched = false;
+    for (const [v, l] of pairs) {
+      const opt = document.createElement("option");
+      opt.value = v; opt.textContent = l;
+      if (v === s) matched = true;
+      sel.appendChild(opt);
+    }
+    const co = document.createElement("option");
+    co.value = CUSTOM_SENTINEL;
+    co.textContent = customLabel || "Custom value...";
+    sel.appendChild(co);
+    if (matched) { sel.value = s; inp.value = ""; inp.hidden = true; }
+    else { sel.value = CUSTOM_SENTINEL; inp.value = s; inp.hidden = false; }
+  }
+
+  function readSmart(selId, inpId) {
+    const sel = $(selId);
+    return sel.value === CUSTOM_SENTINEL ? $(inpId).value.trim() : sel.value;
+  }
+
+  function setFixedVal(selId, val, fb) {
+    const sel = $(selId), s = String(val === undefined || val === null ? "" : val).trim();
+    for (const o of sel.options) { if (o.value === s) { sel.value = s; return; } }
+    sel.value = fb;
+  }
+
+  function updateToolBadge() {
+    const k = `${$("f-profile").value}|${$("f-mode").value}|${$("f-enable-as").value}`;
+    $("tools-badge").textContent = `${TOOL_COUNTS[k] !== undefined ? TOOL_COUNTS[k] : 34} tools`;
+  }
+
+  function initControls() {
+    populateFixed("f-mode", OPTIONS.mode);
+    populateFixed("f-profile", OPTIONS.profile);
+    populateFixed("f-bg-mode", OPTIONS.bgMode);
+    populateFixed("f-log-level", OPTIONS.logLevel);
+    populateFixed("f-enable-as", OPTIONS.enableAs);
+    populateFixed("f-restrict-write", OPTIONS.restrictWrite);
+    populateFixed("f-unbuffered", OPTIONS.unbuffered);
+
+    for (const [s, i] of [
+      ["f-req-timeout", "f-req-timeout-custom"],
+      ["f-as-timeout", "f-as-timeout-custom"],
+      ["f-grant-timeout", "f-grant-timeout-custom"],
+      ["f-debug-log", "f-debug-log-custom"],
+      ["f-max-docs", "f-max-docs-custom"],
+      ["f-max-ppts", "f-max-ppts-custom"],
+      ["f-max-mb", "f-max-mb-custom"],
+      ["f-tpl-dir", "f-tpl-dir-custom"],
+      ["f-word-tpl", "f-word-tpl-custom"],
+      ["f-ppt-tpl", "f-ppt-tpl-custom"],
+      ["f-output-dir", "f-output-dir-custom"],
+      ["f-temp-dir", "f-temp-dir-custom"],
+      ["f-blocked-dirs", "f-blocked-dirs-custom"]
+    ]) bindCustom(s, i);
+
+    for (const id of ["f-mode", "f-profile", "f-enable-as"]) $(id).addEventListener("change", updateToolBadge);
+  }
+
+  function applyState(state) {
+    if (!state || typeof state !== "object") return;
+    hasInitialState = true;
+    if (state.version) $("ver-badge").textContent = "v" + state.version;
+
+    const d = state.discovery || {};
+    const debugOpts = [["", "Disabled (Unset)"]];
+    if (d.agyDebugLog) debugOpts.push([d.agyDebugLog, "Antigravity Dedicated (mcp_debug_agy_private.jsonl)"]);
+    if (d.sharedDebugLog) debugOpts.push([d.sharedDebugLog, "Shared Debug Log (mcp_debug_private.jsonl)"]);
+
+    const outOpts = [["", "Unset (Use Active Workspace / Explicit Path)"]];
+    for (const ws of (d.workspaces || [])) outOpts.push([ws.path, ws.label]);
+    if (d.desktopDir) outOpts.push([d.desktopDir, `Desktop (${d.desktopDir})`]);
+    if (d.documentsDir) outOpts.push([d.documentsDir, `Documents (${d.documentsDir})`]);
+
+    const tempOpts = [["", "Server Default (/tmp/m365-mac-mcp)"]];
+    if (d.runtimeTempDir) tempOpts.push([d.runtimeTempDir, `Runtime Temp (${d.runtimeTempDir})`]);
+
+    const tplDirOpts = [["", "Unset (None)"]];
+    if (d.defaultTemplatesDir) tplDirOpts.push([d.defaultTemplatesDir, `Templates (${d.defaultTemplatesDir})`]);
+    for (const ws of (d.workspaces || [])) tplDirOpts.push([ws.path, ws.label]);
+
+    const wordTplOpts = [["", "Unset (Blank Word Document)"]];
+    for (const fn of (d.wordTemplates || [])) wordTplOpts.push([fn, fn]);
+
+    const pptTplOpts = [["", "Unset (Blank 16:9 Widescreen Deck)"]];
+    for (const fn of (d.pptTemplates || [])) pptTplOpts.push([fn, fn]);
+
+    const blockedOpts = [
+      ["", "None (Unset)"],
+      ["~/Documents", "Block ~/Documents"],
+      ["~/Desktop", "Block ~/Desktop"],
+      ["~/Desktop:~/Documents", "Block ~/Desktop and ~/Documents"]
+    ];
+
+    const srv = state.server || {};
+    installed = Boolean(srv.installed);
+    $("cfg-path").textContent = installed ? srv.configPath : "Plugin mcp_config.json not found";
+    setFixedVal("f-mode", srv.M365_MCP_MODE, "frontier");
+    setFixedVal("f-profile", srv.M365_MCP_PROFILE, "WORD,POWERPOINT");
+    populateSmart("f-req-timeout", "f-req-timeout-custom", OPTIONS.reqTimeout, srv.timeoutSeconds !== undefined ? srv.timeoutSeconds : 60, "Custom seconds...");
+    populateSmart("f-as-timeout", "f-as-timeout-custom", OPTIONS.asTimeout, srv.M365_MCP_APPLESCRIPT_TIMEOUT || "30", "Custom seconds...");
+    populateSmart("f-grant-timeout", "f-grant-timeout-custom", OPTIONS.grantTimeout, srv.M365_MCP_GRANT_ACCESS_TIMEOUT || "", "Custom seconds (15-55)...");
+    setFixedVal("f-bg-mode", srv.M365_MCP_BACKGROUND_MODE, "no_focus");
+    setFixedVal("f-log-level", srv.M365_MCP_LOG_LEVEL, "WARNING");
+    populateSmart("f-debug-log", "f-debug-log-custom", debugOpts, srv.M365_MCP_DEBUG_LOG || "", "Custom .jsonl path...");
+    setFixedVal("f-enable-as", srv.M365_MCP_ENABLE_APPLESCRIPT, "true");
+    setFixedVal("f-restrict-write", srv.M365_MCP_RESTRICT_WRITE_TO_PROJECT_DIR, "false");
+    populateSmart("f-max-docs", "f-max-docs-custom", OPTIONS.maxHandles, srv.M365_MCP_MAX_DOCUMENTS || "", "Custom limit (1-200)...");
+    populateSmart("f-max-ppts", "f-max-ppts-custom", OPTIONS.maxHandles, srv.M365_MCP_MAX_PRESENTATIONS || "", "Custom limit (1-200)...");
+    populateSmart("f-max-mb", "f-max-mb-custom", OPTIONS.maxMb, srv.M365_MCP_MAX_UNCOMPRESSED_MB || "", "Custom MB (10-5000)...");
+    setFixedVal("f-unbuffered", srv.PYTHONUNBUFFERED, "1");
+    populateSmart("f-tpl-dir", "f-tpl-dir-custom", tplDirOpts, srv.M365_MCP_TEMPLATES_DIR || "", "Custom templates directory...");
+    populateSmart("f-word-tpl", "f-word-tpl-custom", wordTplOpts, srv.M365_MCP_WORD_TEMPLATE || "", "Custom .dotx/.docx filename or path...");
+    populateSmart("f-ppt-tpl", "f-ppt-tpl-custom", pptTplOpts, srv.M365_MCP_PPT_TEMPLATE || "", "Custom .potx/.pptx filename or path...");
+    populateSmart("f-output-dir", "f-output-dir-custom", outOpts, srv.M365_MCP_OUTPUT_DIR || "", "Custom directory...");
+    populateSmart("f-temp-dir", "f-temp-dir-custom", tempOpts, srv.M365_MCP_TEMP_DIR || "", "Custom directory...");
+    populateSmart("f-blocked-dirs", "f-blocked-dirs-custom", blockedOpts, srv.M365_MCP_BLOCKED_DIRS || "", "Custom colon-separated paths...");
+
+    $("btn-save").disabled = !installed;
+    updateToolBadge();
+  }
+
+  function applyHostContext(ctx) {
+    if (!ctx) return;
+    if (ctx.theme) {
+      document.documentElement.setAttribute("data-theme", ctx.theme);
+      document.documentElement.style.colorScheme = ctx.theme;
+    }
+    if (ctx.styles && ctx.styles.variables) {
+      for (const [k, v] of Object.entries(ctx.styles.variables)) {
+        if (typeof v === "string") document.documentElement.style.setProperty(k.startsWith("--") ? k : "--" + k, v);
+      }
+    }
+  }
+
+  async function reloadFromDisk(quiet) {
+    if (!quiet) setStatus("info", "Reloading Word and PPT mcp_config.json...");
+    $("btn-reload").disabled = true;
+    try {
+      const res = await app.callServerTool({ name: "get_word_ppt_mcp_settings", arguments: {} });
+      if (res && res.structuredContent) applyState(res.structuredContent);
+      if (!quiet) setStatus("info", "Loaded current Word and PPT settings from disk.");
+    } catch (err) {
+      setStatus("error", "Reload failed: " + (err && err.message ? err.message : String(err)));
+    } finally {
+      $("btn-reload").disabled = false;
+    }
+  }
+
+  async function saveToDisk() {
+    $("btn-save").disabled = true;
+    setStatus("info", "Validating and writing 0600 mcp_config.json...");
+    try {
+      const settings = {
+        M365_MCP_MODE: $("f-mode").value,
+        M365_MCP_PROFILE: $("f-profile").value,
+        timeoutSeconds: readSmart("f-req-timeout", "f-req-timeout-custom"),
+        M365_MCP_APPLESCRIPT_TIMEOUT: readSmart("f-as-timeout", "f-as-timeout-custom"),
+        M365_MCP_GRANT_ACCESS_TIMEOUT: readSmart("f-grant-timeout", "f-grant-timeout-custom"),
+        M365_MCP_BACKGROUND_MODE: $("f-bg-mode").value,
+        M365_MCP_LOG_LEVEL: $("f-log-level").value,
+        M365_MCP_DEBUG_LOG: readSmart("f-debug-log", "f-debug-log-custom"),
+        M365_MCP_ENABLE_APPLESCRIPT: $("f-enable-as").value,
+        M365_MCP_RESTRICT_WRITE_TO_PROJECT_DIR: $("f-restrict-write").value,
+        M365_MCP_MAX_DOCUMENTS: readSmart("f-max-docs", "f-max-docs-custom"),
+        M365_MCP_MAX_PRESENTATIONS: readSmart("f-max-ppts", "f-max-ppts-custom"),
+        M365_MCP_MAX_UNCOMPRESSED_MB: readSmart("f-max-mb", "f-max-mb-custom"),
+        PYTHONUNBUFFERED: $("f-unbuffered").value,
+        M365_MCP_TEMPLATES_DIR: readSmart("f-tpl-dir", "f-tpl-dir-custom"),
+        M365_MCP_WORD_TEMPLATE: readSmart("f-word-tpl", "f-word-tpl-custom"),
+        M365_MCP_PPT_TEMPLATE: readSmart("f-ppt-tpl", "f-ppt-tpl-custom"),
+        M365_MCP_OUTPUT_DIR: readSmart("f-output-dir", "f-output-dir-custom"),
+        M365_MCP_TEMP_DIR: readSmart("f-temp-dir", "f-temp-dir-custom"),
+        M365_MCP_BLOCKED_DIRS: readSmart("f-blocked-dirs", "f-blocked-dirs-custom")
+      };
+      const res = await app.callServerTool({ name: "save_word_ppt_mcp_settings", arguments: { settings } });
+      const sc = (res && res.structuredContent) || {};
+      if ((res && res.isError) || sc.ok === false) throw new Error(sc.error || "Save failed.");
+      applyState(sc);
+      setStatus("success", sc.message || "Saved Sjr Word and PPT 365 MCP config (0600).");
+    } catch (err) {
+      setStatus("error", err && err.message ? err.message : String(err));
+    } finally {
+      $("btn-save").disabled = !installed;
+    }
+  }
+
+  initControls();
+  $("btn-reload").addEventListener("click", () => reloadFromDisk(false));
+  $("btn-save").addEventListener("click", saveToDisk);
+
+  app.ontoolresult = (result) => {
+    if (result && result.structuredContent) applyState(result.structuredContent);
+  };
+  app.onhostcontextchanged = applyHostContext;
+
+  app.connect().then(() => {
+    applyHostContext(app.getHostContext());
+    setTimeout(() => { if (!hasInitialState) reloadFromDisk(true); }, 200);
+  }).catch((err) => {
+    setStatus("error", "Failed to connect to Antigravity host: " + (err && err.message ? err.message : String(err)));
+  });
+})();
+</script>
+</body>
+</html>

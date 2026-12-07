@@ -7,6 +7,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from utils.logger import setup_logger
 from utils.validators import (
     sanitize_excel_formula_quotes,
+    sanitize_excel_write_value,
     sanitize_for_json,
     validate_cell_ref,
     validate_range_ref,
@@ -19,6 +20,101 @@ from integrations.applescript.base import (
     _RS,
     _US,
 )
+
+_STRIP_AS_SEPS_RE = re.compile(r"[\x1c-\x1f]")
+
+_AS_MATRIX_TO_TEXT_HANDLER = """
+        on matrix_to_text(rawData, us, rs)
+            if rawData is missing value then
+                return ""
+            end if
+            if class of rawData is not list then
+                return (rawData as text)
+            end if
+            if (count of rawData) is 0 then
+                return ""
+            end if
+            if class of (item 1 of rawData) is not list then
+                set matrixRows to {rawData}
+            else
+                set matrixRows to rawData
+            end if
+            set outRows to {}
+            repeat with rowItem in matrixRows
+                set rowList to contents of rowItem
+                if class of rowList is not list then
+                    set rowList to {rowList}
+                end if
+                set cellTexts to {}
+                repeat with cellItem in rowList
+                    set v to contents of cellItem
+                    if v is missing value then
+                        set end of cellTexts to ""
+                    else
+                        set end of cellTexts to (v as text)
+                    end if
+                end repeat
+                set prevDelims to AppleScript's text item delimiters
+                set AppleScript's text item delimiters to us
+                set end of outRows to (cellTexts as text)
+                set AppleScript's text item delimiters to prevDelims
+            end repeat
+            set prevDelims to AppleScript's text item delimiters
+            set AppleScript's text item delimiters to rs
+            set joined to outRows as text
+            set AppleScript's text item delimiters to prevDelims
+            return joined
+        end matrix_to_text
+
+        on hash_only_matrix_to_text(rawData, us, rs)
+            if rawData is missing value then
+                return ""
+            end if
+            if class of rawData is not list then
+                set s to (rawData as text)
+                if s starts with "#" then return s
+                return ""
+            end if
+            if (count of rawData) is 0 then
+                return ""
+            end if
+            if class of (item 1 of rawData) is not list then
+                set matrixRows to {rawData}
+            else
+                set matrixRows to rawData
+            end if
+            set outRows to {}
+            repeat with rowItem in matrixRows
+                set rowList to contents of rowItem
+                if class of rowList is not list then
+                    set rowList to {rowList}
+                end if
+                set cellTexts to {}
+                repeat with cellItem in rowList
+                    set v to contents of cellItem
+                    if v is missing value then
+                        set end of cellTexts to ""
+                    else
+                        set s to (v as text)
+                        if s starts with "#" then
+                            set end of cellTexts to s
+                        else
+                            set end of cellTexts to ""
+                        end if
+                    end if
+                end repeat
+                set prevDelims to AppleScript's text item delimiters
+                set AppleScript's text item delimiters to us
+                set end of outRows to (cellTexts as text)
+                set AppleScript's text item delimiters to prevDelims
+            end repeat
+            set prevDelims to AppleScript's text item delimiters
+            set AppleScript's text item delimiters to rs
+            set joined to outRows as text
+            set AppleScript's text item delimiters to prevDelims
+            return joined
+        end hash_only_matrix_to_text
+"""
 
 class AppleScriptExcelIOMixin:
     """Live Microsoft Excel range/cell read, batch read/write, display-value extraction, and formula guard."""
@@ -50,7 +146,7 @@ class AppleScriptExcelIOMixin:
                 for ch in col_s:
                     c_num = c_num * 26 + (ord(ch) - ord("A") + 1)
                 start_col_idx, start_row_idx = c_num, row_s
-        except Exception:
+        except (ValueError, IndexError):
             pass
 
         def _col_to_letters(n: int) -> str:
@@ -201,49 +297,7 @@ class AppleScriptExcelIOMixin:
             set strBlock to my matrix_to_text(rawStrs, us, rs)
             return wbName & us & shName & gs & valBlock & gs & fmlBlock & gs & strBlock
         end run
-
-        on matrix_to_text(rawData, us, rs)
-            if rawData is missing value then
-                return ""
-            end if
-            if class of rawData is not list then
-                return (rawData as text)
-            end if
-            if (count of rawData) is 0 then
-                return ""
-            end if
-            if class of (item 1 of rawData) is not list then
-                set matrixRows to {rawData}
-            else
-                set matrixRows to rawData
-            end if
-            set outRows to {}
-            repeat with rowItem in matrixRows
-                set rowList to contents of rowItem
-                if class of rowList is not list then
-                    set rowList to {rowList}
-                end if
-                set cellTexts to {}
-                repeat with cellItem in rowList
-                    set v to contents of cellItem
-                    if v is missing value then
-                        set end of cellTexts to ""
-                    else
-                        set end of cellTexts to (v as text)
-                    end if
-                end repeat
-                set prevDelims to AppleScript's text item delimiters
-                set AppleScript's text item delimiters to us
-                set end of outRows to (cellTexts as text)
-                set AppleScript's text item delimiters to prevDelims
-            end repeat
-            set prevDelims to AppleScript's text item delimiters
-            set AppleScript's text item delimiters to rs
-            set joined to outRows as text
-            set AppleScript's text item delimiters to prevDelims
-            return joined
-        end matrix_to_text
-        """
+        """ + _AS_MATRIX_TO_TEXT_HANDLER
         raw = await self.execute_applescript(
             script,
             args=[
@@ -444,12 +498,17 @@ class AppleScriptExcelIOMixin:
         guard_mode = "off" if allow_formula_overwrite else self.get_formula_guard_mode()
 
         # Determine explicit type tag so AppleScript preserves booleans, numbers, nulls, formulas, strings
-        if value is None:
+        norm_val = (
+            value
+            if (is_formula or (isinstance(value, str) and value.startswith("=")))
+            else sanitize_excel_write_value(value)
+        )
+        if norm_val is None:
             val_type = "null"
             val_str = ""
-        elif is_formula or (isinstance(value, str) and value.startswith("=")):
+        elif is_formula or (isinstance(norm_val, str) and norm_val.startswith("=")):
             val_type = "formula"
-            val_str = value if str(value).startswith("=") else f"={value}"
+            val_str = norm_val if str(norm_val).startswith("=") else f"={norm_val}"
             if "!" in val_str:
                 try:
                     ws_info = await self.list_live_excel_worksheets(workbook_name=workbook_name)
@@ -458,17 +517,17 @@ class AppleScriptExcelIOMixin:
                     )
                 except ValueError:
                     raise
-                except Exception:
-                    pass
-        elif isinstance(value, bool):
+                except Exception as exc:
+                    logger.debug(f"Live Excel formula sheet precheck skipped: {exc}")
+        elif isinstance(norm_val, bool):
             val_type = "bool"
-            val_str = "true" if value else "false"
-        elif isinstance(value, (int, float)):
+            val_str = "true" if norm_val else "false"
+        elif isinstance(norm_val, (int, float)):
             val_type = "number"
-            val_str = str(value)
+            val_str = str(norm_val)
         else:
             val_type = "string"
-            val_str = str(value)
+            val_str = str(norm_val)
 
         script = """
         on run argv
@@ -659,7 +718,12 @@ class AppleScriptExcelIOMixin:
         for row in data:
             max_cols = max(max_cols, len(row))
             encoded_cells: List[str] = []
-            for cell_val in row:
+            for raw_cell_val in row:
+                cell_val = (
+                    raw_cell_val
+                    if (isinstance(raw_cell_val, str) and raw_cell_val.startswith("="))
+                    else sanitize_excel_write_value(raw_cell_val)
+                )
                 if cell_val is None:
                     encoded_cells.append("N:")
                 elif isinstance(cell_val, bool):
@@ -672,11 +736,12 @@ class AppleScriptExcelIOMixin:
                         if "!" in cell_val and live_sheets
                         else cell_val
                     )
-                    encoded_cells.append(f"F:{safe_fml}")
+                    encoded_cells.append(f"F:{_STRIP_AS_SEPS_RE.sub('', safe_fml)}")
                 else:
-                    encoded_cells.append(f"S:{cell_val}")
+                    encoded_cells.append(f"S:{_STRIP_AS_SEPS_RE.sub('', str(cell_val))}")
             encoded_rows.append(_US.join(encoded_cells))
         payload = _RS.join(encoded_rows)
+        number_format = _STRIP_AS_SEPS_RE.sub("", number_format) if number_format else number_format
 
         script = """
         on run argv
@@ -719,6 +784,7 @@ class AppleScriptExcelIOMixin:
                 set display alerts to false
                 set prevScreen to true
                 set prevEvents to true
+                set prevCalc to calculation automatic
                 try
                     set prevScreen to screen updating
                 end try
@@ -726,11 +792,17 @@ class AppleScriptExcelIOMixin:
                     set prevEvents to enable events
                 end try
                 try
+                    set prevCalc to calculation
+                end try
+                try
                     try
                         set screen updating to false
                     end try
                     try
                         set enable events to false
+                    end try
+                    try
+                        set calculation to calculation manual
                     end try
 
                     set fmlUpdated to 0
@@ -773,6 +845,9 @@ class AppleScriptExcelIOMixin:
                             set rIdx to rIdx + 1
                         end repeat
                         if (count of blockedRows) > 0 then
+                            try
+                                set calculation to prevCalc
+                            end try
                             try
                                 set enable events to prevEvents
                             end try
@@ -827,6 +902,9 @@ class AppleScriptExcelIOMixin:
                         set rIdx to rIdx + 1
                     end repeat
 
+                    try
+                        set calculation to prevCalc
+                    end try
                     if doCalc then
                         calculate
                     end if
@@ -839,6 +917,9 @@ class AppleScriptExcelIOMixin:
                     set display alerts to prevAlerts
                     return (name of wb) & us & (name of sh) & us & (fmlUpdated as text)
                 on error errMsg number errNum
+                    try
+                        set calculation to prevCalc
+                    end try
                     try
                         set enable events to prevEvents
                     end try
@@ -952,10 +1033,12 @@ class AppleScriptExcelIOMixin:
 
         encoded_rows: List[str] = []
         for it in normalized_items:
-            val = it["value"]
+            raw_val = it["value"]
+            is_fml = it["is_formula"] or (isinstance(raw_val, str) and raw_val.startswith("="))
+            val = raw_val if is_fml else sanitize_excel_write_value(raw_val)
             if val is None:
                 vtype, vstr = "N", ""
-            elif it["is_formula"] or (isinstance(val, str) and val.startswith("=")):
+            elif is_fml:
                 vtype = "F"
                 vstr = val if str(val).startswith("=") else f"={val}"
                 if "!" in vstr and live_sheets:
@@ -966,8 +1049,17 @@ class AppleScriptExcelIOMixin:
                 vtype, vstr = "D", str(val)
             else:
                 vtype, vstr = "S", str(val)
+            vstr = _STRIP_AS_SEPS_RE.sub("", vstr)
             it["_encoded_value"] = vstr
-            encoded_rows.append(_US.join([it["sheet_name"], it["cell"], vtype, vstr, it["number_format"]]))
+            encoded_rows.append(
+                _US.join([
+                    _STRIP_AS_SEPS_RE.sub("", str(it["sheet_name"])),
+                    it["cell"],
+                    vtype,
+                    vstr,
+                    _STRIP_AS_SEPS_RE.sub("", str(it["number_format"])),
+                ])
+            )
 
         guard_mode = "off" if allow_formula_overwrite else self.get_formula_guard_mode()
         payload = _RS.join(encoded_rows)
@@ -1001,6 +1093,7 @@ class AppleScriptExcelIOMixin:
                 set display alerts to false
                 set prevScreen to true
                 set prevEvents to true
+                set prevCalc to calculation automatic
                 try
                     set prevScreen to screen updating
                 end try
@@ -1008,11 +1101,17 @@ class AppleScriptExcelIOMixin:
                     set prevEvents to enable events
                 end try
                 try
+                    set prevCalc to calculation
+                end try
+                try
                     try
                         set screen updating to false
                     end try
                     try
                         set enable events to false
+                    end try
+                    try
+                        set calculation to calculation manual
                     end try
                     set fmlUpdated to 0
                     if guardMode is not "off" then
@@ -1049,6 +1148,9 @@ class AppleScriptExcelIOMixin:
                             end if
                         end repeat
                         if (count of blockedRows) > 0 then
+                            try
+                                set calculation to prevCalc
+                            end try
                             try
                                 set enable events to prevEvents
                             end try
@@ -1102,6 +1204,9 @@ class AppleScriptExcelIOMixin:
                         end if
                     end repeat
 
+                    try
+                        set calculation to prevCalc
+                    end try
                     if doCalc then
                         calculate
                     end if
@@ -1128,6 +1233,9 @@ class AppleScriptExcelIOMixin:
                     end try
                     set display alerts to prevAlerts
                 on error errMsg number errNum
+                    try
+                        set calculation to prevCalc
+                    end try
                     try
                         set enable events to prevEvents
                     end try
@@ -1236,11 +1344,16 @@ class AppleScriptExcelIOMixin:
             req_rows.append(_US.join([sh_name, clean_ref]))
 
         payload = _RS.join(req_rows)
+        inc_display_flag = "false" if include_display_values is False else "true"
         script = """
         on run argv
             set wbTarget to item 1 of argv
             set payload to item 2 of argv
             set incFormulas to (item 3 of argv) is "true"
+            set incDisplay to true
+            if (count of argv) >= 4 then
+                set incDisplay to (item 4 of argv) is "true"
+            end if
             set us to character id 31
             set rs to character id 30
             set gs to character id 29
@@ -1305,7 +1418,11 @@ class AppleScriptExcelIOMixin:
                 if incFormulas then
                     set fmlBlock to my matrix_to_text(rFmls, us, rs)
                 end if
-                set strBlock to my matrix_to_text(rStrs, us, rs)
+                if incDisplay then
+                    set strBlock to my matrix_to_text(rStrs, us, rs)
+                else
+                    set strBlock to my hash_only_matrix_to_text(rStrs, us, rs)
+                end if
                 set end of outBlocks to (actualSh & us & refStr & gs & valBlock & gs & fmlBlock & gs & strBlock)
             end repeat
 
@@ -1314,52 +1431,15 @@ class AppleScriptExcelIOMixin:
             set AppleScript's text item delimiters to prevDelims
             return wbName & fs & joinedBlocks
         end run
-
-        on matrix_to_text(rawData, us, rs)
-            if rawData is missing value then
-                return ""
-            end if
-            if class of rawData is not list then
-                return (rawData as text)
-            end if
-            if (count of rawData) is 0 then
-                return ""
-            end if
-            if class of (item 1 of rawData) is not list then
-                set matrixRows to {rawData}
-            else
-                set matrixRows to rawData
-            end if
-            set outRows to {}
-            repeat with rowItem in matrixRows
-                set rowList to contents of rowItem
-                if class of rowList is not list then
-                    set rowList to {rowList}
-                end if
-                set cellTexts to {}
-                repeat with cellItem in rowList
-                    set v to contents of cellItem
-                    if v is missing value then
-                        set end of cellTexts to ""
-                    else
-                        set end of cellTexts to (v as text)
-                    end if
-                end repeat
-                set prevDelims to AppleScript's text item delimiters
-                set AppleScript's text item delimiters to us
-                set end of outRows to (cellTexts as text)
-                set AppleScript's text item delimiters to prevDelims
-            end repeat
-            set prevDelims to AppleScript's text item delimiters
-            set AppleScript's text item delimiters to rs
-            set joined to outRows as text
-            set AppleScript's text item delimiters to prevDelims
-            return joined
-        end matrix_to_text
-        """
+        """ + _AS_MATRIX_TO_TEXT_HANDLER
         raw = await self.execute_applescript(
             script,
-            args=[workbook_name or "", payload, "true" if include_formulas else "false"],
+            args=[
+                workbook_name or "",
+                payload,
+                "true" if include_formulas else "false",
+                inc_display_flag,
+            ],
             timeout=45.0,
         )
         blocks = raw.split(_FS)

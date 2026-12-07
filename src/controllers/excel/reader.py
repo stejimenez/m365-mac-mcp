@@ -16,6 +16,7 @@ from openpyxl.formula.translate import Translator
 from openpyxl.utils import column_index_from_string, get_column_letter, range_boundaries
 from openpyxl.utils.cell import coordinate_from_string
 
+from utils.config import assert_safe_zip_size
 from utils.logger import setup_logger
 from utils.sheet_layout import analyze_worksheet_layout
 from utils.validators import (
@@ -32,16 +33,38 @@ logger = setup_logger(__name__)
 class ExcelReaderMixin:
     """Cell/range/table readers, workbook inspection, and formula auditing."""
 
-    def _load_cached_evaluated_sheet(self, entry: Dict[str, Any], sheet_title: str):
-        """Load cached formula values from disk via openpyxl(data_only=True) if available."""
+    def _get_cached_evaluated_sheet_map(
+        self, entry: Dict[str, Any], sheet_title: str
+    ) -> Optional[Dict[Tuple[int, int], Any]]:
+        """Return mtime-cached sparse (row, col) -> evaluated_value dict for clean saved workbooks."""
+        if entry.get("dirty"):
+            return None
         working_path: Path = entry["working_path"]
         if not working_path.exists() or working_path.suffix.lower() not in (".xlsx", ".xlsm"):
-            return None, None
-        wb_eval = load_workbook(str(working_path), data_only=True, read_only=True)
-        if sheet_title not in wb_eval.sheetnames:
-            wb_eval.close()
-            return None, None
-        return wb_eval, wb_eval[sheet_title]
+            return None
+        try:
+            st = working_path.stat()
+        except OSError:
+            return None
+        cache_key = (str(working_path), st.st_mtime_ns, st.st_size)
+        cache = entry.get("_eval_cache")
+        if not isinstance(cache, dict) or cache.get("key") != cache_key:
+            assert_safe_zip_size(working_path)
+            wb_eval = load_workbook(str(working_path), data_only=True, read_only=True)
+            try:
+                sheets_map: Dict[str, Dict[Tuple[int, int], Any]] = {}
+                for ws_e in wb_eval.worksheets:
+                    s_dict: Dict[Tuple[int, int], Any] = {}
+                    for r_i, row_vals in enumerate(ws_e.iter_rows(values_only=True), start=1):
+                        for c_i, val in enumerate(row_vals, start=1):
+                            if val is not None:
+                                s_dict[(r_i, c_i)] = val
+                    sheets_map[ws_e.title] = s_dict
+            finally:
+                wb_eval.close()
+            cache = {"key": cache_key, "sheets": sheets_map}
+            entry["_eval_cache"] = cache
+        return cache["sheets"].get(sheet_title)
 
     async def read_cell(
         self,
@@ -62,14 +85,15 @@ class ExcelReaderMixin:
 
         evaluated_val = raw_val
         if include_evaluated and is_formula:
+            col_l, row_i = coordinate_from_string(clean_cell)
+            col_i = column_index_from_string(col_l)
+
             def _fetch_eval():
-                wb_e, ws_e = self._load_cached_evaluated_sheet(entry, ws.title)
-                if ws_e is None:
+                s_map = self._get_cached_evaluated_sheet_map(entry, ws.title)
+                if s_map is None:
                     return None
-                try:
-                    return ws_e[clean_cell].value
-                finally:
-                    wb_e.close()
+                return s_map.get((row_i, col_i))
+
             evaluated_val = await asyncio.to_thread(_fetch_eval)
 
         return sanitize_for_json({
@@ -126,36 +150,33 @@ class ExcelReaderMixin:
         def _extract() -> tuple[List[List[Any]], int]:
             uncached_formulas = 0
             if evaluate_formulas:
-                wb_e, ws_e = self._load_cached_evaluated_sheet(entry, ws.title)
-                if ws_e is not None:
-                    try:
-                        eval_rows = [
-                            list(row)
-                            for row in ws_e.iter_rows(
-                                min_row=min_row,
-                                max_row=max_row,
-                                min_col=min_col,
-                                max_col=max_col,
-                                values_only=True,
-                            )
-                        ]
-                        raw_rows = [
-                            list(row)
-                            for row in ws.iter_rows(
-                                min_row=min_row,
-                                max_row=max_row,
-                                min_col=min_col,
-                                max_col=max_col,
-                                values_only=True,
-                            )
-                        ]
-                        for e_row, r_row in zip(eval_rows, raw_rows):
-                            for e_val, r_val in zip(e_row, r_row):
-                                if e_val is None and isinstance(r_val, str) and r_val.startswith("="):
+                s_map = self._get_cached_evaluated_sheet_map(entry, ws.title)
+                if s_map is not None:
+                    raw_rows = [
+                        list(row)
+                        for row in ws.iter_rows(
+                            min_row=min_row,
+                            max_row=max_row,
+                            min_col=min_col,
+                            max_col=max_col,
+                            values_only=True,
+                        )
+                    ]
+                    eval_rows: List[List[Any]] = []
+                    for r_off, r_row in enumerate(raw_rows):
+                        r_num = min_row + r_off
+                        e_row: List[Any] = []
+                        for c_off, r_val in enumerate(r_row):
+                            c_num = min_col + c_off
+                            if isinstance(r_val, str) and r_val.startswith("="):
+                                e_val = s_map.get((r_num, c_num))
+                                if e_val is None:
                                     uncached_formulas += 1
-                        return eval_rows, uncached_formulas
-                    finally:
-                        wb_e.close()
+                                e_row.append(e_val)
+                            else:
+                                e_row.append(r_val)
+                        eval_rows.append(e_row)
+                    return eval_rows, uncached_formulas
             raw_rows = [
                 list(row)
                 for row in ws.iter_rows(
@@ -166,9 +187,22 @@ class ExcelReaderMixin:
                     values_only=True,
                 )
             ]
+            if evaluate_formulas:
+                masked_rows: List[List[Any]] = []
+                for r_row in raw_rows:
+                    out_r: List[Any] = []
+                    for r_val in r_row:
+                        if isinstance(r_val, str) and r_val.startswith("="):
+                            uncached_formulas += 1
+                            out_r.append(None)
+                        else:
+                            out_r.append(r_val)
+                    masked_rows.append(out_r)
+                return masked_rows, uncached_formulas
             return raw_rows, 0
 
-        rows_data, uncached_formula_count = await asyncio.to_thread(_extract)
+        async with self._get_wb_lock(workbook_id):
+            rows_data, uncached_formula_count = await asyncio.to_thread(_extract)
         if rows_data:
             rows_data = self._trim_2d_grid(rows_data)
             if rows_data:
@@ -235,7 +269,7 @@ class ExcelReaderMixin:
                     while header.lower() in seen:
                         header = f"{base}_{suffix}"
                         suffix += 1
-                    if header != (str(raw).strip() if raw is not None else ""):
+                    if not isinstance(raw, str) or header != raw:
                         cell.value = header
                     seen.add(header.lower())
         return repaired
@@ -330,19 +364,22 @@ class ExcelReaderMixin:
             raise ValueError("Provide either workbook_id or file_path to inspect_workbook")
 
         owned_wb = None
+        is_dirty = False
         if workbook_id:
             entry = self._get_entry(workbook_id)
             workbook_id = entry["metadata"]["workbook_id"]
             wb = entry["workbook_object"]
             disk_path: Optional[Path] = entry["working_path"]
+            is_dirty = bool(entry.get("dirty"))
         else:
             disk_path = resolve_file_path(file_path or "", must_exist=True, extensions=[".xlsx", ".xlsm"])
+            assert_safe_zip_size(disk_path)
             wb = await asyncio.to_thread(load_workbook, str(disk_path), data_only=False)
             owned_wb = wb
 
         def _scan() -> Dict[str, Any]:
             wb_eval = None
-            if include_evaluated and disk_path and disk_path.exists() and disk_path.suffix.lower() in (".xlsx", ".xlsm"):
+            if include_evaluated and not is_dirty and disk_path and disk_path.exists() and disk_path.suffix.lower() in (".xlsx", ".xlsm"):
                 try:
                     wb_eval = load_workbook(str(disk_path), data_only=True, read_only=True)
                 except Exception:
@@ -487,6 +524,9 @@ class ExcelReaderMixin:
                     wb_eval.close()
 
         try:
+            if workbook_id:
+                async with self._get_wb_lock(workbook_id):
+                    return sanitize_for_json(await asyncio.to_thread(_scan))
             return sanitize_for_json(await asyncio.to_thread(_scan))
         finally:
             if owned_wb is not None:
@@ -494,8 +534,9 @@ class ExcelReaderMixin:
 
     _R1C1_TOKEN_RE = re.compile(
         r'"(?:""|[^"])*"|'
+        r"(?<![A-Za-z0-9_.])"
         r"(?P<sheet>(?:'(?:[^']|'')+'|[A-Za-z_][A-Za-z0-9_.]*)!)?"
-        r"(?P<col_abs>\$?)(?P<col>[A-Z]{1,3})(?P<row_abs>\$?)(?P<row>[1-9]\d*)(?!\s*\()"
+        r"(?P<col_abs>\$?)(?P<col>[A-Z]{1,3})(?P<row_abs>\$?)(?P<row>[1-9]\d*)(?![A-Za-z0-9_.\(\[])"
     )
 
     @classmethod
@@ -559,19 +600,22 @@ class ExcelReaderMixin:
 
         excel_error_tokens = {"#REF!", "#NAME?", "#VALUE!", "#DIV/0!", "#N/A", "#NUM!", "#NULL!"}
         owned_wb = None
+        is_dirty = False
         if workbook_id:
             entry = self._get_entry(workbook_id)
             workbook_id = entry["metadata"]["workbook_id"]
             wb = entry["workbook_object"]
             disk_path: Optional[Path] = entry["working_path"]
+            is_dirty = bool(entry.get("dirty"))
         else:
             disk_path = resolve_file_path(file_path or "", must_exist=True, extensions=[".xlsx", ".xlsm"])
+            assert_safe_zip_size(disk_path)
             wb = await asyncio.to_thread(load_workbook, str(disk_path), data_only=False)
             owned_wb = wb
 
         def _audit() -> Dict[str, Any]:
             wb_eval = None
-            if disk_path and disk_path.exists() and disk_path.suffix.lower() in (".xlsx", ".xlsm"):
+            if not is_dirty and disk_path and disk_path.exists() and disk_path.suffix.lower() in (".xlsx", ".xlsm"):
                 try:
                     wb_eval = load_workbook(str(disk_path), data_only=True, read_only=True)
                 except Exception:
@@ -930,6 +974,9 @@ class ExcelReaderMixin:
                     wb_eval.close()
 
         try:
+            if workbook_id:
+                async with self._get_wb_lock(workbook_id):
+                    return sanitize_for_json(await asyncio.to_thread(_audit))
             return sanitize_for_json(await asyncio.to_thread(_audit))
         finally:
             if owned_wb is not None:

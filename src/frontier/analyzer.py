@@ -1,0 +1,782 @@
+"""
+High-throughput Frontier Mode Excel analyzer for 15 to 25 worksheet (150 x 55) workbooks.
+
+Provides 5 read-only analytical operations:
+  1. map_workbook       - Compact TOC + cross-sheet dependency graph
+  2. read_sheets        - Multi-sheet 160x60 coordinate-keyed sparse reader + opt-in live fallback
+  3. search_workbook    - Cross-sheet value/formula/regex search with row/col context
+  4. trace_dependencies - Multi-hop cross-sheet precedent & dependent tracer
+  5. audit_workbook     - Full 25-tab formula, R1C1, broken-link, circular, and hardcode audit
+"""
+
+from __future__ import annotations
+
+import asyncio
+import re
+import threading
+from collections import Counter
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+
+from openpyxl.utils import column_index_from_string, get_column_letter
+
+from controllers.excel.reader import ExcelReaderMixin
+from frontier.dependency_graph import build_dependency_graph, trace_cell_dependencies
+from frontier.snapshot_cache import FrontierSnapshotCache, SheetSnapshot, WorkbookSnapshot
+from utils.config import DEFAULT_CONFIG
+from utils.logger import setup_logger
+from utils.validators import sanitize_for_json
+
+logger = setup_logger(__name__)
+
+_MAX_FRONTIER_REGEX_LEN = 256
+_FRONTIER_SEARCH_TIMEOUT_SEC = 15.0
+_FRONTIER_AUDIT_TIMEOUT_SEC = 30.0
+_NESTED_QUANTIFIER_RE = re.compile(
+    r"\((?:[^()\\]|\\.)*[+*](?:[^()\\]|\\.)*\)\s*(?:[+*]|\{\d+,?\d*\})"
+)
+
+_EXCEL_ERROR_TOKENS = {
+    "#REF!",
+    "#NAME?",
+    "#VALUE!",
+    "#DIV/0!",
+    "#N/A",
+    "#NUM!",
+    "#NULL!",
+}
+
+_TOTAL_COL_KEYWORDS = (
+    "total",
+    "sum",
+    "avg",
+    "average",
+    "cagr",
+    "ytd",
+    "full year",
+    "check",
+)
+
+_CALC_ROW_KEYWORDS = (
+    "total",
+    "subtotal",
+    "sub-total",
+    "margin",
+    "%",
+    "ebitda",
+    "ebit",
+    "net income",
+    "gross profit",
+    "operating income",
+    "check",
+    "cagr",
+    "growth",
+    "sum",
+    "fcf",
+    "free cash flow",
+    "npv",
+    "irr",
+    "wacc",
+    "eps",
+    "ratio",
+    "multiple",
+)
+
+
+def _resolve_target_sheets(
+    snapshot: WorkbookSnapshot, sheet_names: Optional[Sequence[str]]
+) -> Tuple[List[SheetSnapshot], List[str]]:
+    """Match requested sheet_names (exact then case-insensitive) preserving order."""
+    if not sheet_names:
+        return [snapshot.sheets[s] for s in snapshot.sheet_order], []
+
+    exact_map = snapshot.sheets
+    lower_map = {s.strip().lower(): snapshot.sheets[s] for s in snapshot.sheet_order}
+    matched: List[SheetSnapshot] = []
+    missing: List[str] = []
+    seen: set[str] = set()
+    for raw in sheet_names:
+        req = str(raw).strip()
+        if not req:
+            continue
+        hit = exact_map.get(req) or lower_map.get(req.lower())
+        if hit is None:
+            missing.append(req)
+        elif hit.name not in seen:
+            matched.append(hit)
+            seen.add(hit.name)
+    if not matched:
+        raise ValueError(
+            f"None of the requested sheet_names {list(sheet_names)} matched. "
+            f"Available sheets: {snapshot.sheet_order}"
+        )
+    return matched, missing
+
+
+def _parse_row_bounds(
+    row_range: Optional[Union[str, Sequence[int]]], default_max: int
+) -> Tuple[int, int]:
+    if row_range is None:
+        return 1, default_max
+    if isinstance(row_range, (list, tuple)) and len(row_range) == 2:
+        r1, r2 = int(row_range[0]), int(row_range[1])
+        return max(1, min(r1, r2)), max(1, max(r1, r2))
+    txt = str(row_range).strip()
+    if ":" in txt:
+        a, b = txt.split(":", 1)
+        r1, r2 = int(a.strip()), int(b.strip())
+        return max(1, min(r1, r2)), max(1, max(r1, r2))
+    val = int(txt)
+    return max(1, val), max(1, val)
+
+
+def _parse_col_token(tok: str) -> int:
+    t = tok.strip().upper()
+    if t.isdigit():
+        return max(1, int(t))
+    return max(1, column_index_from_string(t))
+
+
+def _parse_col_bounds(
+    col_range: Optional[Union[str, Sequence[Union[int, str]]]], default_max: int
+) -> Tuple[int, int]:
+    if col_range is None:
+        return 1, default_max
+    if isinstance(col_range, (list, tuple)) and len(col_range) == 2:
+        c1 = _parse_col_token(str(col_range[0]))
+        c2 = _parse_col_token(str(col_range[1]))
+        return min(c1, c2), max(c1, c2)
+    txt = str(col_range).strip()
+    if ":" in txt:
+        a, b = txt.split(":", 1)
+        c1, c2 = _parse_col_token(a), _parse_col_token(b)
+        return min(c1, c2), max(c1, c2)
+    c1 = _parse_col_token(txt)
+    return c1, c1
+
+
+def _detect_header_preview(sh: SheetSnapshot, max_items: int = 12) -> Optional[Dict[str, Any]]:
+    """Find the first header-like row (earliest row in 1..12 with >=3 populated cells)."""
+    row_counts: Dict[int, List[Tuple[int, Any]]] = {}
+    for (r, c), val in sh.values.items():
+        if r <= 12 and val is not None and str(val).strip() != "":
+            row_counts.setdefault(r, []).append((c, val))
+    for r in sorted(row_counts):
+        items = sorted(row_counts[r], key=lambda x: x[0])
+        if len(items) >= 3:
+            preview = {get_column_letter(c): v for c, v in items[:max_items]}
+            return {"row": r, "columns": preview, "total_headers": len(items)}
+    if row_counts:
+        first_r = min(row_counts)
+        items = sorted(row_counts[first_r], key=lambda x: x[0])
+        return {
+            "row": first_r,
+            "columns": {get_column_letter(c): v for c, v in items[:max_items]},
+            "total_headers": len(items),
+        }
+    return None
+
+
+def _col_header_label(sh: SheetSnapshot, col: int) -> Optional[str]:
+    for r in range(1, 10):
+        v = sh.values.get((r, col))
+        if isinstance(v, str) and v.strip():
+            return v.strip()[:60]
+        if isinstance(v, (int, float)) and 1990 <= v <= 2100:
+            return str(int(v))
+    return None
+
+
+def _row_label_text(sh: SheetSnapshot, row: int, col: int) -> Optional[str]:
+    for lc in (1, 2, 3):
+        if lc >= col:
+            break
+        v = sh.values.get((row, lc))
+        if isinstance(v, str) and v.strip():
+            return v.strip()[:80]
+    return None
+
+
+class FrontierExcelAnalyzer:
+    """Isolated Frontier Mode analyzer backed by FrontierSnapshotCache."""
+
+    def __init__(self, excel_controller: Any, applescript_bridge: Any) -> None:
+        self.excel = excel_controller
+        self.applescript = applescript_bridge
+        self.cache = FrontierSnapshotCache(max_entries=3)
+
+    async def map_workbook(
+        self,
+        file_path: Optional[str] = None,
+        workbook_id: Optional[str] = None,
+        include_dependency_graph: bool = True,
+    ) -> Dict[str, Any]:
+        """Return a compact 1-call TOC and cross-sheet dependency graph for all sheets."""
+        snap, cache_hit = await self.cache.get_snapshot(
+            self.excel, file_path=file_path, workbook_id=workbook_id
+        )
+        graph = build_dependency_graph(snap) if include_dependency_graph else None
+
+        sheets_summary: List[Dict[str, Any]] = []
+        total_formulas = 0
+        total_uncached = 0
+
+        for sname in snap.sheet_order:
+            sh = snap.sheets[sname]
+            fml_cnt = len(sh.formulas)
+            unc_cnt = len(sh.uncached_formulas)
+            total_formulas += fml_cnt
+            total_uncached += unc_cnt
+            item: Dict[str, Any] = {
+                "sheet_name": sh.name,
+                "rows": sh.max_row,
+                "cols": sh.max_col,
+                "used_range": (
+                    f"A1:{get_column_letter(max(sh.max_col, 1))}{max(sh.max_row, 1)}"
+                    if sh.max_row > 0 and sh.max_col > 0
+                    else "empty"
+                ),
+                "non_empty_cells": len(set(sh.values.keys()) | set(sh.formulas.keys())),
+                "formula_count": fml_cnt,
+            }
+            if sh.hidden:
+                item["hidden"] = True
+            if unc_cnt:
+                item["uncached_formula_count"] = unc_cnt
+            if sh.tables:
+                item["tables"] = sh.tables
+            hdr = _detect_header_preview(sh)
+            if hdr:
+                item["header_preview"] = hdr
+            if graph is not None and sname in graph.sheet_edges:
+                item["references_sheets"] = graph.sheet_edges[sname]
+            sheets_summary.append(item)
+
+        out: Dict[str, Any] = {
+            "status": "success",
+            "mode": "frontier",
+            "engine": snap.engine,
+            "cache_hit": cache_hit,
+            "sheet_count": len(snap.sheet_order),
+            "total_formulas": total_formulas,
+            "total_uncached_formulas": total_uncached,
+            "sheets": sheets_summary,
+        }
+        if snap.file_path:
+            out["file_path"] = snap.file_path
+        if snap.workbook_id:
+            out["workbook_id"] = snap.workbook_id
+        if snap.external_links_count:
+            out["external_links_count"] = snap.external_links_count
+        if graph is not None:
+            out["sheet_dependency_graph"] = graph.sheet_edges
+            if graph.broken_sheet_refs:
+                out["broken_sheet_ref_count"] = len(graph.broken_sheet_refs)
+        if total_uncached > 0:
+            out["uncached_warning"] = (
+                f"{total_uncached} formula cells have no cached value on disk. "
+                "Pass live_fallback=true to excel_frontier_read_sheets to evaluate them via Microsoft Excel."
+            )
+        return sanitize_for_json(out)
+
+    async def read_sheets(
+        self,
+        sheet_names: List[str],
+        file_path: Optional[str] = None,
+        workbook_id: Optional[str] = None,
+        max_rows: int = 160,
+        max_cols: int = 60,
+        row_range: Optional[Union[str, Sequence[int]]] = None,
+        col_range: Optional[Union[str, Sequence[Union[int, str]]]] = None,
+        include_formulas: bool = True,
+        include_number_formats: bool = False,
+        live_fallback: bool = False,
+    ) -> Dict[str, Any]:
+        """Read 1 to 5 sheets up to 160x60 as coordinate-keyed sparse rows + sparse formula maps."""
+        if not sheet_names:
+            raise ValueError(
+                "Provide sheet_names (1 to 5 tabs) to excel_frontier_read_sheets. "
+                "Call excel_frontier_map first to inspect all tab names."
+            )
+        snap, cache_hit = await self.cache.get_snapshot(
+            self.excel, file_path=file_path, workbook_id=workbook_id
+        )
+        targets, missing = _resolve_target_sheets(snap, sheet_names)
+
+        eff_max_rows = max(1, min(int(max_rows), 500))
+        eff_max_cols = max(1, min(int(max_cols), 120))
+        r_min, r_max_req = _parse_row_bounds(row_range, eff_max_rows)
+        c_min, c_max_req = _parse_col_bounds(col_range, eff_max_cols)
+
+        sheets_out: List[Dict[str, Any]] = []
+        live_ranges_needed: List[Dict[str, Any]] = []
+        sheet_bounds_map: Dict[str, Tuple[int, int, int, int]] = {}
+
+        for sh in targets:
+            r_end = min(sh.max_row, r_max_req, r_min + eff_max_rows - 1) if sh.max_row > 0 else 0
+            c_end = min(sh.max_col, c_max_req, c_min + eff_max_cols - 1) if sh.max_col > 0 else 0
+            truncated_rows = sh.max_row > r_end
+            truncated_cols = sh.max_col > c_end
+
+            sparse_rows: Dict[str, Dict[str, Any]] = {}
+            sparse_formulas: Dict[str, str] = {}
+            sparse_nfmts: Dict[str, str] = {}
+            uncached_in_window: List[str] = []
+
+            all_coords = sorted(set(sh.values.keys()) | set(sh.formulas.keys()))
+            for r, c in all_coords:
+                if r < r_min or r > r_end or c < c_min or c > c_end:
+                    continue
+                col_let = get_column_letter(c)
+                coord = f"{col_let}{r}"
+                if (r, c) in sh.values:
+                    sparse_rows.setdefault(str(r), {})[col_let] = sh.values[(r, c)]
+                elif (r, c) in sh.formulas:
+                    uncached_in_window.append(coord)
+                if include_formulas and (r, c) in sh.formulas:
+                    sparse_formulas[coord] = sh.formulas[(r, c)]
+                if include_number_formats and (r, c) in sh.number_formats:
+                    sparse_nfmts[coord] = sh.number_formats[(r, c)]
+
+            sheet_entry: Dict[str, Any] = {
+                "sheet_name": sh.name,
+                "total_rows": sh.max_row,
+                "total_cols": sh.max_col,
+                "window": (
+                    f"{get_column_letter(c_min)}{r_min}:{get_column_letter(max(c_end, c_min))}{max(r_end, r_min)}"
+                    if r_end > 0 and c_end > 0
+                    else "empty"
+                ),
+                "rows": sparse_rows,
+            }
+            if sh.hidden:
+                sheet_entry["hidden"] = True
+            if truncated_rows or truncated_cols:
+                sheet_entry["truncated"] = {
+                    "rows": truncated_rows,
+                    "cols": truncated_cols,
+                }
+            if include_formulas and sparse_formulas:
+                sheet_entry["formulas"] = sparse_formulas
+            if include_number_formats and sparse_nfmts:
+                sheet_entry["number_formats"] = sparse_nfmts
+            if uncached_in_window:
+                sheet_entry["uncached_formula_count"] = len(uncached_in_window)
+                sheet_entry["uncached_sample"] = uncached_in_window[:10]
+                if live_fallback and r_end > 0 and c_end > 0:
+                    live_ranges_needed.append(
+                        {
+                            "sheet_name": sh.name,
+                            "range_ref": f"{get_column_letter(c_min)}{r_min}:{get_column_letter(c_end)}{r_end}",
+                        }
+                    )
+                    sheet_bounds_map[sh.name] = (r_min, r_end, c_min, c_end)
+            sheets_out.append(sheet_entry)
+
+        out: Dict[str, Any] = {
+            "status": "success",
+            "mode": "frontier",
+            "engine": snap.engine,
+            "cache_hit": cache_hit,
+            "sheets_read": len(sheets_out),
+            "sheets": sheets_out,
+        }
+        if snap.file_path:
+            out["file_path"] = snap.file_path
+        if missing:
+            out["missing_sheets"] = missing
+
+        # Opt-in read-only live Excel fallback when uncached formulas exist
+        if live_fallback and live_ranges_needed and snap.file_path:
+            if not DEFAULT_CONFIG.get("enable_applescript", True):
+                out["live_fallback_warning"] = (
+                    "AppleScript is disabled (M365_MCP_ENABLE_APPLESCRIPT=false); returning disk snapshot."
+                )
+            else:
+                await self._apply_live_read_only_fallback(
+                    out, snap.file_path, live_ranges_needed, sheet_bounds_map, sheets_out
+                )
+
+        return sanitize_for_json(out)
+
+    async def _apply_live_read_only_fallback(
+        self,
+        out: Dict[str, Any],
+        file_path: str,
+        live_ranges: List[Dict[str, Any]],
+        bounds_map: Dict[str, Tuple[int, int, int, int]],
+        sheets_out: List[Dict[str, Any]],
+    ) -> None:
+        """Evaluate uncached formulas via read-only live Excel without touching disk."""
+        opened_by_us = False
+        wb_name: Optional[str] = None
+        try:
+            open_info = await self.applescript.find_open_excel_workbook_by_path(file_path)
+            if open_info is not None:
+                wb_name = open_info.get("name")
+            else:
+                open_res = await self.applescript.open_excel_file(
+                    file_path, read_only=True, activate=False
+                )
+                wb_name = open_res.get("workbook_name")
+                opened_by_us = True
+
+            batch_res = await self.applescript.batch_read_live_excel_ranges(
+                ranges=live_ranges,
+                workbook_name=wb_name,
+                include_formulas=False,
+                include_display_values=False,
+            )
+            by_sheet = {entry["sheet_name"]: entry for entry in sheets_out}
+            for item in batch_res.get("results", []):
+                sname = item.get("sheet_name")
+                if sname not in by_sheet or sname not in bounds_map:
+                    continue
+                r_min, _, c_min, _ = bounds_map[sname]
+                target_entry = by_sheet[sname]
+                rows_dict = target_entry["rows"]
+                for r_off, row_vals in enumerate(item.get("values") or []):
+                    r_num = r_min + r_off
+                    for c_off, val in enumerate(row_vals):
+                        if val is None or val == "":
+                            continue
+                        col_let = get_column_letter(c_min + c_off)
+                        rows_dict.setdefault(str(r_num), {})[col_let] = val
+                target_entry["live_evaluated"] = True
+                target_entry.pop("uncached_formula_count", None)
+                target_entry.pop("uncached_sample", None)
+            out["live_fallback_used"] = True
+        except TimeoutError as exc:
+            out["awaiting_user_action"] = True
+            out["live_fallback_error"] = str(exc)
+            out["hint"] = (
+                "HARD STOP IMMEDIATELY: Microsoft Excel timed out during read-only live fallback "
+                "(likely waiting on a macOS 'Grant Access' or modal dialog). Do NOT retry blindly or "
+                "invent uncached numbers; ask the user to approve/dismiss the Excel dialog and reply 'continue'."
+            )
+        except Exception as exc:
+            out["live_fallback_warning"] = f"Live Excel fallback unavailable: {exc}"
+        finally:
+            if opened_by_us and wb_name:
+                try:
+                    await self.applescript.close_excel_workbook(
+                        workbook_name=wb_name, save_changes="no"
+                    )
+                except Exception as exc:
+                    logger.debug(f"Frontier cleanup close_excel_workbook skipped for '{wb_name}': {exc}")
+
+    async def search_workbook(
+        self,
+        query: str,
+        file_path: Optional[str] = None,
+        workbook_id: Optional[str] = None,
+        scope: str = "both",
+        sheet_names: Optional[List[str]] = None,
+        regex: bool = False,
+        max_hits: int = 100,
+    ) -> Dict[str, Any]:
+        """Search values and/or formulas across all or selected tabs with row/column context."""
+        if not query or not str(query).strip():
+            raise ValueError("Provide a non-empty query string for excel_frontier_search.")
+        scope_norm = (scope or "both").strip().lower()
+        if scope_norm not in ("both", "values", "formulas"):
+            raise ValueError("scope must be 'both', 'values', or 'formulas'.")
+
+        snap, cache_hit = await self.cache.get_snapshot(
+            self.excel, file_path=file_path, workbook_id=workbook_id
+        )
+        targets, missing = _resolve_target_sheets(snap, sheet_names)
+        cap = max(1, min(int(max_hits), 500))
+
+        pattern: Optional[re.Pattern[str]] = None
+        if regex:
+            if len(query) > _MAX_FRONTIER_REGEX_LEN:
+                raise ValueError(
+                    f"Regex query exceeds {_MAX_FRONTIER_REGEX_LEN} characters; simplify the pattern or pass regex=False."
+                )
+            if _NESTED_QUANTIFIER_RE.search(query):
+                raise ValueError(
+                    "Unsafe nested-quantifier regex rejected to prevent catastrophic backtracking; simplify the pattern or pass regex=False."
+                )
+            try:
+                pattern = re.compile(query, re.IGNORECASE)
+            except re.error as exc:
+                raise ValueError(f"Invalid regular expression '{query}': {exc}") from exc
+
+        q_low = query.lower()
+        abort_event = threading.Event()
+
+        def _matches(text: str) -> bool:
+            if pattern is not None:
+                return bool(pattern.search(text[:4096]))
+            return q_low in text.lower()
+
+        def _scan_search() -> Tuple[List[Dict[str, Any]], int]:
+            local_hits: List[Dict[str, Any]] = []
+            local_total = 0
+            for sh in targets:
+                if abort_event.is_set():
+                    break
+                all_coords = sorted(set(sh.values.keys()) | set(sh.formulas.keys()))
+                for r, c in all_coords:
+                    if abort_event.is_set():
+                        break
+                    val = sh.values.get((r, c))
+                    fml = sh.formulas.get((r, c))
+                    matched = False
+                    if scope_norm in ("both", "values") and val is not None:
+                        if _matches(str(val)):
+                            matched = True
+                    if not matched and scope_norm in ("both", "formulas") and fml is not None:
+                        if _matches(fml):
+                            matched = True
+                    if matched:
+                        local_total += 1
+                        if len(local_hits) < cap:
+                            item: Dict[str, Any] = {
+                                "sheet": sh.name,
+                                "cell": f"{get_column_letter(c)}{r}",
+                            }
+                            rlbl = _row_label_text(sh, r, c)
+                            if rlbl:
+                                item["row_label"] = rlbl
+                            chdr = _col_header_label(sh, c)
+                            if chdr:
+                                item["col_header"] = chdr
+                            if val is not None:
+                                item["value"] = val
+                            if fml is not None:
+                                item["formula"] = fml
+                            local_hits.append(item)
+            return local_hits, local_total
+
+        try:
+            hits, total_matches = await asyncio.wait_for(
+                asyncio.to_thread(_scan_search),
+                timeout=_FRONTIER_SEARCH_TIMEOUT_SEC,
+            )
+        except asyncio.TimeoutError as exc:
+            abort_event.set()
+            raise ValueError(
+                f"Frontier search timed out after {_FRONTIER_SEARCH_TIMEOUT_SEC:g}s; narrow sheet_names or use a literal query (regex=False)."
+            ) from exc
+        finally:
+            abort_event.set()
+
+        out: Dict[str, Any] = {
+            "status": "success",
+            "mode": "frontier",
+            "cache_hit": cache_hit,
+            "query": query,
+            "scope": scope_norm,
+            "total_matches": total_matches,
+            "returned_hits": len(hits),
+            "hits": hits,
+        }
+        if total_matches > len(hits):
+            out["truncated"] = True
+        if missing:
+            out["missing_sheets"] = missing
+        return sanitize_for_json(out)
+
+    async def trace_dependencies(
+        self,
+        sheet_name: str,
+        cell: str,
+        file_path: Optional[str] = None,
+        workbook_id: Optional[str] = None,
+        direction: str = "both",
+        max_depth: int = 3,
+        max_nodes: int = 150,
+    ) -> Dict[str, Any]:
+        """Trace multi-hop cross-sheet precedents and/or dependents for a cell."""
+        snap, cache_hit = await self.cache.get_snapshot(
+            self.excel, file_path=file_path, workbook_id=workbook_id
+        )
+        res = trace_cell_dependencies(
+            snapshot=snap,
+            sheet_name=sheet_name,
+            cell=cell,
+            direction=direction,
+            max_depth=max_depth,
+            max_nodes=max_nodes,
+        )
+        res["mode"] = "frontier"
+        res["cache_hit"] = cache_hit
+        return sanitize_for_json(res)
+
+    async def audit_workbook(
+        self,
+        file_path: Optional[str] = None,
+        workbook_id: Optional[str] = None,
+        sheet_names: Optional[List[str]] = None,
+        include_r1c1_inconsistencies: bool = True,
+        include_hardcode_checks: bool = True,
+        max_findings_per_category: int = 100,
+    ) -> Dict[str, Any]:
+        """Full 25-tab institutional audit in one pass over the cached snapshot."""
+        snap, cache_hit = await self.cache.get_snapshot(
+            self.excel, file_path=file_path, workbook_id=workbook_id
+        )
+        targets, missing = _resolve_target_sheets(snap, sheet_names)
+        target_names = {sh.name for sh in targets}
+        cap = max(10, min(int(max_findings_per_category), 500))
+        abort_event = threading.Event()
+
+        def _run_audit_sync() -> Dict[str, Any]:
+            graph = build_dependency_graph(snap)
+            error_cells: List[Dict[str, Any]] = []
+            r1c1_inconsistencies: List[Dict[str, Any]] = []
+            suspicious_literals: List[Dict[str, Any]] = []
+            uncached_by_sheet: Dict[str, int] = {}
+            total_formulas = 0
+
+            for sh in targets:
+                if abort_event.is_set():
+                    break
+                total_formulas += len(sh.formulas)
+                if sh.uncached_formulas:
+                    uncached_by_sheet[sh.name] = len(sh.uncached_formulas)
+
+                # 1. Excel error tokens
+                for (r, c), val in sh.values.items():
+                    if isinstance(val, str) and val.strip().upper() in _EXCEL_ERROR_TOKENS:
+                        error_cells.append(
+                            {
+                                "sheet": sh.name,
+                                "cell": f"{get_column_letter(c)}{r}",
+                                "error": val.strip().upper(),
+                                "formula": sh.formulas.get((r, c)),
+                            }
+                        )
+
+                # Group formulas and numeric literals by row for R1C1 & hardcode checks
+                row_formulas: Dict[int, List[Tuple[int, str, str]]] = {}
+                row_numerics: Dict[int, List[Tuple[int, Any]]] = {}
+                for (r, c), fml in sh.formulas.items():
+                    sig = ExcelReaderMixin._formula_to_r1c1_signature(fml, r, c)
+                    row_formulas.setdefault(r, []).append((c, fml, sig))
+                for (r, c), val in sh.values.items():
+                    if (r, c) not in sh.formulas and isinstance(val, (int, float)) and not isinstance(val, bool):
+                        row_numerics.setdefault(r, []).append((c, val))
+
+                # 2. R1C1 horizontal formula consistency checks across wide schedules
+                if include_r1c1_inconsistencies:
+                    for r, entries in sorted(row_formulas.items()):
+                        if len(entries) < 3:
+                            continue
+                        # Exclude summary/total columns from breaking horizontal R1C1 consistency
+                        filtered: List[Tuple[int, str, str]] = []
+                        for c, fml, sig in entries:
+                            chdr = (_col_header_label(sh, c) or "").lower()
+                            if any(kw in chdr for kw in _TOTAL_COL_KEYWORDS):
+                                continue
+                            filtered.append((c, fml, sig))
+                        if len(filtered) < 3:
+                            continue
+                        sig_counts = Counter(sig for _, _, sig in filtered)
+                        dominant_sig, dom_cnt = sig_counts.most_common(1)[0]
+                        if dom_cnt < 2 or dom_cnt == len(filtered):
+                            continue
+                        for c, fml, sig in filtered:
+                            if sig != dominant_sig:
+                                r1c1_inconsistencies.append(
+                                    {
+                                        "sheet": sh.name,
+                                        "cell": f"{get_column_letter(c)}{r}",
+                                        "row_label": _row_label_text(sh, r, c),
+                                        "formula": fml,
+                                        "signature": sig,
+                                        "dominant_signature": dominant_sig,
+                                    }
+                                )
+
+                # 3. Suspicious hardcoded numeric literals inside formula rows or calc-labeled rows
+                if include_hardcode_checks:
+                    for r, num_entries in sorted(row_numerics.items()):
+                        fml_in_row = len(row_formulas.get(r, []))
+                        rlbl = (_row_label_text(sh, r, max(c for c, _ in num_entries)) or "").lower()
+                        is_calc_row = any(kw in rlbl for kw in _CALC_ROW_KEYWORDS)
+                        if fml_in_row >= 2 or (is_calc_row and fml_in_row >= 1):
+                            for c, val in num_entries:
+                                # Ignore year headers (e.g., 2024..2035) in top header rows
+                                if r <= 8 and 1990 <= val <= 2100:
+                                    continue
+                                suspicious_literals.append(
+                                    {
+                                        "sheet": sh.name,
+                                        "cell": f"{get_column_letter(c)}{r}",
+                                        "row_label": _row_label_text(sh, r, c),
+                                        "value": val,
+                                        "reason": (
+                                            f"Hardcoded numeric literal in row with {fml_in_row} formulas"
+                                        ),
+                                    }
+                                )
+
+            broken_refs = [
+                b for b in graph.broken_sheet_refs if b["sheet"] in target_names
+            ]
+            self_circ = [
+                c for c in graph.self_circular_cells if c["sheet"] in target_names
+            ]
+
+            total_issues = (
+                len(error_cells)
+                + len(broken_refs)
+                + len(self_circ)
+                + len(r1c1_inconsistencies)
+                + len(suspicious_literals)
+            )
+            res_out: Dict[str, Any] = {
+                "status": "success",
+                "mode": "frontier",
+                "engine": snap.engine,
+                "cache_hit": cache_hit,
+                "sheets_audited": len(targets),
+                "total_formulas": total_formulas,
+                "clean": total_issues == 0,
+                "summary": {
+                    "error_cells": len(error_cells),
+                    "broken_sheet_refs": len(broken_refs),
+                    "self_circular_refs": len(self_circ),
+                    "r1c1_inconsistencies": len(r1c1_inconsistencies),
+                    "suspicious_literals": len(suspicious_literals),
+                    "external_links": snap.external_links_count,
+                    "uncached_formulas": sum(uncached_by_sheet.values()),
+                },
+                "error_cells": error_cells[:cap],
+                "broken_sheet_refs": broken_refs[:cap],
+                "self_circular_refs": self_circ[:cap],
+                "r1c1_inconsistencies": r1c1_inconsistencies[:cap],
+                "suspicious_literals": suspicious_literals[:cap],
+            }
+            if uncached_by_sheet:
+                res_out["uncached_by_sheet"] = uncached_by_sheet
+            if missing:
+                res_out["missing_sheets"] = missing
+            if any(
+                len(lst) > cap
+                for lst in (
+                    error_cells,
+                    broken_refs,
+                    self_circ,
+                    r1c1_inconsistencies,
+                    suspicious_literals,
+                )
+            ):
+                res_out["truncated"] = True
+            return res_out
+
+        try:
+            out = await asyncio.wait_for(
+                asyncio.to_thread(_run_audit_sync),
+                timeout=_FRONTIER_AUDIT_TIMEOUT_SEC,
+            )
+        except asyncio.TimeoutError as exc:
+            abort_event.set()
+            raise ValueError(
+                f"Frontier audit timed out after {_FRONTIER_AUDIT_TIMEOUT_SEC:g}s; pass sheet_names to audit subsets."
+            ) from exc
+        finally:
+            abort_event.set()
+        return sanitize_for_json(out)

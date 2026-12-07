@@ -1,16 +1,16 @@
 # Security Policy — Microsoft 365 for Mac MCP (`m365-mac-mcp`)
 
-**Author & Maintainer:** Sterling Jimenez, Ph.D. (stejimenez@gmail.com)
+**Author & Maintainer:** Sterling Jimenez, Ph.D. (development@sterlingjimenez.com)
 
 ## Reporting Security Vulnerabilities
 
-If you discover a security vulnerability, please email **Sterling Jimenez, Ph.D.** directly at `stejimenez@gmail.com`.
+If you discover a security vulnerability, please email **Sterling Jimenez, Ph.D.** directly at `development@sterlingjimenez.com`.
 
 **Please do not report security vulnerabilities through public GitHub issues.**
 
 ## Supported Versions
 
-Security updates are maintained for the current `2.x` release line.
+Security updates are maintained for the current `3.x` release line.
 
 ## Security Architecture & Mitigations
 
@@ -27,6 +27,7 @@ This MCP server interacts with local files and macOS Microsoft Office applicatio
 - **Atomic File Writes & Dirty-Save Protection:** All `.xlsx`, `.docx`, and `.pptx` writes commit atomically via `os.replace()` (preventing truncated/corrupt files on mid-save failure). In `M365_MCP_LIVE_SYNC=auto`, `save_workbook` refuses to overwrite unsaved manual edits in Excel, and both `excel_live_save` and `word_live_save` refuse to clobber unsaved in-memory edits (`UnsavedInMemoryEditsError`).
 - **Away-From-Keyboard (AFK) Hard-Stop Guards & macOS Sandbox Hygiene:** Unnamed temporary `/tmp` files are never auto-opened in live Word/Excel; LaunchServices auto-open is scoped strictly to the trusted Project Working Folder; and modal/Grant Access timeouts, Automation `-1743` denials, OS Files & Folders `PermissionError`s, write-fence blocks, unsaved manual edits, and Formula Guard blocks all emit `awaiting_user_action: true` with an explicit `HARD STOP`.
 - **Focus-Safe Background Multitasking (`M365_MCP_BACKGROUND_MODE`):** Defaults to `no_focus` (`open -g -j`, ignores LLM `activate=True`, minimizes newly opened MCP Office windows, and restores any previously active user workbook/document inside Excel/Word) so live MCP calls never steal OS focus or capture accidental user keystrokes while multitasking (`strict` hides MCP windows; `off` restores legacy focus behavior).
+- **Authenticated HTTP Transports & Frontier Read-Only Isolation:** Optional `streamable-http` and `sse` transports bind to `127.0.0.1` by default, enforce DNS-rebinding `Host`/`Origin` allowlists, and require constant-time `Authorization: Bearer <token>` (`M365_MCP_AUTH_TOKEN`) on any non-loopback interface. Frontier Mode (`src/frontier/`) bounds regex complexity against ReDoS and enforces read-only live fallback (`read_only=True`).
 
 ## Deployment Notes
 
