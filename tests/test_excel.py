@@ -153,3 +153,86 @@ async def test_key_value_and_dropdown_rows_never_misclassified_as_navy_header():
         assert assump_ws["B2"].font.color.rgb.endswith("0000FF")
     finally:
         await excel.close_workbook(wid)
+
+
+@pytest.mark.asyncio
+async def test_parenthetical_pct_labels_and_fragile_column_linter(tmp_path):
+    """Regression lock: '(WACC)' and '(% of Revenue)' format as 0.0% (never $0), '(Gordon Growth)' stays currency, and COLUMN()-offset triggers a non-blocking warning."""
+    excel = ExcelController()
+    create_res = await excel.create_workbook(
+        title="Mexico CapEx Regression",
+        sheet_names=["Executive Summary", "Assumptions", "Project Cash Flows"],
+        header_metadata={
+            "entity": "Mexico Manufacturing Line Expansion",
+            "period": "Y0-Y6",
+            "currency": "USD",
+            "magnitude": "auto",
+        },
+    )
+    wid = create_res["workbook_id"]
+    try:
+        await excel.batch_write_ranges(
+            workbook_id=wid,
+            operations=[
+                {
+                    "sheet_name": "Assumptions",
+                    "range": "A6:B15",
+                    "data": [
+                        ["Parameter", "Value"],
+                        ["Project Useful Life (Years)", 6],
+                        ["Initial Capital Expenditure (Year 0)", 25000000],
+                        ["Year 1 Revenue", 10000000],
+                        ["Annual Revenue Growth Rate", 0.12],
+                        ["EBITDA Margin", 0.38],
+                        ["Corporate Tax Rate", 0.25],
+                        ["Weighted Average Cost of Capital (WACC)", 0.105],
+                        ["Net Working Capital (% of Revenue)", 0.08],
+                        ["Enterprise Value (Gordon Growth)", 42000000],
+                    ],
+                },
+                {
+                    "sheet_name": "Executive Summary",
+                    "range": "A6:B9",
+                    "data": [
+                        ["Metric", "Value"],
+                        ["Net Present Value (NPV)", -3225000],
+                        ["Equity Value (Exit Multiple)", 35000000],
+                        ["Investment Decision", '=IF(B7>0,"Go","No-Go")'],
+                    ],
+                },
+                {
+                    "sheet_name": "Project Cash Flows",
+                    "range": "A6:D8",
+                    "data": [
+                        ["Line Item", 0, 1, 2],
+                        ["Depreciation", 0, "=IF(C$6<=Assumptions!$B$7,Assumptions!$B$8/Assumptions!$B$7,0)", "=IF(D$6<=Assumptions!$B$7,Assumptions!$B$8/Assumptions!$B$7,0)"],
+                        ["Legacy Fragile Factor", 1, "=1/(1+Assumptions!$B$13)^(COLUMN()-2)", "=1/(1+Assumptions!$B$13)^(COLUMN()-2)"],
+                    ],
+                },
+            ],
+        )
+        await excel.batch_format_workbook(
+            workbook_id=wid,
+            operations=[{"auto_color_financial_model": True, "auto_fit_columns": True, "freeze_panes": "auto"}],
+        )
+        wb_obj = excel.active_workbooks[wid]["workbook_object"]
+        assump_ws = wb_obj["Assumptions"]
+        exec_ws = wb_obj["Executive Summary"]
+
+        assert assump_ws["B13"].number_format == "0.0%"
+        assert assump_ws["B14"].number_format == "0.0%"
+        assert "$" in assump_ws["B15"].number_format and "%" not in assump_ws["B15"].number_format
+        assert "$" in exec_ws["B8"].number_format and "x" not in exec_ws["B8"].number_format
+        assert exec_ws["B9"].number_format == "General"
+
+        out_file = tmp_path / "CapEx_Regression.xlsx"
+        save_res = await excel.save_workbook(workbook_id=wid, file_path=str(out_file))
+        assert save_res["status"] == "success"
+        assert any("COLUMN()-offset" in w for w in save_res.get("sanity_warnings", []))
+
+        audit_res = await excel.audit_workbook_formulas(workbook_id=wid)
+        assert audit_res["status"] == "success"
+        assert audit_res["clean"] is True
+        assert any("COLUMN()-offset" in w for w in audit_res.get("warnings", []))
+    finally:
+        await excel.close_workbook(wid)

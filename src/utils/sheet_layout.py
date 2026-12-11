@@ -58,9 +58,12 @@ PER_UNIT_KEYWORDS: Tuple[str, ...] = (
 
 PCT_KEYWORDS: Tuple[str, ...] = (
     "%", "margin", "rate", "growth", "wacc", "irr", "mirr", "cagr",
-    "yield", "scale", "discount rate", "tax rate", "cost of equity",
-    "cost of debt", "erp", "risk premium", "risk-free", "tasa",
-    "crecimiento", "margen", "taux", "croissance", "marge",
+    "yield", "scale", "discount rate", "tax rate", "cost of capital",
+    "cost of equity", "cost of debt", "hurdle", "roic", "roe", "roa",
+    "etr", "apr", "apy", "payout", "utilization", "occupancy",
+    "retention", "churn", "attrition", "inflation", "erp",
+    "risk premium", "risk-free", "tasa", "crecimiento", "margen",
+    "taux", "croissance", "marge",
 )
 
 _PCT_WORD_RE = re.compile(
@@ -68,15 +71,36 @@ _PCT_WORD_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Parentheticals that explicitly denote a percentage unit ('(%)', '(% of Revenue)', '(in %)', '(pct...)')
+# or define a standalone rate acronym ('(WACC)', '(IRR)', '(MIRR)', '(CAGR)', '(ROIC)', '(ROE)', '(ROA)'),
+# without matching monetary method qualifiers like '(Gordon Growth)' or '(at 10.5% WACC)'.
+_PAREN_PCT_UNIT_RE = re.compile(
+    r"\(\s*(?:(?:in\s+)?%(?:\s|\)|$)|(?:pct|percent|percentage)\b|(?:wacc|irr|mirr|cagr|roic|roe|roa|etr|apr|apy)\s*\))",
+    re.IGNORECASE,
+)
+
+FRAGILE_COLUMN_OFFSET_RE = re.compile(
+    r"\bCOLUMN\s*\(\s*\)\s*[-+]\s*\d+(?:\.\d+)?",
+    re.IGNORECASE,
+)
+
 
 def is_pct_label(label: str) -> bool:
-    """Return True if a row label denotes a percentage/rate (word-bounded so 'erp' never matches 'Enterprise')."""
+    """Return True if a row label denotes a percentage/rate (preserving '(WACC)' and '(% of Revenue)' while ignoring '(Gordon Growth)')."""
     if not label:
         return False
-    core = re.sub(r"\([^)]*\)", "", str(label)).strip() or str(label)
+    raw = str(label).strip()
+    if _PAREN_PCT_UNIT_RE.search(raw):
+        return True
+    core = re.sub(r"\([^)]*\)", "", raw).strip() or raw
     if "%" in core:
         return True
     return bool(_PCT_WORD_RE.search(core))
+
+TEXT_STATUS_KEYWORDS: Tuple[str, ...] = (
+    "investment decision", "decision", "recommendation", "verdict",
+    "go/no-go", "go / no-go", "approval status",
+)
 
 MULT_KEYWORDS: Tuple[str, ...] = (
     "multiple", "profitability index", "index", "ev/", "p/e", "moic", "tvpi", "dpi",

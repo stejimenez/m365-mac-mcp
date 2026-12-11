@@ -57,8 +57,8 @@ Recommended MCP environment variables *(all optional — if omitted or left blan
 | **4. Model Auditor** | `2.3.1C` | `EXCEL,COMPACT` | `IAS 1`/`7`, `IFRS 16`/`ASC 842`, R1C1 wrong-period logic & SOX 404 read-only review | [`model-auditor/SKILL.md`](model-auditor/SKILL.md) |
 | **5. Live What-If Runner** | `2.3.1C` | `EXCEL,COMPACT` | Live Excel recalc, Balance Check identity, SOX revert trail | [`live-what-if-runner/SKILL.md`](live-what-if-runner/SKILL.md) |
 | **6. 3-Statement Projector** | `2.3.1D` | `EXCEL,COMPACT` | `IAS 7`/`ASC 230`, `IAS 12`/`ASC 740`, `IAS 16`/`ASC 360` + Fresh-Chat Handoff | [`three-statement-projector/SKILL.md`](three-statement-projector/SKILL.md) |
-| **7. CapEx Project Analyzer** | `2.3.1J` | `EXCEL,COMPACT` | `IAS 16`/`ASC 360` capitalization, after-tax salvage, Year-0 NPV rule | [`capex-project-analyzer/SKILL.md`](capex-project-analyzer/SKILL.md) |
-| **8. DCF & Valuation Template** | `2.3.1F` | `EXCEL,COMPACT` | `IFRS 16`/`ASC 842` EV Bridge parity, CAPM WACC, Dual TV | [`dcf-investment-template-builder/SKILL.md`](dcf-investment-template-builder/SKILL.md) |
+| **7. CapEx Project Analyzer** | `2.3.1K` | `EXCEL,COMPACT` | `IAS 16`/`ASC 360` capitalization, after-tax salvage, Year-0 NPV rule | [`capex-project-analyzer/SKILL.md`](capex-project-analyzer/SKILL.md) |
+| **8. DCF & Valuation Template** | `2.3.1G` | `EXCEL,COMPACT` | `IFRS 16`/`ASC 842` EV Bridge parity, CAPM WACC, Dual TV | [`dcf-investment-template-builder/SKILL.md`](dcf-investment-template-builder/SKILL.md) |
 | **9. Boardroom Brief Generator** | `2.3.1C` | `EXCEL,WORD` or `FULL` | IFRS/GAAP disclosure labeling, SOX live-cell traceability | [`boardroom-brief-generator/SKILL.md`](boardroom-brief-generator/SKILL.md) |
 
 ---

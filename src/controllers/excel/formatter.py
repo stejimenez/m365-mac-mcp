@@ -16,6 +16,7 @@ from utils.sheet_layout import (
     MULT_KEYWORDS,
     PAYBACK_KEYWORDS,
     PCT_KEYWORDS,
+    TEXT_STATUS_KEYWORDS,
     analyze_worksheet_layout,
     build_magnitude_spec,
     collect_data_validation_cells,
@@ -1053,9 +1054,9 @@ class ExcelFormatterMixin:
                 row_label_raw = str(ws.cell(row=r, column=blk.label_col).value or "").strip()
                 row_label = row_label_raw.lower()
                 # Strip parenthetical method qualifiers (e.g. 'Enterprise Value (Gordon Growth)', 'Equity Value (Exit Multiple)')
-                # so '(Gordon Growth)' / '(Exit Multiple)' never override currency or per-share formatting.
+                # for multiple/per-unit checks, while passing raw label to is_pct_label so '(WACC)' and '(% of Revenue)' are preserved.
                 row_label_core = re.sub(r"\([^)]*\)", "", row_label).strip() or row_label
-                is_pct_row = is_pct_label(row_label_core)
+                is_pct_row = is_pct_label(row_label_raw)
                 is_grand_total = r in blk.total_rows
                 is_subtotal = r in blk.subtotal_rows
 
@@ -1072,6 +1073,8 @@ class ExcelFormatterMixin:
                     row_num_fmt = "0.00"
                 elif any(kw in row_label_core for kw in INT_COUNT_KEYWORDS):
                     row_num_fmt = "#,##0"
+                elif any(kw in row_label_core for kw in TEXT_STATUS_KEYWORDS):
+                    row_num_fmt = None
                 else:
                     row_num_fmt = blk_currency_fmt
 

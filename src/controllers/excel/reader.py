@@ -665,6 +665,7 @@ class ExcelReaderMixin:
                 )
 
                 row_inconsistencies: List[Dict[str, Any]] = []
+                fragile_column_warnings: List[str] = []
                 total_col_keywords = ("total", "sum", "avg", "average", "cagr", "ytd", "full year", "check")
 
                 for ws in wb.worksheets:
@@ -773,6 +774,10 @@ class ExcelReaderMixin:
                                         "cached_value": cached_val,
                                         "reason": "Invalid quote syntax in Excel formula (backslash-escaped \\\" or standalone single-quoted string literal); Excel requires double quotes \"...\"",
                                     })
+                                if (blk is None or blk.kind == "DATA_TABLE") and re.search(
+                                    r"\bCOLUMN\s*\(\s*\)\s*[-+]\s*\d+(?:\.\d+)?", s_no_str, re.IGNORECASE
+                                ):
+                                    fragile_column_warnings.append(f"{ws.title}!{coord}")
                             elif isinstance(val, (int, float)) and not isinstance(val, bool):
                                 # Layout-agnostic literal filtering: skip TITLE_BLOCK, SECTION_BANNER,
                                 # header rows, code/label columns, and MATRIX_TABLE axis headers on ANY row/col!
@@ -899,9 +904,14 @@ class ExcelReaderMixin:
                                 for hr in blk_hdr_rows
                                 if hr < r
                             )
+                            row_lbl_low = str(row_label or "").strip().lower()
                             if c == max_c_row and (
                                 any(kw in col_hdr for kw in total_col_keywords)
                                 or (not dom_is_agg and sig.startswith(("=SUM(", "=AVERAGE(", "=NPV(", "=IRR(")))
+                                or (
+                                    any(kw in row_lbl_low for kw in ("nwc", "working capital"))
+                                    and (sig.startswith("=-SUM(") or ("C[-1]" in sig and "C-" not in sig))
+                                )
                             ):
                                 continue
                             expected_fml: Optional[str] = None
@@ -968,6 +978,11 @@ class ExcelReaderMixin:
                     audit_out["suspicious_literals"] = suspicious_literals[:50]
                 if row_inconsistencies:
                     audit_out["row_inconsistencies"] = row_inconsistencies[:50]
+                if fragile_column_warnings:
+                    audit_out["warnings"] = [
+                        f"Position-fragile COLUMN()-offset formula(s) detected ({', '.join(fragile_column_warnings[:6])}): "
+                        "bare COLUMN()-offset breaks when a margin column is inserted; reference the numeric period header cell (e.g. C$6) or shift-safe COLUMNS($C$6:C$6) instead."
+                    ]
                 return audit_out
             finally:
                 if wb_eval is not None:

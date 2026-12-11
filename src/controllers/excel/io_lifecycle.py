@@ -20,10 +20,12 @@ from openpyxl.utils import get_column_letter
 
 from utils.logger import setup_logger
 from utils.sheet_layout import (
+    FRAGILE_COLUMN_OFFSET_RE,
     NON_CURRENCY_SCALE_KEYWORDS,
     PCT_KEYWORDS,
     analyze_worksheet_layout,
     build_magnitude_spec,
+    is_pct_label,
     is_per_unit_label,
     normalize_currency,
 )
@@ -510,6 +512,7 @@ class ExcelIOMixin:
             circular_refs: List[str] = []
             invalid_formulas: List[str] = []
             sign_warnings: List[str] = []
+            fragile_col_refs: List[str] = []
             max_r = ws.max_row or 0
             max_c = ws.max_column or 0
             # Sparse cell iteration via ws._cells prevents ghost 1,048,576-row hang & empty Cell allocation
@@ -570,8 +573,10 @@ class ExcelIOMixin:
                                 tgt_val = ws[tgt_coord].value
                                 if isinstance(tgt_val, str) and not tgt_val.startswith("="):
                                     invalid_formulas.append(
-                                        f"{ws.title}!{cell.coordinate} (exponent ^{exp_m.group(1)}{exp_m.group(2)} references text '{tgt_val}' -> #VALUE!; use numeric header 0..N or COLUMN()-offset)"
+                                        f"{ws.title}!{cell.coordinate} (exponent ^{exp_m.group(1)}{exp_m.group(2)} references text '{tgt_val}' -> #VALUE!; use numeric header 0..N or shift-safe COLUMNS($C$6:C$6))"
                                     )
+                            if (blk is None or blk.kind == "DATA_TABLE") and FRAGILE_COLUMN_OFFSET_RE.search(s_no_str):
+                                fragile_col_refs.append(f"{ws.title}!{cell.coordinate}")
                             # Blank first-arg discount rate in NPV(X$Y, ...) (classic sensitivity table column shift)
                             for npv_m in re.finditer(r"(?<![A-Za-z0-9_])NPV\s*\(\s*\$?([A-Za-z]{1,3})\$?([1-9]\d*)\s*,", s_no_str, re.IGNORECASE):
                                 rate_coord = f"{npv_m.group(1).upper()}{npv_m.group(2)}"
@@ -626,7 +631,7 @@ class ExcelIOMixin:
                                 abs_v >= 5
                                 and not is_per_unit_label(rlbl_low)
                                 and not any(kw in rlbl_low for kw in NON_CURRENCY_SCALE_KEYWORDS)
-                                and not any(kw in rlbl_low for kw in PCT_KEYWORDS)
+                                and not is_pct_label(rlbl_low)
                                 and (blk is None or blk.kind != "MATRIX_TABLE")
                             ):
                                 sheet_macro_max[ws.title] = max(sheet_macro_max.get(ws.title, 0.0), float(abs_v))
@@ -643,6 +648,11 @@ class ExcelIOMixin:
                 warnings.append(f"Invalid formula syntax found: {', '.join(invalid_formulas[:5])}.")
             if sign_warnings:
                 warnings.append(f"Possible outflow sign error: {', '.join(sign_warnings[:3])}.")
+            if fragile_col_refs:
+                warnings.append(
+                    f"Position-fragile COLUMN()-offset formula(s) on '{ws.title}' ({', '.join(fragile_col_refs[:4])}): "
+                    "bare COLUMN()-offset breaks when a margin column is inserted; reference the numeric period header cell (e.g. C$6) or shift-safe COLUMNS($C$6:C$6) instead."
+                )
             if (unformatted_nums >= 4 and total_nums > 0 and (unformatted_nums / total_nums) >= 0.8) or (
                 unformatted_formulas >= 6 and total_formulas_ws > 0 and (unformatted_formulas / total_formulas_ws) >= 0.8
             ):
@@ -677,7 +687,7 @@ class ExcelIOMixin:
                         if "share" in lbl_i:
                             max_shares = max(max_shares, abs(float(v_i)))
                         elif any(k in lbl_i for k in ("revenue", "debt", "cash", "capex", "lease", "minority", "salvage")):
-                            if "%" not in lbl_i and "growth" not in lbl_i and "margin" not in lbl_i and "rate" not in lbl_i:
+                            if not is_pct_label(lbl_i):
                                 max_money_in = max(max_money_in, abs(float(v_i)))
                 if max_shares >= 1_000_000 and 0 < max_money_in < 10_000:
                     warnings.append(
