@@ -993,6 +993,61 @@ class AppleScriptExcelIOMixin:
         """
         _MAX_LIVE_RANGE_CELLS = 500
 
+        def _hex_to_rgb_csv(raw_color: Any) -> Optional[str]:
+            if raw_color is None:
+                return None
+            s = str(raw_color).strip()
+            if not s:
+                return None
+            if s.lower() == "none":
+                return "none"
+            s = s.lstrip("#")
+            if len(s) == 8:
+                s = s[2:]
+            if len(s) == 6 and all(ch in "0123456789abcdefABCDEF" for ch in s):
+                return f"{int(s[0:2], 16)},{int(s[2:4], 16)},{int(s[4:6], 16)}"
+            return None
+
+        def _encode_live_style(spec: Dict[str, Any]) -> str:
+            merged: Dict[str, Any] = {}
+            for nk in ("style", "formatting"):
+                if isinstance(spec.get(nk), dict):
+                    merged.update(spec[nk])
+            merged.update(spec)
+            tokens: List[str] = []
+            if "bold" in merged and merged["bold"] is not None:
+                tokens.append(f"b={'1' if merged['bold'] else '0'}")
+            if "italic" in merged and merged["italic"] is not None:
+                tokens.append(f"i={'1' if merged['italic'] else '0'}")
+            raw_fs = merged.get("font_size")
+            if raw_fs is not None:
+                tokens.append(f"fs={int(round(float(raw_fs)))}")
+            raw_fn = merged.get("font_name") or merged.get("font_family")
+            if raw_fn:
+                clean_fn = str(raw_fn).replace(";", "").replace("=", "").strip()
+                if clean_fn:
+                    tokens.append(f"fn={clean_fn}")
+            raw_fc = merged.get("font_color", merged.get("color"))
+            fc_rgb = _hex_to_rgb_csv(raw_fc)
+            if fc_rgb and fc_rgb != "none":
+                tokens.append(f"fc={fc_rgb}")
+            raw_bg = merged.get("bg_color", merged.get("fill_color", merged.get("background_color")))
+            bg_rgb = _hex_to_rgb_csv(raw_bg)
+            if bg_rgb:
+                tokens.append(f"bg={bg_rgb}")
+            raw_ha = merged.get("horizontal", merged.get("align"))
+            if raw_ha:
+                ha_low = str(raw_ha).strip().lower()
+                if ha_low == "middle":
+                    ha_low = "center"
+                if ha_low in ("left", "center", "right", "justify", "general"):
+                    tokens.append(f"ha={ha_low}")
+            if any(k in merged for k in ("wrap_text", "wrap", "text_wrap")):
+                raw_wr = merged.get("wrap_text", merged.get("wrap", merged.get("text_wrap")))
+                if raw_wr is not None:
+                    tokens.append(f"wr={'1' if raw_wr else '0'}")
+            return ";".join(tokens)
+
         raw_specs: List[Dict[str, Any]] = []
         if isinstance(cells, dict):
             for cell_ref, val in cells.items():
@@ -1002,6 +1057,7 @@ class AppleScriptExcelIOMixin:
                     "value": val,
                     "number_format": "",
                     "is_formula": False,
+                    "live_style": "",
                 })
         elif isinstance(cells, list):
             for item in cells:
@@ -1016,6 +1072,7 @@ class AppleScriptExcelIOMixin:
                     "value": item.get("value"),
                     "number_format": str(item.get("number_format") or ""),
                     "is_formula": bool(item.get("is_formula", False)),
+                    "live_style": _encode_live_style(item),
                 })
         else:
             raise ValueError("cells must be a dict ({'G2': ...}) or non-empty list of dicts")
@@ -1078,6 +1135,7 @@ class AppleScriptExcelIOMixin:
                             "value": cell_val,
                             "number_format": sp["number_format"],
                             "is_formula": is_fml,
+                            "live_style": sp["live_style"],
                             "_group_idx": group_idx,
                             "_group_range": validated_rng,
                         })
@@ -1089,6 +1147,7 @@ class AppleScriptExcelIOMixin:
                     "value": base_fml if is_fml else raw_val,
                     "number_format": sp["number_format"],
                     "is_formula": is_fml,
+                    "live_style": sp["live_style"],
                     "_group_idx": group_idx,
                     "_group_range": None,
                 })
@@ -1111,15 +1170,16 @@ class AppleScriptExcelIOMixin:
                 vtype, vstr = "S", str(val)
             vstr = _STRIP_AS_SEPS_RE.sub("", vstr)
             it["_encoded_value"] = vstr
-            encoded_rows.append(
-                _US.join([
-                    _STRIP_AS_SEPS_RE.sub("", str(it["sheet_name"])),
-                    it["cell"],
-                    vtype,
-                    vstr,
-                    _STRIP_AS_SEPS_RE.sub("", str(it["number_format"])),
-                ])
-            )
+            row_fields = [
+                _STRIP_AS_SEPS_RE.sub("", str(it["sheet_name"])),
+                it["cell"],
+                vtype,
+                vstr,
+                _STRIP_AS_SEPS_RE.sub("", str(it["number_format"])),
+            ]
+            if it["live_style"]:
+                row_fields.append(_STRIP_AS_SEPS_RE.sub("", it["live_style"]))
+            encoded_rows.append(_US.join(row_fields))
 
         guard_mode = "off" if allow_formula_overwrite else self.get_formula_guard_mode()
         payload = _RS.join(encoded_rows)
@@ -1259,6 +1319,66 @@ class AppleScriptExcelIOMixin:
                             end if
                             if numFmt is not "" then
                                 set number format of targetCell to numFmt
+                            end if
+                            if (count of parts) >= 6 then
+                                set styleSpec to item 6 of parts
+                                if styleSpec is not "" then
+                                    set AppleScript's text item delimiters to ";"
+                                    set styleTokens to text items of styleSpec
+                                    set AppleScript's text item delimiters to prevDelims
+                                    repeat with sTok in styleTokens
+                                        set AppleScript's text item delimiters to "="
+                                        set kv to text items of (sTok as text)
+                                        set AppleScript's text item delimiters to prevDelims
+                                        if (count of kv) is 2 then
+                                            set sk to item 1 of kv
+                                            set sv to item 2 of kv
+                                            try
+                                                if sk is "b" then
+                                                    set bold of font object of targetCell to (sv is "1")
+                                                else if sk is "i" then
+                                                    set italic of font object of targetCell to (sv is "1")
+                                                else if sk is "fs" then
+                                                    set font size of font object of targetCell to (sv as integer)
+                                                else if sk is "fn" then
+                                                    set name of font object of targetCell to sv
+                                                else if sk is "fc" then
+                                                    set AppleScript's text item delimiters to ","
+                                                    set rgbP to text items of sv
+                                                    set AppleScript's text item delimiters to prevDelims
+                                                    if (count of rgbP) is 3 then
+                                                        set color of font object of targetCell to {(item 1 of rgbP) as integer, (item 2 of rgbP) as integer, (item 3 of rgbP) as integer}
+                                                    end if
+                                                else if sk is "bg" then
+                                                    if sv is "none" then
+                                                        set color index of interior object of targetCell to color index none
+                                                    else
+                                                        set AppleScript's text item delimiters to ","
+                                                        set rgbB to text items of sv
+                                                        set AppleScript's text item delimiters to prevDelims
+                                                        if (count of rgbB) is 3 then
+                                                            set color of interior object of targetCell to {(item 1 of rgbB) as integer, (item 2 of rgbB) as integer, (item 3 of rgbB) as integer}
+                                                        end if
+                                                    end if
+                                                else if sk is "ha" then
+                                                    if sv is "left" then
+                                                        set horizontal alignment of targetCell to horizontal align left
+                                                    else if sv is "center" then
+                                                        set horizontal alignment of targetCell to horizontal align center
+                                                    else if sv is "right" then
+                                                        set horizontal alignment of targetCell to horizontal align right
+                                                    else if sv is "justify" then
+                                                        set horizontal alignment of targetCell to horizontal align justify
+                                                    else if sv is "general" then
+                                                        set horizontal alignment of targetCell to horizontal align general
+                                                    end if
+                                                else if sk is "wr" then
+                                                    set wrap text of targetCell to (sv is "1")
+                                                end if
+                                            end try
+                                        end if
+                                    end repeat
+                                end if
                             end if
                             set end of targetRefs to {actualSh, cellRef, targetCell}
                         end if

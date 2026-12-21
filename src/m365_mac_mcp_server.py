@@ -1326,8 +1326,9 @@ async def inspect_workbook(
     max_cols_per_sheet: int = 20,
     include_formulas: bool = True,
     include_evaluated: bool = True,
+    include_styles: bool = False,
 ) -> Dict[str, Any]:
-    """Inspect all (or selected via sheet_names) sheets (headers, sparse formulas, cached values, tables) in ONE call."""
+    """Inspect all (or selected via sheet_names) sheets (headers, sparse formulas, cached values, tables, images, merged ranges) in ONE call. Pass include_styles=True to also extract native fonts, hex/theme fill colors, borders, alignments, column widths, row heights, tab colors, and gridlines."""
     try:
         return await excel.inspect_workbook(
             workbook_id=workbook_id,
@@ -1337,6 +1338,7 @@ async def inspect_workbook(
             max_cols_per_sheet=max_cols_per_sheet,
             include_formulas=include_formulas,
             include_evaluated=include_evaluated,
+            include_styles=include_styles,
         )
     except Exception as exc:
         return _error_response("inspect_workbook", exc)
@@ -1545,7 +1547,7 @@ async def batch_format_workbook(
     workbook_id: Optional[str] = None,
     operations: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
-    """Batch-format worksheets in one call. workbook_id auto-resolves if 1 workbook is active. One-shot workbook polish: operations=[{'auto_color_financial_model':True,'auto_fit_columns':True,'freeze_panes':'auto'}] (omitting sheet_name applies workbook-wide flags to ALL tabs, auto-detects multi-table headers/totals on ANY row/col, applies Smart Magnitude, and freezes below each table's header). For range rules, ALWAYS include explicit 'sheet_name'."""
+    """Batch-format worksheets in one call. workbook_id auto-resolves if 1 workbook is active. Supports fonts, fills, borders (per-side + box_border), alignment (left/center/right/top/bottom/wrap_text/shrink_to_fit/indent/text_rotation), clear_formatting, number_formats, column_widths, row_heights, freeze_panes, show_gridlines, tab_color, auto_filter, zoom, page_setup (print_title_rows/fit_to_width/print_area), conditional_formatting (cell_is/contains_text/formula/color_scale/data_bar), merge_cells/unmerge_cells, hidden_rows/hidden_columns, row_groups/column_groups (outline 1-2-3 buttons), copy_style_from (clone native range styles), and clone_images_from (clone logos across tabs). For range rules, ALWAYS include explicit 'sheet_name'."""
     try:
         return await excel.batch_format_workbook(
             workbook_id=workbook_id, operations=operations
@@ -1961,9 +1963,9 @@ async def excel_live_batch_write_cells(
     recalculate: bool = True,
     allow_formula_overwrite: bool = False,
 ) -> Dict[str, Any]:
-    """Write multiple non-contiguous cells, formulas, or rectangular ranges (native Excel relative formula auto-fill) in ONE live Excel call and recalculate once.
+    """Write multiple non-contiguous cells, formulas, or rectangular ranges (relative formula auto-fill) plus optional basic live styling (number_format, bold, italic, font_size, font_name, font_color, bg_color, horizontal, wrap_text) in ONE live Excel call and recalculate once.
 
-    Pass `cells` as {'G2': '=...', 'E42:AN42': '=E40+E29', 'G11': 'N/A'} or [{'cell': 'G2', 'value': '=...', 'sheet_name': '...', 'number_format': '0.0%'}, {'range': 'E42:AN42', 'value': '=E40+E29', 'sheet_name': '...'}].
+    Pass `cells` as {'G2': '=...', 'E42:AN42': '=E40+E29'} or [{'cell': 'G2', 'value': 'FIXED', 'sheet_name': 'Audit_Log', 'bold': True, 'bg_color': '#C6EFCE', 'font_color': '#006100'}, {'range': 'E42:AN42', 'value': '=E40+E29', 'sheet_name': 'Investment CF'}].
     """
     try:
         return await applescript.batch_write_live_excel_cells(
@@ -2395,7 +2397,7 @@ async def check_office_status(
             profile_info["restrict_write_to_project_dir"] = True
         payload: Dict[str, Any] = {
             "status": "running",
-            "server_version": "3.1.1",
+            "server_version": "3.2.0",
             "word_available": versions["word"]["installed"],
             "excel_available": versions["excel"]["installed"],
             "powerpoint_available": versions["powerpoint"]["installed"],

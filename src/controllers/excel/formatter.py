@@ -1,9 +1,12 @@
 """Wall Street auto-coloring, cell/worksheet/batch formatting, named styles, and auto-fit widths."""
 
+import io
 import re
-from copy import copy
+from copy import copy, deepcopy
 from typing import Any, Dict, List, Optional, Tuple, Union
 
+from openpyxl.drawing.image import Image as OpenpyxlImage
+from openpyxl.formatting.rule import CellIsRule, ColorScaleRule, DataBarRule, FormulaRule
 from openpyxl.styles import Alignment, Border, Font, NamedStyle, PatternFill, Side
 from openpyxl.utils import column_index_from_string, get_column_letter, range_boundaries
 from openpyxl.utils.cell import coordinate_from_string
@@ -220,7 +223,10 @@ class ExcelFormatterMixin:
 
         Each item in operations may contain:
           sheet_name, column_widths, row_heights, freeze_panes, auto_fit_columns,
-          min_col_width, max_col_width, col_padding, styles, merge_ranges, show_gridlines.
+          min_col_width, max_col_width, col_padding, styles, merge_ranges/merge_cells,
+          unmerge_ranges/unmerge_cells, hidden_rows, unhide_rows, hidden_columns,
+          unhide_columns, row_groups, column_groups, outline_summary_below,
+          outline_summary_right, clone_images_from, show_gridlines.
         """
         if not operations:
             raise ValueError("operations must be a non-empty list of worksheet format specs")
@@ -245,7 +251,16 @@ class ExcelFormatterMixin:
             "sheet_name", "sheet", "worksheet", "worksheet_name", "tab",
             "column_widths", "column_width", "row_heights", "freeze_panes",
             "auto_fit_columns", "min_col_width", "max_col_width", "col_padding",
-            "auto_color_financial_model", "merge_ranges", "show_gridlines",
+            "auto_color_financial_model", "merge_ranges", "merge_cells",
+            "unmerge_ranges", "unmerge_cells", "show_gridlines",
+            "hidden_rows", "unhide_rows", "hidden_columns", "hidden_cols",
+            "unhide_columns", "unhide_cols",
+            "row_groups", "outline_rows", "column_groups", "col_groups",
+            "outline_columns", "outline_cols",
+            "outline_summary_below", "outline_summary_right",
+            "clone_images_from", "copy_images_from",
+            "copy_style_from", "tab_color", "auto_filter",
+            "zoom", "zoom_scale", "page_setup", "conditional_formatting",
             "styles", "rules", "cell_styles", "formats", "range_styles",
             "style_rules", "cell_formats", "formatting_rules", "number_formats",
         }
@@ -257,11 +272,21 @@ class ExcelFormatterMixin:
         all_sheet_names = list(wb_obj.sheetnames)
 
         sheet_level_flags = (
-            "auto_color_financial_model", "auto_fit_columns", "freeze_panes", "show_gridlines",
+            "auto_color_financial_model", "auto_fit_columns", "freeze_panes",
+            "show_gridlines", "outline_summary_below", "outline_summary_right",
+            "clone_images_from", "copy_images_from",
+            "tab_color", "zoom", "zoom_scale", "page_setup",
         )
         range_specific_keys = (
             "range", "cells", "cell_range", "range_ref",
-            "column_widths", "column_width", "row_heights", "merge_ranges", "number_formats",
+            "column_widths", "column_width", "row_heights",
+            "merge_ranges", "merge_cells", "unmerge_ranges", "unmerge_cells",
+            "hidden_rows", "unhide_rows", "hidden_columns", "hidden_cols",
+            "unhide_columns", "unhide_cols",
+            "row_groups", "outline_rows", "column_groups", "col_groups",
+            "outline_columns", "outline_cols",
+            "copy_style_from", "auto_filter", "conditional_formatting",
+            "number_formats",
         ) + style_list_keys
 
         # Pre-normalize universal aliases (e.g. {"operation": "auto_color_financial_model", "sheet_name": None})
@@ -384,8 +409,74 @@ class ExcelFormatterMixin:
                 for nf_range, nf_code in num_fmts_map.items():
                     combined_rules.append({"range": str(nf_range), "number_format": str(nf_code)})
 
+            # Copy native range styles directly from another sheet/range BEFORE applying local overrides
+            styles_copied_cells = 0
+            raw_copy_style = op.get("copy_style_from")
+            if raw_copy_style is not None:
+                cs_specs = raw_copy_style if isinstance(raw_copy_style, list) else [raw_copy_style]
+                for cspec in cs_specs:
+                    if not isinstance(cspec, dict):
+                        raise ValueError(
+                            "copy_style_from must be a dict like {'source_sheet': 'Income Statement', 'source_range': 'A1:AY10', 'target_cell': 'A1'}"
+                        )
+                    src_name = cspec.get("source_sheet") or cspec.get("sheet_name") or cspec.get("sheet")
+                    src_rng = cspec.get("source_range") or cspec.get("range")
+                    if not src_name or not src_rng:
+                        raise ValueError("copy_style_from requires 'source_sheet' and 'source_range'")
+                    src_ws = self._get_sheet(entry, str(src_name))
+                    s_c1, s_r1, s_c2, s_r2 = range_boundaries(validate_range_ref(str(src_rng)))
+                    tgt_anchor = str(cspec.get("target_cell") or cspec.get("target") or f"{get_column_letter(s_c1)}{s_r1}")
+                    t_col_l, t_r1 = coordinate_from_string(validate_cell_ref(tgt_anchor))
+                    t_c1 = column_index_from_string(t_col_l)
+                    copy_widths = bool(cspec.get("copy_widths", False))
+                    copy_heights = bool(cspec.get("copy_heights", False))
+
+                    for dr in range(s_r2 - s_r1 + 1):
+                        sr = s_r1 + dr
+                        tr = t_r1 + dr
+                        if copy_heights and sr in src_ws.row_dimensions and src_ws.row_dimensions[sr].height is not None:
+                            ws.row_dimensions[tr].height = src_ws.row_dimensions[sr].height
+                        for dc in range(s_c2 - s_c1 + 1):
+                            sc = s_c1 + dc
+                            tc = t_c1 + dc
+                            s_cell = src_ws.cell(row=sr, column=sc)
+                            t_cell = ws.cell(row=tr, column=tc)
+                            if s_cell.has_style:
+                                t_cell.font = copy(s_cell.font)
+                                t_cell.fill = copy(s_cell.fill)
+                                t_cell.border = copy(s_cell.border)
+                                t_cell.alignment = copy(s_cell.alignment)
+                                t_cell.number_format = s_cell.number_format
+                                styles_copied_cells += 1
+                    if copy_widths:
+                        for dc in range(s_c2 - s_c1 + 1):
+                            sc_let = get_column_letter(s_c1 + dc)
+                            tc_let = get_column_letter(t_c1 + dc)
+                            if sc_let in src_ws.column_dimensions and src_ws.column_dimensions[sc_let].width is not None:
+                                ws.column_dimensions[tc_let].width = src_ws.column_dimensions[sc_let].width
+                cells_formatted += styles_copied_cells
+
             for rule in combined_rules:
                 ref, style_name, num_fmt, fmt = self._extract_style_rule(rule, sheet_title=ws.title)
+                box_spec = None
+                cell_fmt = fmt
+                if isinstance(fmt, dict) and ("box_border" in fmt or "outer_border" in fmt):
+                    cell_fmt = dict(fmt)
+                    box_spec = cell_fmt.pop("box_border", cell_fmt.pop("outer_border", None))
+                box_bcol = (
+                    self._normalize_hex_color(
+                        (box_spec.get("color") if isinstance(box_spec, dict) else None)
+                        or (cell_fmt.get("border_color") if isinstance(cell_fmt, dict) else None)
+                    )
+                    or "000000"
+                )
+                box_side = None
+                if box_spec is not None:
+                    box_side = self._make_side(
+                        box_spec.get("style", "thin") if isinstance(box_spec, dict) else box_spec,
+                        box_bcol,
+                    )
+
                 for min_col, min_row, max_col, max_row, _ in self._resolve_multi_format_bounds(ws, ref):
                     for r in range(min_row, max_row + 1):
                         for c in range(min_col, max_col + 1):
@@ -394,8 +485,18 @@ class ExcelFormatterMixin:
                                 self._apply_named_style_to_cell(entry["workbook_object"], cell_obj, style_name)
                             if num_fmt:
                                 cell_obj.number_format = str(num_fmt)
-                            if fmt:
-                                self._apply_cell_formatting(cell_obj, fmt)
+                            if cell_fmt:
+                                self._apply_cell_formatting(cell_obj, cell_fmt)
+                            if box_side is not None and (
+                                r == min_row or r == max_row or c == min_col or c == max_col
+                            ):
+                                bb = copy(cell_obj.border) if cell_obj.border else Border()
+                                cell_obj.border = Border(
+                                    left=box_side if c == min_col else bb.left,
+                                    right=box_side if c == max_col else bb.right,
+                                    top=box_side if r == min_row else bb.top,
+                                    bottom=box_side if r == max_row else bb.bottom,
+                                )
                             cells_formatted += 1
                 styled_ranges += 1
 
@@ -488,23 +589,340 @@ class ExcelFormatterMixin:
                 else:
                     ws.freeze_panes = validate_cell_ref(fp)
 
-            for mref in op.get("merge_ranges") or []:
+            # Unmerge ranges (explicitly requested)
+            unmerge_specs = list(op.get("unmerge_ranges") or []) + list(op.get("unmerge_cells") or [])
+            for uref in unmerge_specs:
+                clean_uref = validate_range_ref(uref)
+                for existing_m in list(ws.merged_cells.ranges):
+                    if str(existing_m).upper() == clean_uref.upper():
+                        ws.unmerge_cells(str(existing_m))
+
+            # Merge ranges (overlap-safe: unmerge any colliding prior merge first to prevent OOXML corruption)
+            merges_applied = 0
+            merge_specs = list(op.get("merge_ranges") or []) + list(op.get("merge_cells") or [])
+            for mref in merge_specs:
                 clean_mref = validate_range_ref(mref)
                 if ":" not in clean_mref:
                     raise ValueError(f"Merge range '{mref}' must be a multi-cell range")
+                m_c1, m_r1, m_c2, m_r2 = range_boundaries(clean_mref)
+                for existing_m in list(ws.merged_cells.ranges):
+                    if not (
+                        existing_m.max_col < m_c1
+                        or existing_m.min_col > m_c2
+                        or existing_m.max_row < m_r1
+                        or existing_m.min_row > m_r2
+                    ):
+                        ws.unmerge_cells(str(existing_m))
                 ws.merge_cells(clean_mref)
+                merges_applied += 1
+
+            # Hidden / unhidden rows
+            rows_hidden_count = 0
+            raw_hidden_rows = op.get("hidden_rows")
+            if isinstance(raw_hidden_rows, dict):
+                for r_spec, is_hid in raw_hidden_rows.items():
+                    for r_idx in self._expand_row_spec(r_spec):
+                        ws.row_dimensions[r_idx].hidden = bool(is_hid)
+                        rows_hidden_count += 1
+            elif isinstance(raw_hidden_rows, (list, tuple)):
+                for r_spec in raw_hidden_rows:
+                    for r_idx in self._expand_row_spec(r_spec):
+                        ws.row_dimensions[r_idx].hidden = True
+                        rows_hidden_count += 1
+            elif raw_hidden_rows is not None:
+                for r_idx in self._expand_row_spec(raw_hidden_rows):
+                    ws.row_dimensions[r_idx].hidden = True
+                    rows_hidden_count += 1
+            for r_spec in (op.get("unhide_rows") or []):
+                for r_idx in self._expand_row_spec(r_spec):
+                    ws.row_dimensions[r_idx].hidden = False
+                    rows_hidden_count += 1
+
+            # Hidden / unhidden columns
+            cols_hidden_count = 0
+            raw_hidden_cols = op.get("hidden_columns") if op.get("hidden_columns") is not None else op.get("hidden_cols")
+            if isinstance(raw_hidden_cols, dict):
+                for c_spec, is_hid in raw_hidden_cols.items():
+                    for c_let in self._expand_column_spec(c_spec):
+                        ws.column_dimensions[c_let].hidden = bool(is_hid)
+                        cols_hidden_count += 1
+            elif isinstance(raw_hidden_cols, (list, tuple)):
+                for c_spec in raw_hidden_cols:
+                    for c_let in self._expand_column_spec(c_spec):
+                        ws.column_dimensions[c_let].hidden = True
+                        cols_hidden_count += 1
+            elif raw_hidden_cols is not None:
+                for c_let in self._expand_column_spec(raw_hidden_cols):
+                    ws.column_dimensions[c_let].hidden = True
+                    cols_hidden_count += 1
+            unhide_cols = op.get("unhide_columns") if op.get("unhide_columns") is not None else op.get("unhide_cols")
+            for c_spec in (unhide_cols or []):
+                for c_let in self._expand_column_spec(c_spec):
+                    ws.column_dimensions[c_let].hidden = False
+                    cols_hidden_count += 1
+
+            # Row outline collapse groups (1 2 3 buttons)
+            outline_groups_applied = 0
+            row_groups = list(op.get("row_groups") or []) + list(op.get("outline_rows") or [])
+            for grp in row_groups:
+                if isinstance(grp, str):
+                    r_indices = self._expand_row_spec(grp)
+                    level, hid = 1, False
+                elif isinstance(grp, dict):
+                    if grp.get("start") is not None and grp.get("end") is not None:
+                        r_indices = self._expand_row_spec(f"{grp['start']}:{grp['end']}")
+                    else:
+                        spec = grp.get("rows") or grp.get("range")
+                        if spec is None:
+                            raise ValueError("row_groups entry requires 'start'/'end' or 'rows' (e.g. '87:92')")
+                        r_indices = self._expand_row_spec(spec)
+                    level = int(grp.get("outline_level", grp.get("level", 1)))
+                    if level < 0 or level > 7:
+                        raise ValueError(f"outline_level must be between 0 and 7, got {level}")
+                    hid = bool(grp.get("hidden", grp.get("collapsed", False)))
+                else:
+                    raise ValueError("Each row_groups entry must be a dict or row-range string like '87:92'")
+                for r_idx in r_indices:
+                    ws.row_dimensions[r_idx].outlineLevel = level
+                    ws.row_dimensions[r_idx].hidden = hid
+                outline_groups_applied += 1
+
+            # Column outline collapse groups (1 2 3 buttons, preserving per-column widths)
+            col_groups = (
+                list(op.get("column_groups") or [])
+                + list(op.get("col_groups") or [])
+                + list(op.get("outline_columns") or [])
+                + list(op.get("outline_cols") or [])
+            )
+            for grp in col_groups:
+                if isinstance(grp, str):
+                    c_letters = self._expand_column_spec(grp)
+                    level, hid = 1, False
+                elif isinstance(grp, dict):
+                    if grp.get("start") is not None and grp.get("end") is not None:
+                        c_letters = self._expand_column_spec(f"{grp['start']}:{grp['end']}")
+                    else:
+                        spec = grp.get("columns") or grp.get("cols") or grp.get("range")
+                        if spec is None:
+                            raise ValueError("column_groups entry requires 'start'/'end' or 'columns' (e.g. 'L:O')")
+                        c_letters = self._expand_column_spec(spec)
+                    level = int(grp.get("outline_level", grp.get("level", 1)))
+                    if level < 0 or level > 7:
+                        raise ValueError(f"outline_level must be between 0 and 7, got {level}")
+                    hid = bool(grp.get("hidden", grp.get("collapsed", False)))
+                else:
+                    raise ValueError("Each column_groups entry must be a dict or column-range string like 'L:O'")
+                for c_let in c_letters:
+                    ws.column_dimensions[c_let].outlineLevel = level
+                    ws.column_dimensions[c_let].hidden = hid
+                outline_groups_applied += 1
+
+            if outline_groups_applied > 0:
+                ws.views.sheetView[0].showOutlineSymbols = True
+            if "outline_summary_below" in op and op["outline_summary_below"] is not None:
+                ws.sheet_properties.outlinePr.summaryBelow = bool(op["outline_summary_below"])
+            if "outline_summary_right" in op and op["outline_summary_right"] is not None:
+                ws.sheet_properties.outlinePr.summaryRight = bool(op["outline_summary_right"])
+
+            # Floating worksheet image cloning (e.g. company logos across sheets)
+            images_cloned = 0
+            raw_clone = op.get("clone_images_from") if op.get("clone_images_from") is not None else op.get("copy_images_from")
+            if raw_clone is not None:
+                clone_specs = raw_clone if isinstance(raw_clone, list) else [raw_clone]
+                for cspec in clone_specs:
+                    if isinstance(cspec, str):
+                        src_name = cspec
+                        img_indices = None
+                        anchor_override = None
+                        replace_existing = False
+                    elif isinstance(cspec, dict):
+                        src_name = cspec.get("source_sheet") or cspec.get("sheet_name") or cspec.get("sheet")
+                        if not src_name:
+                            raise ValueError("clone_images_from dict requires 'source_sheet'")
+                        img_indices = cspec.get("image_indices")
+                        if img_indices is None and cspec.get("image_index") is not None:
+                            img_indices = [int(cspec["image_index"])]
+                        anchor_override = cspec.get("anchor")
+                        replace_existing = bool(cspec.get("replace_existing", False))
+                    else:
+                        raise ValueError("clone_images_from must be a source sheet name, dict, or list of dicts")
+
+                    src_ws = self._get_sheet(entry, str(src_name))
+                    if src_ws is ws:
+                        continue
+                    src_images = list(getattr(src_ws, "_images", []) or [])
+                    if not src_images:
+                        op_warnings.append(f"clone_images_from: source sheet '{src_ws.title}' has no images.")
+                        continue
+                    if replace_existing:
+                        ws._images.clear()
+                    selected = (
+                        [src_images[i] for i in img_indices if 0 <= int(i) < len(src_images)]
+                        if img_indices is not None
+                        else src_images
+                    )
+                    for src_img in selected:
+                        img_bytes = src_img._data()
+                        # openpyxl's Image._data() closes src_img.ref; re-hydrate with fresh BytesIO
+                        # so the source sheet and any further clones save cleanly.
+                        src_img.ref = io.BytesIO(img_bytes)
+                        cloned = OpenpyxlImage(io.BytesIO(img_bytes))
+                        cloned.width = src_img.width
+                        cloned.height = src_img.height
+                        if anchor_override:
+                            ws.add_image(cloned, validate_cell_ref(str(anchor_override)))
+                        else:
+                            cloned.anchor = deepcopy(src_img.anchor)
+                            ws.add_image(cloned)
+                        images_cloned += 1
 
             if "show_gridlines" in op and op["show_gridlines"] is not None:
                 ws.views.sheetView[0].showGridLines = bool(op["show_gridlines"])
 
+            # Sheet polish: tab_color, auto_filter, zoom, page_setup
+            if "tab_color" in op and op["tab_color"] is not None:
+                tc_raw = str(op["tab_color"]).strip()
+                if tc_raw == "" or tc_raw.lower() == "none":
+                    ws.sheet_properties.tabColor = None
+                else:
+                    norm_tc = self._normalize_hex_color(tc_raw)
+                    if not norm_tc:
+                        raise ValueError(f"Invalid tab_color '{tc_raw}' (expected hex like '#1F4E79' or 'none')")
+                    ws.sheet_properties.tabColor = norm_tc
+
+            if "auto_filter" in op and op["auto_filter"] is not None:
+                af_raw = op["auto_filter"]
+                if af_raw is False or str(af_raw).strip() == "":
+                    ws.auto_filter.ref = None
+                else:
+                    ws.auto_filter.ref = validate_range_ref(str(af_raw))
+
+            raw_zoom = op.get("zoom") if op.get("zoom") is not None else op.get("zoom_scale")
+            if raw_zoom is not None:
+                z_int = max(10, min(400, int(raw_zoom)))
+                ws.views.sheetView[0].zoomScale = z_int
+
+            raw_ps = op.get("page_setup")
+            if isinstance(raw_ps, dict):
+                if raw_ps.get("orientation"):
+                    ori = str(raw_ps["orientation"]).strip().lower()
+                    if ori in ("landscape", "portrait"):
+                        ws.page_setup.orientation = (
+                            ws.ORIENTATION_LANDSCAPE if ori == "landscape" else ws.ORIENTATION_PORTRAIT
+                        )
+                if raw_ps.get("fit_to_width") is not None or raw_ps.get("fit_to_height") is not None:
+                    ws.sheet_properties.pageSetUpPr.fitToPage = True
+                    if raw_ps.get("fit_to_width") is not None:
+                        ws.page_setup.fitToWidth = int(raw_ps["fit_to_width"])
+                    if raw_ps.get("fit_to_height") is not None:
+                        ws.page_setup.fitToHeight = int(raw_ps["fit_to_height"])
+                if raw_ps.get("print_area"):
+                    ws.print_area = validate_range_ref(str(raw_ps["print_area"]))
+                if raw_ps.get("print_title_rows"):
+                    ws.print_title_rows = str(raw_ps["print_title_rows"]).strip()
+                if raw_ps.get("print_title_cols"):
+                    ws.print_title_cols = str(raw_ps["print_title_cols"]).strip()
+                if raw_ps.get("center_horizontally") is not None:
+                    ws.print_options.horizontalCentered = bool(raw_ps["center_horizontally"])
+
+            # Conditional formatting rules (cell_is, contains_text, formula, color_scale, data_bar)
+            cf_applied = 0
+            for cf_spec in (op.get("conditional_formatting") or []):
+                if not isinstance(cf_spec, dict):
+                    raise ValueError("Each conditional_formatting entry must be a dict")
+                cf_range = validate_range_ref(str(cf_spec.get("range") or cf_spec.get("cell_range") or ""))
+                cf_type = str(cf_spec.get("type", "cell_is")).strip().lower().replace("-", "_")
+
+                def _build_cf_style(spec: Dict[str, Any]):
+                    f_color = self._normalize_hex_color(spec.get("font_color") or spec.get("color"))
+                    b_color = self._normalize_hex_color(spec.get("bg_color") or spec.get("fill_color"))
+                    cf_font = (
+                        Font(
+                            color=f_color,
+                            bold=bool(spec["bold"]) if "bold" in spec else None,
+                            italic=bool(spec["italic"]) if "italic" in spec else None,
+                        )
+                        if (f_color or "bold" in spec or "italic" in spec)
+                        else None
+                    )
+                    cf_fill = (
+                        PatternFill(start_color=b_color, end_color=b_color, fill_type="solid")
+                        if b_color
+                        else None
+                    )
+                    return cf_font, cf_fill
+
+                if cf_type == "color_scale":
+                    min_c = self._normalize_hex_color(cf_spec.get("min_color") or "#F8696B") or "F8696B"
+                    max_c = self._normalize_hex_color(cf_spec.get("max_color") or "#63BE7B") or "63BE7B"
+                    mid_c = self._normalize_hex_color(cf_spec.get("mid_color")) if cf_spec.get("mid_color") else None
+                    if mid_c:
+                        rule_obj = ColorScaleRule(
+                            start_type="min", start_color=min_c,
+                            mid_type="percentile", mid_value=50, mid_color=mid_c,
+                            end_type="max", end_color=max_c,
+                        )
+                    else:
+                        rule_obj = ColorScaleRule(
+                            start_type="min", start_color=min_c,
+                            end_type="max", end_color=max_c,
+                        )
+                elif cf_type == "data_bar":
+                    bar_c = self._normalize_hex_color(cf_spec.get("color") or cf_spec.get("bg_color") or "#638EC6") or "638EC6"
+                    rule_obj = DataBarRule(start_type="min", end_type="max", color=bar_c)
+                elif cf_type in ("contains_text", "text"):
+                    needle = str(cf_spec.get("text") or cf_spec.get("value") or "").replace('"', '""')
+                    if not needle:
+                        raise ValueError("contains_text conditional_formatting requires 'text'")
+                    top_left = cf_range.split(":")[0]
+                    cf_font, cf_fill = _build_cf_style(cf_spec)
+                    rule_obj = FormulaRule(
+                        formula=[f'ISNUMBER(SEARCH("{needle}",{top_left}))'],
+                        font=cf_font,
+                        fill=cf_fill,
+                    )
+                elif cf_type == "formula":
+                    raw_f = cf_spec.get("formula")
+                    if not raw_f:
+                        raise ValueError("formula conditional_formatting requires 'formula'")
+                    f_list = [str(x).lstrip("=") for x in (raw_f if isinstance(raw_f, list) else [raw_f])]
+                    cf_font, cf_fill = _build_cf_style(cf_spec)
+                    rule_obj = FormulaRule(formula=f_list, font=cf_font, fill=cf_fill)
+                else:
+                    op_name = str(cf_spec.get("operator") or "lessThan")
+                    raw_f = cf_spec.get("formula", cf_spec.get("value"))
+                    if raw_f is None:
+                        raise ValueError("cell_is conditional_formatting requires 'formula' or 'value'")
+                    f_list = [str(x) for x in (raw_f if isinstance(raw_f, list) else [raw_f])]
+                    cf_font, cf_fill = _build_cf_style(cf_spec)
+                    rule_obj = CellIsRule(operator=op_name, formula=f_list, font=cf_font, fill=cf_fill)
+
+                ws.conditional_formatting.add(cf_range, rule_obj)
+                cf_applied += 1
+
             total_cells += cells_formatted
-            sheet_summaries.append({
+            sh_summary: Dict[str, Any] = {
                 "sheet_name": ws.title,
                 "styled_ranges": styled_ranges,
                 "cells_formatted": cells_formatted,
                 "column_widths_set": len(applied_widths),
                 "freeze_panes": ws.freeze_panes,
-            })
+            }
+            if styles_copied_cells:
+                sh_summary["styles_copied_cells"] = styles_copied_cells
+            if merges_applied:
+                sh_summary["merged_ranges_applied"] = merges_applied
+            if rows_hidden_count:
+                sh_summary["rows_visibility_updated"] = rows_hidden_count
+            if cols_hidden_count:
+                sh_summary["columns_visibility_updated"] = cols_hidden_count
+            if outline_groups_applied:
+                sh_summary["outline_groups_applied"] = outline_groups_applied
+            if images_cloned:
+                sh_summary["images_cloned"] = images_cloned
+            if cf_applied:
+                sh_summary["conditional_formatting_rules_added"] = cf_applied
+            sheet_summaries.append(sh_summary)
 
         await self._save_working_copy(entry)
         out: Dict[str, Any] = {
@@ -1198,7 +1616,13 @@ class ExcelFormatterMixin:
         cell.style = resolved
 
     def _apply_cell_formatting(self, cell, formatting: Dict[str, Any]) -> None:
-        """Apply optional named cell_style plus font, fill, alignment, per-side borders, and number_format."""
+        """Apply optional clear_formatting, named cell_style, font, fill, alignment, per-side borders, and number_format."""
+        if formatting.get("clear_formatting"):
+            cell.font = Font()
+            cell.fill = PatternFill(fill_type=None)
+            cell.border = Border()
+            cell.alignment = Alignment()
+
         # 0. Optional named cell style applied first so explicit overrides merge cleanly on top
         raw_style = formatting.get("cell_style", formatting.get("style_name"))
         if raw_style:
@@ -1272,25 +1696,39 @@ class ExcelFormatterMixin:
                 if norm_bg:
                     cell.fill = PatternFill(start_color=norm_bg, end_color=norm_bg, fill_type=fill_type)
 
-        # 3. Alignment (merge with existing cell.alignment; supports flat keys or nested 'alignment': {...})
+        # 3. Alignment (merge with existing cell.alignment; supports flat keys, safe aliases, or nested 'alignment': {...})
         nested_align = formatting.get("alignment") if isinstance(formatting.get("alignment"), dict) else {}
         align_src: Dict[str, Any] = {**nested_align, **formatting}
-        align_keys = {"horizontal", "vertical", "wrap_text", "indent", "text_rotation"}
+        align_keys = {
+            "horizontal", "align", "halign",
+            "vertical", "valign",
+            "wrap_text", "wrap", "text_wrap",
+            "shrink_to_fit", "indent", "text_rotation",
+        }
         if nested_align or any(k in formatting for k in align_keys):
             base_align = copy(cell.alignment) if cell.alignment else Alignment()
             align_kwargs: Dict[str, Any] = {
                 "horizontal": base_align.horizontal,
                 "vertical": base_align.vertical,
                 "wrap_text": base_align.wrap_text,
+                "shrink_to_fit": base_align.shrink_to_fit,
                 "indent": base_align.indent,
                 "text_rotation": base_align.text_rotation,
             }
-            if "horizontal" in align_src:
-                align_kwargs["horizontal"] = str(align_src["horizontal"])
-            if "vertical" in align_src:
-                align_kwargs["vertical"] = str(align_src["vertical"])
-            if "wrap_text" in align_src:
-                align_kwargs["wrap_text"] = bool(align_src["wrap_text"])
+            raw_h = align_src.get("horizontal", align_src.get("align", align_src.get("halign")))
+            if raw_h is not None:
+                h_str = str(raw_h).strip()
+                align_kwargs["horizontal"] = "center" if h_str.lower() == "middle" else h_str
+            raw_v = align_src.get("vertical", align_src.get("valign"))
+            if raw_v is not None:
+                v_str = str(raw_v).strip()
+                # Excel XML vertical alignment uses 'center', not 'middle'
+                align_kwargs["vertical"] = "center" if v_str.lower() == "middle" else v_str
+            if any(k in align_src for k in ("wrap_text", "wrap", "text_wrap")):
+                raw_w = align_src.get("wrap_text", align_src.get("wrap", align_src.get("text_wrap")))
+                align_kwargs["wrap_text"] = bool(raw_w)
+            if "shrink_to_fit" in align_src:
+                align_kwargs["shrink_to_fit"] = bool(align_src["shrink_to_fit"])
             if "indent" in align_src:
                 align_kwargs["indent"] = int(align_src["indent"])
             if "text_rotation" in align_src:

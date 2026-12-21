@@ -538,6 +538,52 @@ async def test_excel_live_batch_write_cells_range_formula_translation_and_bounds
 
 
 @pytest.mark.asyncio
+async def test_excel_live_batch_write_cells_basic_live_styling(monkeypatch):
+    """excel_live_batch_write_cells encodes optional live bold/italic/font/fill/align/wrap styling cleanly in 1 AppleScript call."""
+    captured = []
+
+    async def fake_execute(script: str, args=None, timeout=None) -> str:
+        captured.append({"script": script, "args": list(args or [])})
+        us, rs, gs = "\x1f", "\x1e", "\x1d"
+        in_rows = [r for r in args[1].split(rs) if r]
+        out_rows = [us.join([r.split(us)[0], r.split(us)[1], "FIXED"]) for r in in_rows]
+        return f"Model.xlsx{gs}{rs.join(out_rows)}{gs}0"
+
+    monkeypatch.setattr(server.applescript, "execute_applescript", fake_execute)
+
+    res = await server.excel_live_batch_write_cells(
+        cells=[
+            {
+                "cell": "A10",
+                "value": "FIXED",
+                "sheet_name": "Audit_Log",
+                "bold": True,
+                "italic": False,
+                "font_size": 11,
+                "font_name": "Calibri",
+                "font_color": "#006100",
+                "bg_color": "#C6EFCE",
+                "horizontal": "center",
+                "wrap_text": True,
+            },
+            {
+                "cell": "B10",
+                "value": "Cleared fill",
+                "sheet_name": "Audit_Log",
+                "bg_color": "none",
+            },
+        ]
+    )
+    _assert_strict_json(res)
+    assert res["status"] == "success"
+    payload = captured[0]["args"][1]
+    assert "b=1;i=0;fs=11;fn=Calibri;fc=0,97,0;bg=198,239,206;ha=center;wr=1" in payload
+    assert "bg=none" in payload
+    assert "color of interior object of targetCell" in captured[0]["script"]
+    assert "horizontal align center" in captured[0]["script"]
+
+
+@pytest.mark.asyncio
 async def test_excel_formatting_column_widths_borders_and_no_external_links(tmp_path: Path):
     """Verify explicit column widths, fills, fonts, per-side borders, number formats, freeze panes, and zero external links."""
     import zipfile

@@ -366,8 +366,9 @@ class ExcelWriterMixin:
             or op.get("worksheet_name")
             or op.get("tab")
         )
-        if explicit:
-            return str(explicit).strip()
+        if explicit and str(explicit).strip():
+            # Preserve exact whitespace (e.g. trailing space in native tab names); _get_sheet handles trimmed fallback
+            return str(explicit)
         for key in ("start_cell", "range", "cell_range", "cell", "cells", "range_ref"):
             raw = op.get(key)
             if raw and "!" in str(raw):

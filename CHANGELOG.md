@@ -9,6 +9,24 @@ This project follows [Semantic Versioning (`MAJOR.MINOR.PATCH`)](https://semver.
 
 ---
 
+## [v3.2.0] - 2026-12-21
+
+### Added
+- **Complete Excel Formatting & Worksheet Layout Suite (`batch_format_workbook`, `src/controllers/excel/formatter.py`):** Expands file-level formatting with zero extra MCP tool-count bloat (`31` tools on `EXCEL,COMPACT` + Frontier):
+  - **Cell Polish:** `shrink_to_fit`, outer-perimeter `box_border`/`outer_border`, `clear_formatting`, and safe alignment/wrap aliases (`align`, `valign`, `middle` -> `center`, `wrap`, `text_wrap`).
+  - **Sheet Polish:** `tab_color`, `auto_filter`, `zoom`/`zoom_scale`, and `page_setup` (`orientation`, `fit_to_width`, `fit_to_height`, `print_area`, `print_title_rows`, `print_title_cols`, `center_horizontally`).
+  - **Worksheet Layout Controls:** Overlap-safe `merge_cells`/`unmerge_cells`, `hidden_rows`/`unhide_rows`, `hidden_columns`/`unhide_columns`, and `row_groups`/`column_groups` (native Excel `1 2 3` outline collapse buttons with `outline_summary_below`/`outline_summary_right` while preserving per-column widths).
+  - **Conditional Formatting (`conditional_formatting`):** Supports `cell_is`, `contains_text`/`text`, `formula`, 2/3-color `color_scale`, and `data_bar` rules.
+  - **Native Style & Image Cloning:** `copy_style_from` (clones exact fonts, theme/hex fills, borders, alignments, number formats, and optional column widths/row heights across tabs) and `clone_images_from` (clones floating logos/PNGs across tabs with `BytesIO` re-hydration so source and target tabs all serialize cleanly).
+- **Native Style Discovery (`inspect_workbook(include_styles=True)`, `src/controllers/excel/reader.py`):** Extracts compact native style profiles per sheet (fonts, hex/theme fill colors, borders, alignments, number formats, explicit column widths, row heights, tab color, zoom, gridlines, outline properties, floating image metadata, and merged range counts) without requiring screenshots.
+- **Basic Live AppleScript Styling (`excel_live_batch_write_cells`, `src/integrations/applescript/excel_io.py`):** Supports optional `bold`, `italic`, `font_size`, `font_name`, `font_color`, `bg_color` (including `"none"`), `horizontal`, and `wrap_text` inside the same 1-call live AppleScript batch without closing an open workbook.
+
+### Fixed & Hardened
+- **Trailing-Space Worksheet Name Support (`writer.py`, `excel_controller.py`):** Preserves exact leading/trailing spaces on native worksheet names in batch operations and adds trimmed lookup fallback in `_get_sheet`.
+- **Expanded Automated Test Suite:** Grew test coverage to **92 passing tests** across all 5 suites (`test_basic.py`, `test_excel.py`, `test_frontier_mode.py`, `test_antigravity_suite.py`, `test_word_excel_rw.py`) and synced Antigravity plugins and Settings Apps to `v3.2.0`.
+
+---
+
 ## [v3.1.1] - 2026-12-21
 
 ### Enhanced

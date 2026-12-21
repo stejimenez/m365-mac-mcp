@@ -118,11 +118,16 @@ class ExcelController(
         wb = entry["workbook_object"]
         if not sheet_name:
             return wb.active
-        if sheet_name not in wb.sheetnames:
-            raise ValueError(
-                f"Worksheet '{sheet_name}' not found. Available sheets: {wb.sheetnames}"
-            )
-        return wb[sheet_name]
+        if sheet_name in wb.sheetnames:
+            return wb[sheet_name]
+        # Fallback for worksheets whose native tab name has leading/trailing spaces
+        trimmed = str(sheet_name).strip()
+        for existing in wb.sheetnames:
+            if existing.strip() == trimmed:
+                return wb[existing]
+        raise ValueError(
+            f"Worksheet '{sheet_name}' not found. Available sheets: {wb.sheetnames}"
+        )
 
     async def _save_working_copy(self, entry: Dict[str, Any]) -> None:
         """Mark workbook dirty in memory; defer disk serialization until save_workbook."""

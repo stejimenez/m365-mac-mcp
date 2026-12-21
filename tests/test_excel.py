@@ -415,3 +415,263 @@ async def test_ooxml_vml_comment_namespace_normalization(tmp_path):
         assert "<v:shape" in vml_text
         assert "<o:shapelayout" in vml_text
         assert "<x:ClientData" in vml_text
+
+
+@pytest.mark.asyncio
+async def test_batch_format_outline_groups_hidden_merges_image_cloning_and_trailing_space(tmp_path):
+    """Verify outline groups, hidden rows/cols, overlap-safe merges, image cloning, inspect_workbook image metadata, and trailing-space tab names."""
+    import base64
+    import io
+    import zipfile
+    from openpyxl import Workbook, load_workbook
+    from openpyxl.drawing.image import Image as OpenpyxlImage
+
+    # Valid 1x1 transparent PNG
+    png_bytes = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+    )
+
+    src = tmp_path / "layout_src.xlsx"
+    wb = Workbook()
+    ws_is = wb.active
+    ws_is.title = "Income Statement"
+    ws_is["A1"] = "Entity"
+    ws_is["A2"] = "Title"
+    img = OpenpyxlImage(io.BytesIO(png_bytes))
+    img.width = 180
+    img.height = 40
+    ws_is.add_image(img, "B1")
+
+    ws_new = wb.create_sheet("Depreciation")
+    ws_new["A1"] = "Entity"
+    ws_new["A2"] = "Title"
+    ws_new["A8"] = "Year Index Helper"
+    ws_new.merge_cells("A1:E1")  # Prior overlapping merge to test overlap-safe re-merge
+
+    ws_space = wb.create_sheet("Satell Unit Forecast (S-Curve) ")
+    ws_space["A1"] = "Trailing Space Tab"
+    wb.save(str(src))
+
+    excel = ExcelController(applescript=None)
+    opened = await excel.open_workbook(str(src))
+    wid = opened["workbook_id"]
+    out = tmp_path / "layout_out.xlsx"
+    try:
+        # 1. inspect_workbook surfaces image metadata on Income Statement
+        insp = await excel.inspect_workbook(workbook_id=wid, sheet_names=["Income Statement"])
+        assert insp["status"] == "success"
+        is_meta = insp["sheets"][0]
+        assert len(is_meta["images"]) == 1
+        assert is_meta["images"][0]["index"] == 0
+        assert is_meta["images"][0]["from_cell"] == "B1"
+
+        # 2. Batch format: merges, hidden rows/cols, outline groups, image cloning, and trailing-space tab
+        fmt_res = await excel.batch_format_workbook(
+            workbook_id=wid,
+            operations=[
+                {
+                    "sheet_name": "Depreciation",
+                    "column_widths": {"L:O": 14},
+                    "merge_cells": ["A1:P1", "A2:P2"],
+                    "hidden_rows": [8],
+                    "hidden_columns": ["H"],
+                    "row_groups": [{"start": 20, "end": 25, "outline_level": 1, "hidden": True}],
+                    "column_groups": [{"start": "L", "end": "O", "outline_level": 1, "hidden": False}],
+                    "outline_summary_below": False,
+                    "outline_summary_right": True,
+                    "clone_images_from": {"source_sheet": "Income Statement", "image_indices": [0]},
+                    "show_gridlines": False,
+                },
+                {
+                    "sheet_name": "Satell Unit Forecast (S-Curve) ",
+                    "clone_images_from": {"source_sheet": "Income Statement", "image_indices": [0]},
+                    "show_gridlines": False,
+                },
+            ],
+        )
+        assert fmt_res["status"] == "success"
+        assert fmt_res["sheets_formatted"] == 2
+        dep_sum = fmt_res["sheets"][0]
+        assert dep_sum["merged_ranges_applied"] == 2
+        assert dep_sum["rows_visibility_updated"] == 1
+        assert dep_sum["columns_visibility_updated"] == 1
+        assert dep_sum["outline_groups_applied"] == 2
+        assert dep_sum["images_cloned"] == 1
+        assert fmt_res["sheets"][1]["sheet_name"] == "Satell Unit Forecast (S-Curve) "
+        assert fmt_res["sheets"][1]["images_cloned"] == 1
+
+        save_res = await excel.save_workbook(workbook_id=wid, file_path=str(out))
+        assert save_res["status"] == "success"
+    finally:
+        await excel.close_workbook(wid)
+
+    # 3. Verify round-tripped OOXML integrity & persisted features
+    with zipfile.ZipFile(out, "r") as zf:
+        assert zf.testzip() is None
+        media = [n for n in zf.namelist() if n.startswith("xl/media/")]
+        assert len(media) >= 2  # Independent image files for Income Statement + Depreciation
+
+    wb_check = load_workbook(str(out))
+    ws_d = wb_check["Depreciation"]
+    merged_strs = {str(r) for r in ws_d.merged_cells.ranges}
+    assert "A1:P1" in merged_strs and "A2:P2" in merged_strs
+    assert "A1:E1" not in merged_strs  # Overlapping prior merge cleanly replaced
+    assert ws_d.row_dimensions[8].hidden is True
+    assert ws_d.column_dimensions["H"].hidden is True
+    assert ws_d.row_dimensions[20].outlineLevel == 1 and ws_d.row_dimensions[20].hidden is True
+    assert ws_d.row_dimensions[25].outlineLevel == 1 and ws_d.row_dimensions[25].hidden is True
+    assert ws_d.column_dimensions["L"].outlineLevel == 1 and ws_d.column_dimensions["L"].width == 14
+    assert ws_d.column_dimensions["O"].outlineLevel == 1 and ws_d.column_dimensions["O"].width == 14
+    assert ws_d.sheet_properties.outlinePr.summaryBelow is False
+    assert ws_d.sheet_properties.outlinePr.summaryRight is True
+    assert ws_d.views.sheetView[0].showGridLines is False
+    assert len(ws_d._images) == 1
+    assert ws_d._images[0].anchor._from.col == 1 and ws_d._images[0].anchor._from.row == 0
+    assert len(wb_check["Satell Unit Forecast (S-Curve) "]._images) == 1
+    assert wb_check["Satell Unit Forecast (S-Curve) "].views.sheetView[0].showGridLines is False
+
+
+@pytest.mark.asyncio
+async def test_complete_excel_formatting_suite_and_native_style_discovery(tmp_path):
+    """Verify shrink_to_fit, box_border, clear_formatting, middle->center alias, tab_color, auto_filter, zoom, page_setup, conditional_formatting, copy_style_from, and inspect_workbook(include_styles=True)."""
+    import zipfile
+    from openpyxl import Workbook, load_workbook
+    from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+
+    src = tmp_path / "style_suite_src.xlsx"
+    wb = Workbook()
+    ws_src = wb.active
+    ws_src.title = "Native_IS"
+    ws_src["A1"] = "Entity Name"
+    ws_src["A1"].font = Font(name="Calibri", size=14, bold=True, color="112233")
+    ws_src["A1"].fill = PatternFill(start_color="C6EFCE", end_color="C6EFCE", fill_type="solid")
+    ws_src["A1"].border = Border(bottom=Side(style="medium", color="000000"))
+    ws_src["A1"].alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+    ws_src["B2"] = 12500.5
+    ws_src["B2"].number_format = "$#,##0.00"
+    ws_src.column_dimensions["A"].width = 28.0
+    ws_src.row_dimensions[1].height = 24.0
+    ws_src.sheet_properties.tabColor = "2E7D32"
+    ws_src.views.sheetView[0].showGridLines = False
+
+    ws_tgt = wb.create_sheet("New_Tab")
+    ws_tgt["A1"] = "Entity Name"
+    ws_tgt["B2"] = -450.0
+    ws_tgt["C2"] = "FAIL"
+    ws_tgt["D5"] = "Old Bold Red"
+    ws_tgt["D5"].font = Font(bold=True, color="FF0000")
+    ws_tgt["D5"].fill = PatternFill(start_color="FFFF00", end_color="FFFF00", fill_type="solid")
+    wb.save(str(src))
+
+    excel = ExcelController(applescript=None)
+    opened = await excel.open_workbook(str(src))
+    wid = opened["workbook_id"]
+    out = tmp_path / "style_suite_out.xlsx"
+    try:
+        # 1. Native Style Discovery via inspect_workbook(include_styles=True)
+        insp = await excel.inspect_workbook(workbook_id=wid, sheet_names=["Native_IS"], include_styles=True)
+        assert insp["status"] == "success"
+        sp = insp["sheets"][0]["style_profile"]
+        assert sp["show_gridlines"] is False
+        assert sp["tab_color"] == "#2E7D32"
+        assert sp["column_widths"]["A"] == 28.0
+        assert sp["row_heights"]["1"] == 24.0
+        a1_sample = next(s for s in sp["sampled_cells"] if s["cell"] == "A1")
+        assert a1_sample["font"]["name"] == "Calibri"
+        assert a1_sample["font"]["bold"] is True
+        assert a1_sample["font"]["color"] == "#112233"
+        assert a1_sample["fill"] == "#C6EFCE"
+        assert a1_sample["alignment"]["wrap_text"] is True
+        assert "bottom" in a1_sample["border"]
+
+        # 2. Apply full formatting suite on New_Tab
+        fmt = await excel.batch_format_workbook(
+            workbook_id=wid,
+            operations=[
+                {
+                    "sheet_name": "New_Tab",
+                    "copy_style_from": {
+                        "source_sheet": "Native_IS",
+                        "source_range": "A1:B2",
+                        "target_cell": "A1",
+                        "copy_widths": True,
+                        "copy_heights": True,
+                    },
+                    "styles": [
+                        {
+                            "range": "A4:C6",
+                            "box_border": {"style": "medium", "color": "#1F4E79"},
+                            "valign": "middle",
+                            "align": "center",
+                            "wrap": True,
+                            "shrink_to_fit": True,
+                        },
+                        {
+                            "range": "D5",
+                            "clear_formatting": True,
+                        },
+                    ],
+                    "tab_color": "#1565C0",
+                    "auto_filter": "A1:C6",
+                    "zoom": 90,
+                    "page_setup": {
+                        "orientation": "landscape",
+                        "fit_to_width": 1,
+                        "fit_to_height": 0,
+                        "print_area": "A1:D10",
+                        "print_title_rows": "1:2",
+                        "center_horizontally": True,
+                    },
+                    "conditional_formatting": [
+                        {"type": "cell_is", "range": "B2:B6", "operator": "lessThan", "formula": "0", "font_color": "#9C0006", "bg_color": "#FFC7CE"},
+                        {"type": "contains_text", "range": "C2:C6", "text": "FAIL", "font_color": "#9C0006", "bg_color": "#FFC7CE", "bold": True},
+                        {"type": "color_scale", "range": "B2:B6", "min_color": "#F8696B", "mid_color": "#FFEB84", "max_color": "#63BE7B"},
+                        {"type": "data_bar", "range": "B2:B6", "color": "#638EC6"},
+                    ],
+                }
+            ],
+        )
+        assert fmt["status"] == "success"
+        sh_res = fmt["sheets"][0]
+        assert sh_res["styles_copied_cells"] >= 2
+        assert sh_res["conditional_formatting_rules_added"] == 4
+
+        save_res = await excel.save_workbook(workbook_id=wid, file_path=str(out))
+        assert save_res["status"] == "success"
+    finally:
+        await excel.close_workbook(wid)
+
+    with zipfile.ZipFile(out, "r") as zf:
+        assert zf.testzip() is None
+
+    wb_re = load_workbook(str(out))
+    ws_n = wb_re["New_Tab"]
+    # Cloned native styles + widths/heights
+    assert ws_n["A1"].font.name == "Calibri" and ws_n["A1"].font.bold is True
+    assert ws_n["A1"].fill.start_color.rgb.endswith("C6EFCE")
+    assert ws_n["B2"].number_format == "$#,##0.00"
+    assert ws_n.column_dimensions["A"].width == 28.0
+    assert ws_n.row_dimensions[1].height == 24.0
+    # Outer box_border only on perimeter (B5 interior cell has no border!)
+    assert ws_n["A4"].border.top.style == "medium" and ws_n["A4"].border.left.style == "medium"
+    assert ws_n["A4"].border.bottom.style is None and ws_n["A4"].border.right.style is None
+    assert ws_n["C6"].border.bottom.style == "medium" and ws_n["C6"].border.right.style == "medium"
+    assert ws_n["B5"].border.top.style is None and ws_n["B5"].border.left.style is None
+    # Alignment aliases + shrink_to_fit
+    assert ws_n["A4"].alignment.vertical == "center"
+    assert ws_n["A4"].alignment.horizontal == "center"
+    assert ws_n["A4"].alignment.wrap_text is True
+    assert ws_n["A4"].alignment.shrink_to_fit is True
+    # clear_formatting stripped D5
+    assert not ws_n["D5"].font.bold
+    assert ws_n["D5"].fill.fill_type is None
+    # Sheet polish + conditional formatting
+    assert ws_n.sheet_properties.tabColor.rgb.endswith("1565C0")
+    assert ws_n.auto_filter.ref == "A1:C6"
+    assert ws_n.views.sheetView[0].zoomScale == 90
+    assert ws_n.page_setup.orientation == ws_n.ORIENTATION_LANDSCAPE
+    assert ws_n.page_setup.fitToWidth == 1
+    assert ws_n.print_title_rows == "$1:$2"
+    assert sum(len(cf.rules) for cf in ws_n.conditional_formatting) == 4
+
+

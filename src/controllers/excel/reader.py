@@ -374,6 +374,136 @@ class ExcelReaderMixin:
             "tables": tables_out,
         })
 
+    @staticmethod
+    def _describe_color(color_obj: Any) -> Optional[str]:
+        """Return clean '#RRGGBB' hex or 'theme:<idx>(tint=<val>)' descriptor for an openpyxl Color."""
+        if color_obj is None:
+            return None
+        ctype = getattr(color_obj, "type", None)
+        if ctype == "rgb":
+            rgb = str(getattr(color_obj, "rgb", "") or "")
+            if len(rgb) == 8 and rgb != "00000000":
+                return f"#{rgb[2:].upper()}"
+            if len(rgb) == 6:
+                return f"#{rgb.upper()}"
+        elif ctype == "theme":
+            tint = getattr(color_obj, "tint", 0.0) or 0.0
+            return f"theme:{color_obj.theme}(tint={tint:+.2f})" if abs(tint) > 1e-4 else f"theme:{color_obj.theme}"
+        elif ctype == "indexed":
+            idx = getattr(color_obj, "indexed", None)
+            if idx is not None and idx not in (64, 65):
+                return f"indexed:{idx}"
+        return None
+
+    @classmethod
+    def _extract_sheet_style_profile(cls, ws: Any, max_samples: int = 30) -> Dict[str, Any]:
+        """Extract compact native visual styling fingerprint for a worksheet (no screenshots needed)."""
+        view = ws.views.sheetView[0] if getattr(ws, "views", None) and ws.views.sheetView else None
+        outline_pr = getattr(getattr(ws, "sheet_properties", None), "outlinePr", None)
+        tab_c = cls._describe_color(getattr(getattr(ws, "sheet_properties", None), "tabColor", None))
+
+        col_widths: Dict[str, float] = {}
+        for col_k, dim in list(ws.column_dimensions.items())[:60]:
+            if dim.width is not None:
+                col_widths[str(col_k)] = round(float(dim.width), 2)
+
+        row_heights: Dict[str, float] = {}
+        for row_k, dim in list(ws.row_dimensions.items())[:40]:
+            if dim.height is not None:
+                row_heights[str(row_k)] = round(float(dim.height), 2)
+
+        # Sample representative non-empty cells (top rows 1..15 + distinct styled cells below)
+        sampled_cells: List[Dict[str, Any]] = []
+        seen_sigs: set[str] = set()
+        max_scan_r = min(ws.max_row or 1, 120)
+        max_scan_c = min(ws.max_column or 1, 55)
+        for r in range(1, max_scan_r + 1):
+            if len(sampled_cells) >= max_samples:
+                break
+            for c in range(1, max_scan_c + 1):
+                if len(sampled_cells) >= max_samples:
+                    break
+                cell = ws.cell(row=r, column=c)
+                if cell.value is None and not (cell.fill and cell.fill.fill_type):
+                    continue
+                f = cell.font
+                font_d: Dict[str, Any] = {}
+                if f:
+                    if f.name:
+                        font_d["name"] = f.name
+                    if f.size is not None:
+                        font_d["size"] = f.size
+                    if f.bold:
+                        font_d["bold"] = True
+                    if f.italic:
+                        font_d["italic"] = True
+                    fc = cls._describe_color(f.color)
+                    if fc:
+                        font_d["color"] = fc
+
+                fill_d = None
+                if cell.fill and cell.fill.fill_type and cell.fill.fill_type != "none":
+                    bg = cls._describe_color(cell.fill.start_color)
+                    fill_d = bg or cell.fill.fill_type
+
+                border_d: Dict[str, str] = {}
+                if cell.border:
+                    for side_name in ("top", "bottom", "left", "right"):
+                        side_obj = getattr(cell.border, side_name, None)
+                        if side_obj and side_obj.style:
+                            sc = cls._describe_color(side_obj.color)
+                            border_d[side_name] = f"{side_obj.style}({sc})" if sc else str(side_obj.style)
+
+                align_d: Dict[str, Any] = {}
+                if cell.alignment:
+                    if cell.alignment.horizontal:
+                        align_d["horizontal"] = cell.alignment.horizontal
+                    if cell.alignment.vertical:
+                        align_d["vertical"] = cell.alignment.vertical
+                    if cell.alignment.wrap_text:
+                        align_d["wrap_text"] = True
+                    if cell.alignment.indent:
+                        align_d["indent"] = cell.alignment.indent
+
+                nf = cell.number_format if (cell.number_format and cell.number_format != "General") else None
+                sig = f"{r <= 10}|{font_d}|{fill_d}|{border_d}|{align_d}|{nf}"
+                if sig in seen_sigs:
+                    continue
+                seen_sigs.add(sig)
+                entry: Dict[str, Any] = {"cell": f"{get_column_letter(c)}{r}"}
+                if isinstance(cell.value, str) and cell.value.strip():
+                    entry["label"] = cell.value.strip()[:40]
+                if font_d:
+                    entry["font"] = font_d
+                if fill_d:
+                    entry["fill"] = fill_d
+                if border_d:
+                    entry["border"] = border_d
+                if align_d:
+                    entry["alignment"] = align_d
+                if nf:
+                    entry["number_format"] = nf
+                sampled_cells.append(entry)
+
+        profile: Dict[str, Any] = {
+            "show_gridlines": bool(view.showGridLines) if (view is not None and view.showGridLines is not None) else True,
+            "sampled_cells": sampled_cells,
+        }
+        if tab_c:
+            profile["tab_color"] = tab_c
+        if view is not None and view.zoomScale is not None:
+            profile["zoom_scale"] = int(view.zoomScale)
+        if outline_pr is not None:
+            if outline_pr.summaryBelow is not None:
+                profile["outline_summary_below"] = bool(outline_pr.summaryBelow)
+            if outline_pr.summaryRight is not None:
+                profile["outline_summary_right"] = bool(outline_pr.summaryRight)
+        if col_widths:
+            profile["column_widths"] = col_widths
+        if row_heights:
+            profile["row_heights"] = row_heights
+        return profile
+
     async def inspect_workbook(
         self,
         workbook_id: Optional[str] = None,
@@ -383,6 +513,7 @@ class ExcelReaderMixin:
         max_cols_per_sheet: int = 20,
         include_formulas: bool = True,
         include_evaluated: bool = True,
+        include_styles: bool = False,
     ) -> Dict[str, Any]:
         """Inspect all (or selected) worksheets (structure, headers, sparse formulas, cached values, tables) in ONE read-only call."""
         if not workbook_id and not file_path:
@@ -514,6 +645,31 @@ class ExcelReaderMixin:
                     dv_count = len(ws.data_validations.dataValidation)
                     if dv_count:
                         sheet_info["data_validation_count"] = dv_count
+                    ws_images = list(getattr(ws, "_images", []) or [])
+                    if ws_images:
+                        img_meta = []
+                        for idx, im in enumerate(ws_images):
+                            anc = getattr(im, "anchor", None)
+                            frm = getattr(anc, "_from", None)
+                            to = getattr(anc, "to", None)
+                            item_m: Dict[str, Any] = {
+                                "index": idx,
+                                "format": getattr(im, "format", None),
+                                "width": getattr(im, "width", None),
+                                "height": getattr(im, "height", None),
+                            }
+                            if frm is not None and hasattr(frm, "col") and hasattr(frm, "row"):
+                                item_m["from_cell"] = f"{get_column_letter(int(frm.col) + 1)}{int(frm.row) + 1}"
+                            if to is not None and hasattr(to, "col") and hasattr(to, "row"):
+                                item_m["to_cell"] = f"{get_column_letter(int(to.col) + 1)}{int(to.row) + 1}"
+                            img_meta.append(item_m)
+                        sheet_info["images"] = img_meta
+                    merged_list = [str(r) for r in ws.merged_cells.ranges]
+                    if merged_list:
+                        sheet_info["merged_ranges_count"] = len(merged_list)
+                        sheet_info["merged_ranges_sample"] = merged_list[:20]
+                    if include_styles:
+                        sheet_info["style_profile"] = self._extract_sheet_style_profile(ws)
                     if truncated_rows or truncated_cols:
                         sheet_info["truncated"] = True
                     sheet_info["values"] = unified_values
