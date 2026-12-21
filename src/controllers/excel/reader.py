@@ -243,34 +243,59 @@ class ExcelReaderMixin:
 
     @staticmethod
     def _ensure_valid_excel_table_headers(wb: Any) -> List[str]:
-        """Ensure every Excel Table header cell is non-empty, non-formula, and unique.
+        """Ensure every Excel Table header cell is non-empty, non-formula, unique, and synced with tableColumns.
 
         Microsoft Excel refuses to open .xlsx files (Parameter error -50 / repair prompt)
-        when an OOXML Table has a blank, formula, or duplicate column header.
+        when an OOXML Table has a blank, formula, or duplicate column header, or when a
+        worksheet header cell differs from its corresponding <tableColumn name="..."/>.
         """
         repaired: List[str] = []
         for ws in wb.worksheets:
             for tbl in ws.tables.values():
+                if getattr(tbl, "headerRowCount", 1) == 0:
+                    continue
                 try:
                     min_col, min_row, max_col, _ = range_boundaries(tbl.ref)
                 except Exception:
                     continue
+                table_cols = list(getattr(tbl, "tableColumns", None) or [])
                 seen: set[str] = set()
                 for offset, col_idx in enumerate(range(min_col, max_col + 1), start=1):
                     cell = ws.cell(row=min_row, column=col_idx)
                     raw = cell.value
-                    header = str(raw).strip() if raw is not None else ""
-                    if not header or header.startswith("="):
-                        header = f"Column{offset}"
+                    if isinstance(raw, str):
+                        stripped = raw.strip()
+                        if not stripped or stripped.startswith("="):
+                            header = f"Column{offset}"
+                            cell.value = header
+                            repaired.append(f"{ws.title}!{cell.coordinate} -> '{header}'")
+                        else:
+                            # Keep valid existing strings verbatim (including legacy trailing spaces)
+                            # so existing OOXML tableColumn definitions stay in sync.
+                            header = raw
+                    else:
+                        stripped = str(raw).strip() if raw is not None else ""
+                        if not stripped or stripped.startswith("="):
+                            header = f"Column{offset}"
+                            repaired.append(f"{ws.title}!{cell.coordinate} -> '{header}'")
+                        else:
+                            header = stripped
                         cell.value = header
-                        repaired.append(f"{ws.title}!{cell.coordinate} -> '{header}'")
                     base = header
                     suffix = 2
                     while header.lower() in seen:
                         header = f"{base}_{suffix}"
                         suffix += 1
-                    if not isinstance(raw, str) or header != raw:
+                    if cell.value != header:
                         cell.value = header
+                        repaired.append(f"{ws.title}!{cell.coordinate} -> '{header}'")
+                    if offset - 1 < len(table_cols):
+                        col_def = table_cols[offset - 1]
+                        if getattr(col_def, "name", None) != header:
+                            col_def.name = header
+                            repaired.append(
+                                f"{ws.title}!{tbl.name}[{offset}] tableColumn -> '{header}'"
+                            )
                     seen.add(header.lower())
         return repaired
 

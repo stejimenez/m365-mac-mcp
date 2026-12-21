@@ -350,3 +350,215 @@ async def test_frontier_regex_redos_guards_and_read_sheets_annotation(tmp_path: 
     assert res_full["anyof_tools"] == []
 
 
+@pytest.mark.asyncio
+async def test_frontier_map_hashes_and_diff_workbooks(tmp_path: Path):
+    """excel_frontier_map emits per-sheet structure/value hashes and excel_frontier_diff separates direct edits from cascading recalculations."""
+    import openpyxl
+
+    base_path = tmp_path / "base.xlsx"
+    curr_path = tmp_path / "curr.xlsx"
+
+    def _make_wb(path: Path, rent: float, add_new_tab: bool = False, extra_formula_edit: bool = False):
+        wb = openpyxl.Workbook()
+        ws_a = wb.active
+        ws_a.title = "Assumptions"
+        ws_a["A1"] = "Driver"
+        ws_a["B1"] = "Value"
+        ws_a["A2"] = "Plant Rent"
+        ws_a["B2"] = rent
+        ws_a["A3"] = "Tax Rate"
+        ws_a["B3"] = 0.25
+
+        ws_p = wb.create_sheet("PnL")
+        ws_p["A1"] = "Line"
+        ws_p["B1"] = "Y1"
+        ws_p["A2"] = "Rent Expense"
+        ws_p["B2"] = "=Assumptions!B2*12" if not extra_formula_edit else "=Assumptions!B2*10"
+
+        ws_u = wb.create_sheet("Untouched")
+        ws_u["A1"] = "Note"
+        ws_u["B1"] = "Static reference"
+
+        if add_new_tab:
+            ws_n = wb.create_sheet("Audit_Log")
+            ws_n["A1"] = "Check"
+            ws_n["B1"] = "PASS"
+
+        wb.save(path)
+
+    _make_wb(base_path, rent=19.0)
+    _make_wb(curr_path, rent=25.0, add_new_tab=True)
+
+    excel = ExcelController()
+    analyzer = FrontierExcelAnalyzer(excel, AsyncMock())
+
+    # 1. Map emits deterministic 12-char hashes
+    m_base = await analyzer.map_workbook(file_path=str(base_path))
+    m_curr = await analyzer.map_workbook(file_path=str(curr_path))
+    assert len(m_base["workbook_structure_hash"]) == 12
+    assert len(m_base["workbook_value_hash"]) == 12
+    base_by_name = {s["sheet_name"]: s for s in m_base["sheets"]}
+    curr_by_name = {s["sheet_name"]: s for s in m_curr["sheets"]}
+    assert base_by_name["Assumptions"]["structure_hash"] != curr_by_name["Assumptions"]["structure_hash"]
+    assert base_by_name["PnL"]["structure_hash"] == curr_by_name["PnL"]["structure_hash"]
+    assert base_by_name["Untouched"]["structure_hash"] == curr_by_name["Untouched"]["structure_hash"]
+
+    # 2. Identical diff fast path
+    same = await analyzer.diff_workbooks(
+        baseline_file_path=str(base_path), current_file_path=str(base_path)
+    )
+    assert same["identical"] is True
+    assert same["recommended_sheets_to_audit"] == []
+    assert same["summary"]["total_direct_edits"] == 0
+
+    # 3. Direct input edit + added sheet + untouched sheet skipped
+    diff = await analyzer.diff_workbooks(
+        baseline_file_path=str(base_path), current_file_path=str(curr_path)
+    )
+    assert diff["identical"] is False
+    assert diff["added_sheets"] == ["Audit_Log"]
+    assert diff["removed_sheets"] == []
+    assert "Untouched" in diff["unchanged_sheets"]
+    assert len(diff["directly_edited_sheets"]) == 1
+    ed = diff["directly_edited_sheets"][0]
+    assert ed["sheet_name"] == "Assumptions"
+    assert ed["total_direct_edits"] == 1
+    assert ed["direct_edits"][0]["cell"] == "B2"
+    assert ed["direct_edits"][0]["edit_type"] == "input_changed"
+    assert ed["direct_edits"][0]["old"] == 19
+    assert ed["direct_edits"][0]["new"] == 25
+    assert "PnL" in diff["downstream_impacted_sheets"]
+    assert set(diff["recommended_sheets_to_audit"]) == {"Assumptions", "Audit_Log"}
+
+
+@pytest.mark.asyncio
+async def test_frontier_diff_cascading_recalc_and_new_errors():
+    """excel_frontier_diff separates cascading recalculated formula outputs from direct edits and flags new downstream Excel errors."""
+    from frontier.snapshot_cache import SheetSnapshot, WorkbookSnapshot
+
+    base_snap = WorkbookSnapshot(
+        source_key="base",
+        file_path="/tmp/base.xlsx",
+        workbook_id=None,
+        sheet_order=["Assumptions", "PnL", "Static"],
+        sheets={
+            "Assumptions": SheetSnapshot(
+                name="Assumptions",
+                hidden=False,
+                max_row=2,
+                max_col=2,
+                values={(1, 1): "Driver", (1, 2): "Val", (2, 1): "Units", (2, 2): 100},
+            ),
+            "PnL": SheetSnapshot(
+                name="PnL",
+                hidden=False,
+                max_row=3,
+                max_col=2,
+                values={(1, 1): "Metric", (1, 2): "Y1", (2, 1): "Rev", (2, 2): 1000, (3, 1): "Margin", (3, 2): 0.25},
+                formulas={(2, 2): "=Assumptions!B2*10", (3, 2): "=100/Assumptions!B2"},
+            ),
+            "Static": SheetSnapshot(
+                name="Static",
+                hidden=False,
+                max_row=1,
+                max_col=1,
+                values={(1, 1): "Unchanged"},
+            ),
+        },
+        external_links_count=0,
+        engine="openpyxl",
+        loaded_at=0.0,
+    )
+
+    curr_snap = WorkbookSnapshot(
+        source_key="curr",
+        file_path="/tmp/curr.xlsx",
+        workbook_id=None,
+        sheet_order=["Assumptions", "PnL", "Static"],
+        sheets={
+            "Assumptions": SheetSnapshot(
+                name="Assumptions",
+                hidden=False,
+                max_row=2,
+                max_col=2,
+                values={(1, 1): "Driver", (1, 2): "Val", (2, 1): "Units", (2, 2): 0},
+            ),
+            "PnL": SheetSnapshot(
+                name="PnL",
+                hidden=False,
+                max_row=3,
+                max_col=2,
+                values={(1, 1): "Metric", (1, 2): "Y1", (2, 1): "Rev", (2, 2): 0, (3, 1): "Margin", (3, 2): "#DIV/0!"},
+                formulas={(2, 2): "=Assumptions!B2*10", (3, 2): "=100/Assumptions!B2"},
+            ),
+            "Static": SheetSnapshot(
+                name="Static",
+                hidden=False,
+                max_row=1,
+                max_col=1,
+                values={(1, 1): "Unchanged"},
+            ),
+        },
+        external_links_count=0,
+        engine="openpyxl",
+        loaded_at=0.0,
+    )
+
+    # Downstream PnL has identical structure_hash, different value_hash
+    assert base_snap.sheets["PnL"].structure_hash == curr_snap.sheets["PnL"].structure_hash
+    assert base_snap.sheets["PnL"].value_hash != curr_snap.sheets["PnL"].value_hash
+
+    analyzer = FrontierExcelAnalyzer(ExcelController(), AsyncMock())
+
+    async def _fake_get_snapshot(excel_ctrl, file_path=None, workbook_id=None):
+        return (base_snap, True) if file_path == "/tmp/base.xlsx" else (curr_snap, True)
+
+    analyzer.cache.get_snapshot = _fake_get_snapshot  # type: ignore[method-assign]
+
+    diff = await analyzer.diff_workbooks(
+        baseline_file_path="/tmp/base.xlsx",
+        current_file_path="/tmp/curr.xlsx",
+    )
+    assert diff["unchanged_sheets"] == ["Static"]
+    assert len(diff["directly_edited_sheets"]) == 1
+    assert diff["directly_edited_sheets"][0]["sheet_name"] == "Assumptions"
+    assert len(diff["cascading_recalc_sheets"]) == 1
+    casc = diff["cascading_recalc_sheets"][0]
+    assert casc["sheet_name"] == "PnL"
+    assert casc["recalculated_cell_count"] == 2
+    assert casc["new_excel_error_count"] == 1
+    assert casc["new_excel_errors"][0]["cell"] == "B3"
+    assert casc["new_excel_errors"][0]["error"] == "#DIV/0!"
+    # Both Assumptions (direct edit) and PnL (new error) are recommended for targeted audit
+    assert diff["recommended_sheets_to_audit"] == ["Assumptions", "PnL"]
+
+
+@pytest.mark.asyncio
+async def test_frontier_array_formula_and_empty_string_stability(tmp_path: Path):
+    """ArrayFormula objects and empty strings ('') produce deterministic hashes and zero false-positive diffs."""
+    import openpyxl
+    from openpyxl.worksheet.formula import ArrayFormula
+
+    p1 = tmp_path / "arr1.xlsx"
+    p2 = tmp_path / "arr2.xlsx"
+    for p, include_empty in ((p1, True), (p2, False)):
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "Model"
+        ws["A1"] = "Header"
+        ws["A2"] = ArrayFormula("A2", '=CONCAT("Q", 1)')
+        if include_empty:
+            ws["B2"] = ""
+        wb.save(p)
+
+    analyzer = FrontierExcelAnalyzer(ExcelController(), AsyncMock())
+    diff = await analyzer.diff_workbooks(
+        baseline_file_path=str(p1), current_file_path=str(p2)
+    )
+    assert diff["identical"] is True
+    assert diff["summary"]["total_direct_edits"] == 0
+    assert diff["unchanged_sheets"] == ["Model"]
+
+
+
+

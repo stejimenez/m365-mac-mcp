@@ -1,7 +1,7 @@
 """
 Tool registration hook for isolated Frontier Mode (M365_MCP_MODE=frontier).
 
-Registers 5 read-only Frontier Excel tools via the server's existing `_tool`
+Registers 6 read-only Frontier Excel tools via the server's existing `_tool`
 decorator so they inherit compact JSON serialization, MCP readOnlyHint annotations,
 schema compaction, debug wire logging, and profile gating (active on ALL, EXCEL,
 and EXCEL,COMPACT; skipped on non-Excel profiles like WORD,POWERPOINT).
@@ -18,6 +18,7 @@ FRONTIER_TOOL_NAMES = (
     "excel_frontier_search",
     "excel_frontier_trace",
     "excel_frontier_audit",
+    "excel_frontier_diff",
 )
 
 _PURE_READ_ONLY_FRONTIER_TOOLS = (
@@ -25,6 +26,7 @@ _PURE_READ_ONLY_FRONTIER_TOOLS = (
     "excel_frontier_search",
     "excel_frontier_trace",
     "excel_frontier_audit",
+    "excel_frontier_diff",
 )
 
 
@@ -35,7 +37,7 @@ def register_frontier_tools(
     error_response_fn: Callable[[str, Exception], Dict[str, Any]],
     read_only_tools_set: Set[str],
 ) -> Dict[str, Callable[..., Any]]:
-    """Register the 5 Frontier Excel tools and return a name->callable dict."""
+    """Register the 6 Frontier Excel tools and return a name->callable dict."""
     analyzer = FrontierExcelAnalyzer(excel_controller, applescript_bridge)
     read_only_tools_set.update(_PURE_READ_ONLY_FRONTIER_TOOLS)
     if not DEFAULT_CONFIG.get("enable_applescript", True):
@@ -47,7 +49,7 @@ def register_frontier_tools(
         workbook_id: Optional[str] = None,
         include_dependency_graph: bool = True,
     ) -> Dict[str, Any]:
-        """Frontier Mode: Instant 15-25 tab workbook TOC (dimensions, hidden state, formula/uncached counts, header previews, and cross-sheet dependency graph)."""
+        """Frontier Mode: Instant 15-25 tab workbook TOC (dimensions, hidden state, formula/uncached counts, per-sheet structure/value hashes, header previews, and cross-sheet dependency graph)."""
         try:
             return await analyzer.map_workbook(
                 file_path=file_path,
@@ -157,10 +159,31 @@ def register_frontier_tools(
         except Exception as exc:
             return error_response_fn("excel_frontier_audit", exc)
 
+    @tool_decorator(app="excel", compact=True)
+    async def excel_frontier_diff(
+        baseline_file_path: str,
+        current_file_path: Optional[str] = None,
+        current_workbook_id: Optional[str] = None,
+        sheet_names: Optional[List[str]] = None,
+        max_edits_per_sheet: int = 50,
+    ) -> Dict[str, Any]:
+        """Frontier Mode: Fast 1-call diff comparing a baseline workbook (such as a verified checkpoint) against the current workbook, separating direct user input/formula edits from cascading recalculation counts, flagging new Excel errors, skipping untouched tabs, and listing recommended_sheets_to_audit."""
+        try:
+            return await analyzer.diff_workbooks(
+                baseline_file_path=baseline_file_path,
+                current_file_path=current_file_path,
+                current_workbook_id=current_workbook_id,
+                sheet_names=sheet_names,
+                max_edits_per_sheet=max_edits_per_sheet,
+            )
+        except Exception as exc:
+            return error_response_fn("excel_frontier_diff", exc)
+
     return {
         "excel_frontier_map": excel_frontier_map,
         "excel_frontier_read_sheets": excel_frontier_read_sheets,
         "excel_frontier_search": excel_frontier_search,
         "excel_frontier_trace": excel_frontier_trace,
         "excel_frontier_audit": excel_frontier_audit,
+        "excel_frontier_diff": excel_frontier_diff,
     }

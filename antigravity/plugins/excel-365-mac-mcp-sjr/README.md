@@ -1,6 +1,6 @@
-# Sjr Excel 365 Mac MCP (`m365-mac-mcp` v3.0.0)
+# Sjr Excel 365 Mac MCP (`m365-mac-mcp` v3.1.0)
 
-Sjr's `m365-mac-mcp` (Excel Frontier + Compact, 30 tools) for mapping, auditing, reading, building, formatting, and live recalculating `.xlsx` and `.xlsm` workbooks on macOS, bundled with its own **Excel MCP Settings** left-panel configuration UI (visible only while this plugin is enabled).
+Sjr's `m365-mac-mcp` (Excel Frontier + Compact, 31 tools) for mapping, diffing, auditing, reading, building, formatting, and live recalculating `.xlsx` and `.xlsm` workbooks on macOS, bundled with its own **Excel MCP Settings** left-panel configuration UI (visible only while this plugin is enabled).
 
 ## MCP Servers (`mcp_config.json`)
 

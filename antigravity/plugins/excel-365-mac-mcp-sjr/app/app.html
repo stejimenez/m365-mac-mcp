@@ -174,7 +174,7 @@
     <section class="card">
       <h2>
         <span>Sjr Excel 365 Mac MCP (excel-365-mac-mcp-sjr)</span>
-        <span id="tools-badge" class="badge accent">30 tools</span>
+        <span id="tools-badge" class="badge accent">31 tools</span>
       </h2>
       <div id="cfg-path" class="subpath"></div>
       <div class="lock-row">
@@ -303,28 +303,28 @@
 
   const PROTOCOL_VERSION = "2026-01-26";
   const RAW_VERSION = "{{VERSION}}";
-  const APP_VERSION = RAW_VERSION.indexOf("VERSION") === -1 ? RAW_VERSION : "3.0.0";
+  const APP_VERSION = RAW_VERSION.indexOf("VERSION") === -1 ? RAW_VERSION : "3.1.0";
   const CUSTOM_SENTINEL = "__custom__";
 
   const TOOL_COUNTS = {
-    "EXCEL,COMPACT|frontier|true": 30,
-    "EXCEL,COMPACT|frontier|false": 22,
+    "EXCEL,COMPACT|frontier|true": 31,
+    "EXCEL,COMPACT|frontier|false": 23,
     "EXCEL,COMPACT|standard|true": 25,
     "EXCEL,COMPACT|standard|false": 17,
-    "EXCEL|frontier|true": 55,
-    "EXCEL|frontier|false": 38,
+    "EXCEL|frontier|true": 56,
+    "EXCEL|frontier|false": 39,
     "EXCEL|standard|true": 50,
     "EXCEL|standard|false": 33,
-    "COMPACT|frontier|true": 46,
-    "COMPACT|frontier|false": 30,
+    "COMPACT|frontier|true": 47,
+    "COMPACT|frontier|false": 31,
     "COMPACT|standard|true": 41,
     "COMPACT|standard|false": 25,
-    "EXCEL,WORD|frontier|true": 80,
-    "EXCEL,WORD|frontier|false": 55,
+    "EXCEL,WORD|frontier|true": 81,
+    "EXCEL,WORD|frontier|false": 56,
     "EXCEL,WORD|standard|true": 75,
     "EXCEL,WORD|standard|false": 50,
-    "FULL|frontier|true": 88,
-    "FULL|frontier|false": 63,
+    "FULL|frontier|true": 89,
+    "FULL|frontier|false": 64,
     "FULL|standard|true": 83,
     "FULL|standard|false": 58
   };
@@ -426,15 +426,15 @@
 
   const OPTIONS = {
     mode: [
-      ["frontier", "frontier (Recommended: +5 15-25 Tab Frontier Tools)"],
+      ["frontier", "frontier (Recommended: +6 15-25 Tab Frontier Tools)"],
       ["standard", "standard (Local / Bionic Parity)"]
     ],
     profile: [
-      ["EXCEL,COMPACT", "EXCEL,COMPACT (Recommended: 25 Core / 30 Frontier)"],
-      ["EXCEL", "EXCEL (Full Excel: 50 Standard / 55 Frontier)"],
+      ["EXCEL,COMPACT", "EXCEL,COMPACT (Recommended: 25 Core / 31 Frontier)"],
+      ["EXCEL", "EXCEL (Full Excel: 50 Standard / 56 Frontier)"],
       ["COMPACT", "COMPACT (Core Excel + Word + PPT: 41 / 46)"],
       ["EXCEL,WORD", "EXCEL,WORD (Excel + Full Word: 75 / 80)"],
-      ["FULL", "FULL (All Excel, Word & PPT: 83 / 88)"]
+      ["FULL", "FULL (All Excel, Word & PPT: 83 / 89)"]
     ],
     reqTimeout: [
       ["30", "30 seconds"],

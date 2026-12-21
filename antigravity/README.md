@@ -8,9 +8,9 @@ Everything needed to install, configure, initialize, and stress-test **Microsoft
 antigravity/
 ├── README.md                                  # Complete setup, workspace init, settings UI, and stress-test guide
 ├── install.py                                 # Zero-dependency installer/updater for plugins, Settings Apps, and skill
-├── ANTIGRAVITY_STRESS_TEST_SUITE.md           # Canonical 9-Phase / 13-Chat / 91-Endpoint Workspace-scoped stress test
+├── ANTIGRAVITY_STRESS_TEST_SUITE.md           # Canonical 9-Phase / 13-Chat / 92-Endpoint Workspace-scoped stress test
 ├── plugins/
-│   ├── excel-365-mac-mcp-sjr/                 # Sjr Excel 365 Mac MCP (30 Frontier+Compact tools + Excel MCP Settings UI)
+│   ├── excel-365-mac-mcp-sjr/                 # Sjr Excel 365 Mac MCP (31 Frontier+Compact tools + Excel MCP Settings UI)
 │   │   ├── plugin.json
 │   │   ├── README.md
 │   │   ├── mcp_config.example.json
@@ -106,7 +106,7 @@ Whenever you open a new project folder in Antigravity where you want an autonomo
 ## 3. Left-Panel Settings Apps (`Excel MCP Settings` & `Word and PPT MCP Settings`)
 
 While enabled, each plugin registers a dedicated interactive configuration panel in Antigravity's left sidebar and `+` side-pane menu:
-- **Excel MCP Settings** (`open_excel_mcp_settings`): Configure `M365_MCP_MODE` (`frontier` / `standard`), `M365_MCP_PROFILE` (`EXCEL,COMPACT` 30 tools / `EXCEL` 55 tools), `M365_MCP_BACKGROUND_MODE` (`no_focus` / `strict` / `off`), `M365_MCP_LIVE_SYNC`, `M365_MCP_FORMULA_GUARD`, timeouts, write fences, and optional `M365_MCP_DEBUG_LOG`.
+- **Excel MCP Settings** (`open_excel_mcp_settings`): Configure `M365_MCP_MODE` (`frontier` / `standard`), `M365_MCP_PROFILE` (`EXCEL,COMPACT` 31 tools / `EXCEL` 56 tools), `M365_MCP_BACKGROUND_MODE` (`no_focus` / `strict` / `off`), `M365_MCP_LIVE_SYNC`, `M365_MCP_FORMULA_GUARD`, timeouts, write fences, and optional `M365_MCP_DEBUG_LOG`.
 - **Word and PPT MCP Settings** (`open_word_ppt_mcp_settings`): Configure `M365_MCP_MODE`, `M365_MCP_PROFILE`, `M365_MCP_BACKGROUND_MODE`, corporate `.dotx`/`.potx` template directories, timeouts, and debug logging.
 
 After clicking **Save** in either Settings panel, click **Restart** (or toggle Off -> On) on that plugin under **MCP Servers** so the updated environment variables take effect.
@@ -117,4 +117,4 @@ After clicking **Save** in either Settings panel, click **Restart** (or toggle O
 
 ## 4. Running the Antigravity Stress-Test Suite
 
-Open [`ANTIGRAVITY_STRESS_TEST_SUITE.md`](./ANTIGRAVITY_STRESS_TEST_SUITE.md) for the complete **9-Phase (0A-0D Baseline + 1-8 Institutional) / 13-Chat** validation battery covering all **91 endpoints** strictly inside your initialized `<WORKSPACE>` folder.
+Open [`ANTIGRAVITY_STRESS_TEST_SUITE.md`](./ANTIGRAVITY_STRESS_TEST_SUITE.md) for the complete **9-Phase (0A-0D Baseline + 1-8 Institutional) / 13-Chat** validation battery covering all **92 endpoints** strictly inside your initialized `<WORKSPACE>` folder.

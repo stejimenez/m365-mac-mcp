@@ -9,10 +9,13 @@ formulas, number formats, and sheet metadata in a single streaming `openpyxl` pa
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import math
 import time
 import zipfile
 from collections import OrderedDict
 from dataclasses import dataclass, field
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -36,6 +39,67 @@ def _try_import_calamine():
         return None
 
 
+def _extract_formula_text(raw: Any) -> Optional[str]:
+    """Return canonical formula string for regular '=' strings or openpyxl ArrayFormula objects."""
+    if isinstance(raw, str):
+        return raw if raw.startswith("=") else None
+    text = getattr(raw, "text", None)
+    if isinstance(text, str) and text.strip():
+        t = text.strip()
+        return t if t.startswith("=") else f"={t}"
+    return None
+
+
+def _canonical_cell_repr(val: Any) -> str:
+    """Deterministic string representation for cell value hashing (float-noise tolerant)."""
+    if val is None or val == "":
+        return "N"
+    if isinstance(val, bool):
+        return "B1" if val else "B0"
+    if isinstance(val, int):
+        return f"I:{val}"
+    if isinstance(val, float):
+        if math.isnan(val) or math.isinf(val):
+            return f"F:{val}"
+        if val.is_integer() and abs(val) < 1e15:
+            return f"I:{int(val)}"
+        return f"F:{round(val, 10)!r}"
+    if isinstance(val, (datetime, date)):
+        return f"D:{val.isoformat()}"
+    return f"S:{val}"
+
+
+def compute_sheet_hashes(sh: "SheetSnapshot") -> Tuple[str, str]:
+    """Compute 12-char (structure_hash, value_hash) SHA-256 fingerprints for a SheetSnapshot.
+
+    - structure_hash hashes dimensions, hidden state, tables, all formula strings, and all
+      non-formula literal inputs. Downstream sheets whose formulas did not change keep an
+      identical structure_hash even when upstream assumptions trigger recalculation.
+    - value_hash hashes all evaluated cell values (captures cascading recalculations).
+    """
+    h_struct = hashlib.sha256()
+    h_struct.update(
+        f"{sh.name}|{int(sh.hidden)}|{sh.max_row}|{sh.max_col}\n".encode("utf-8")
+    )
+    for tbl in sorted(sh.tables, key=lambda t: (t.get("name", ""), t.get("ref", ""))):
+        h_struct.update(f"T:{tbl.get('name', '')}:{tbl.get('ref', '')}\n".encode("utf-8"))
+    for (r, c) in sorted(sh.formulas):
+        h_struct.update(f"F:{r},{c}:{sh.formulas[(r, c)]}\n".encode("utf-8"))
+    for (r, c) in sorted(sh.values):
+        if (r, c) not in sh.formulas:
+            h_struct.update(
+                f"L:{r},{c}:{_canonical_cell_repr(sh.values[(r, c)])}\n".encode("utf-8")
+            )
+
+    h_val = hashlib.sha256()
+    for (r, c) in sorted(sh.values):
+        h_val.update(
+            f"V:{r},{c}:{_canonical_cell_repr(sh.values[(r, c)])}\n".encode("utf-8")
+        )
+
+    return h_struct.hexdigest()[:12], h_val.hexdigest()[:12]
+
+
 @dataclass
 class SheetSnapshot:
     """Sparse representation of a single worksheet for fast Frontier analysis."""
@@ -49,6 +113,12 @@ class SheetSnapshot:
     number_formats: Dict[Tuple[int, int], str] = field(default_factory=dict)
     uncached_formulas: List[str] = field(default_factory=list)
     tables: List[Dict[str, str]] = field(default_factory=list)
+    structure_hash: str = ""
+    value_hash: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.structure_hash or not self.value_hash:
+            self.structure_hash, self.value_hash = compute_sheet_hashes(self)
 
 
 @dataclass
@@ -64,6 +134,20 @@ class WorkbookSnapshot:
     engine: str
     loaded_at: float
     graph_cache: Optional[Any] = None
+    workbook_structure_hash: str = ""
+    workbook_value_hash: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.workbook_structure_hash or not self.workbook_value_hash:
+            hs = hashlib.sha256()
+            hv = hashlib.sha256()
+            for sname in self.sheet_order:
+                sh = self.sheets.get(sname)
+                if sh is not None:
+                    hs.update(f"{sname}:{sh.structure_hash}\n".encode("utf-8"))
+                    hv.update(f"{sname}:{sh.value_hash}\n".encode("utf-8"))
+            self.workbook_structure_hash = hs.hexdigest()[:12]
+            self.workbook_value_hash = hv.hexdigest()[:12]
 
 
 def _count_external_links_zip(path: Path) -> int:
@@ -126,7 +210,7 @@ class FrontierSnapshotCache:
 
             for (r, c), cell_obj in list(ws._cells.items()):
                 raw = cell_obj.value
-                if raw is None:
+                if raw is None or raw == "":
                     continue
                 if r > max_r:
                     max_r = r
@@ -135,8 +219,9 @@ class FrontierSnapshotCache:
                 nf = getattr(cell_obj, "number_format", None)
                 if nf and nf != "General":
                     nfmts[(r, c)] = str(nf)
-                if isinstance(raw, str) and raw.startswith("="):
-                    fmls[(r, c)] = raw
+                fml_text = _extract_formula_text(raw)
+                if fml_text is not None:
+                    fmls[(r, c)] = fml_text
                     ev = ws_eval.get((r, c))
                     if ev is not None:
                         vals[(r, c)] = ev
@@ -251,7 +336,7 @@ class FrontierSnapshotCache:
                 for r_idx, row in enumerate(ws.iter_rows(values_only=False), start=1):
                     for c_idx, cell_obj in enumerate(row, start=1):
                         raw = cell_obj.value
-                        if raw is None:
+                        if raw is None or raw == "":
                             continue
                         if r_idx > max_r:
                             max_r = r_idx
@@ -260,8 +345,9 @@ class FrontierSnapshotCache:
                         nf = getattr(cell_obj, "number_format", None)
                         if nf and nf != "General":
                             s_nfmts[(r_idx, c_idx)] = str(nf)
-                        if isinstance(raw, str) and raw.startswith("="):
-                            s_fmls[(r_idx, c_idx)] = raw
+                        fml_text = _extract_formula_text(raw)
+                        if fml_text is not None:
+                            s_fmls[(r_idx, c_idx)] = fml_text
                             ev = ev_map.get((r_idx, c_idx))
                             if ev is not None:
                                 s_vals[(r_idx, c_idx)] = ev

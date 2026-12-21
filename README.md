@@ -2,7 +2,7 @@
 
 *Dual-mode (file-level + live AppleScript) MCP server for Microsoft Excel, Word, and PowerPoint — verified on **macOS 27.x** & **Microsoft Office 16.x** (`m365-mac-mcp`).*
 
-![Release](https://img.shields.io/badge/Release-v3.0.0-blue)
+![Release](https://img.shields.io/badge/Release-v3.1.0-blue)
 ![macOS](https://img.shields.io/badge/macOS-27.x%20(Apple%20Silicon)-000000?logo=apple)
 ![Microsoft Office](https://img.shields.io/badge/Microsoft%20Office%20for%20Mac-16.x-D83B01?logo=microsoftoffice)
 ![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)
@@ -31,7 +31,7 @@ This server combines **fast file-level manipulation** (`openpyxl`, `python-docx`
   - **Compacted MCP tool schemas** strip Pydantic `"title"`, redundant `"default": null`, and verbose nullable `anyOf` wrappers (**-35%** per-turn schema overhead) while preserving full runtime validation.
 - **Live Excel Auto-Sync (`M365_MCP_LIVE_SYNC=auto`) & Dirty-Save Protection:** When `save_workbook` writes to a file already open in Excel with no unsaved edits, it captures window bounds, active sheet, zoom, scroll position, and selection, reloads the saved file, and restores your exact view. If you have unsaved manual edits in Excel, it refuses to overwrite. Likewise, `excel_live_save` and `word_live_save` refuse to clobber unsaved in-memory edits (`UnsavedInMemoryEditsError`).
 - **Composable Tool Profiles (`M365_MCP_PROFILE`) & Isolated Frontier Mode (`M365_MCP_MODE=frontier`):** Trim the exposed toolset (for example, `excel,compact`, `excel`, `word`, `word,powerpoint`) to cut schema token overhead by up to 65%+ on local LLMs, or enable `M365_MCP_MODE=frontier` on cloud/Antigravity agents to add 5 high-throughput 15-to-25-tab graph, search, multi-hop trace, sparse-read, and full-workbook audit tools (`88` total endpoints in `full`, `30` in `excel,compact`, `55` in `excel`).
-- **Turnkey Google Antigravity Suite (`antigravity/`):** Ships a 1-command zero-dependency installer (`python3 antigravity/install.py`) packaging **`Sjr Excel 365 Mac MCP (v3.0.0)`**, **`Sjr Word and PPT 365 MCP (v3.0.0)`**, dedicated left-panel Settings MCP Apps (`Excel MCP Settings` and `Word and PPT MCP Settings`), the **`/sjr-agwsofficeinit`** Work Agent Workspace Initializer skill, and a 9-Phase / 91-Endpoint Workspace-scoped stress-test suite.
+- **Turnkey Google Antigravity Suite (`antigravity/`):** Ships a 1-command zero-dependency installer (`python3 antigravity/install.py`) packaging **`Sjr Excel 365 Mac MCP (v3.1.0)`**, **`Sjr Word and PPT 365 MCP (v3.1.0)`**, dedicated left-panel Settings MCP Apps (`Excel MCP Settings` and `Word and PPT MCP Settings`), the **`/sjr-agwsofficeinit`** Work Agent Workspace Initializer skill, and a 9-Phase / 92-Endpoint Workspace-scoped stress-test suite.
 - **Hardened & Modular for Modern macOS & Office for Mac:**
   - Verified on macOS (Apple Silicon) with **Microsoft Excel 16.115** and **Microsoft Word 16.115.1**, built on clean modular domain mixins (`src/controllers/excel/*` and `src/integrations/applescript/*`) behind stable facades.
   - Per-event-loop `asyncio.Lock` AppleEvent serialization, per-workbook mutation locks, session-scoped `working_dir` isolation (`ContextVar`), strict write-fence controls (`M365_MCP_BLOCKED_DIRS`, `M365_MCP_RESTRICT_WRITE_TO_PROJECT_DIR`), and unified Away-From-Keyboard (`awaiting_user_action: true`) hard-stop guards.
@@ -211,13 +211,14 @@ To keep context usage low and tool selection fast on local models (such as LM St
 Set `M365_MCP_MODE=frontier` when connecting cloud frontier models (Google Gemini, Anthropic Claude, OpenAI GPT) to analyze or audit large workbooks (**15 to 25 worksheets**, up to **150 rows x 55 columns** per sheet). When unset or `standard`, `src/frontier/` is never imported and local/Bionic tool schemas remain untouched.
 
 - **Optional Fast Reader:** Install `pip install -r requirements-frontier.txt` (`python-calamine>=0.3.0`) for 5x to 10x faster disk value loading with automatic `openpyxl` fallback.
-- **Profile Interaction:** Registers the 5 read-only Frontier Excel tools whenever Excel is enabled in `M365_MCP_PROFILE` (`full`, `excel`, `excel,compact`) and skips them on non-Excel profiles (`word,powerpoint`).
-- **5 Dedicated Tools:**
-  1. `excel_frontier_map`: 1-call TOC (dimensions, hidden state, formula/uncached counts, header previews, cross-sheet dependency graph).
+- **Profile Interaction:** Registers the 6 read-only Frontier Excel tools whenever Excel is enabled in `M365_MCP_PROFILE` (`full`, `excel`, `excel,compact`) and skips them on non-Excel profiles (`word,powerpoint`).
+- **6 Dedicated Tools:**
+  1. `excel_frontier_map`: 1-call TOC (dimensions, hidden state, formula/uncached counts, per-sheet `structure_hash` / `value_hash` fingerprints, header previews, cross-sheet dependency graph).
   2. `excel_frontier_read_sheets`: Reads 1 to 5 wide sheets (up to `160 x 60`) as coordinate-keyed sparse rows (`{"14": {"A": "EBITDA", "AU": 4500}}`) + sparse formula maps, with opt-in read-only `live_fallback=true` for uncached formulas.
   3. `excel_frontier_search`: Sub-50ms cross-sheet value/formula/regex search with row label and column header context.
   4. `excel_frontier_trace`: Multi-hop cross-sheet precedent and dependent tracer with range-node summarization.
-  5. `excel_frontier_audit`: Full 25-tab audit for Excel errors, broken cross-sheet links, circular refs, R1C1 row-formula breaks, hardcoded literals, external links, and uncached formulas.
+  5. `excel_frontier_audit`: Full or targeted (`sheet_names`) 25-tab audit for Excel errors, broken cross-sheet links, circular refs, R1C1 row-formula breaks, hardcoded literals, external links, and uncached formulas.
+  6. `excel_frontier_diff`: Fast 1-call workbook diff comparing a baseline checkpoint against the current workbook, separating direct user input/formula edits from cascading recalculation counts, flagging new Excel errors on downstream tabs, skipping unchanged sheets, and listing `recommended_sheets_to_audit`.
 - **Companion Prompt:** See [`Sample Model Config/SYSTEM_PROMPT_FRONTIER.md`](Sample%20Model%20Config/SYSTEM_PROMPT_FRONTIER.md).
 
 ### Live Excel Auto-Sync (`M365_MCP_LIVE_SYNC`)

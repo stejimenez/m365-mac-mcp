@@ -6,6 +6,8 @@ import os
 import re
 import time
 import uuid
+import xml.etree.ElementTree as ET
+import zipfile
 from pathlib import Path
 from typing import (
     Any,
@@ -42,9 +44,107 @@ from utils.validators import (
 
 logger = setup_logger(__name__)
 
+_VML_NS_MAP = {
+    "v": "urn:schemas-microsoft-com:vml",
+    "o": "urn:schemas-microsoft-com:office:office",
+    "x": "urn:schemas-microsoft-com:office:excel",
+}
+_VML_AUTO_PREFIX_RE = re.compile(rb"<\s*ns\d+:|xmlns:ns\d+\s*=")
+
 
 class ExcelIOMixin:
     """Workbook creation, loading, closing, worksheet CRUD, save & live-sync helpers."""
+
+    @staticmethod
+    def _ensure_valid_external_links(wb: Any) -> List[str]:
+        """Align openpyxl ExternalLink.file_link relationship IDs with externalBook.id.
+
+        openpyxl 3.1.x loads only the first relationship in xl/externalLinks/_rels/externalLink*.xml.rels
+        (often rId3 on macOS Excel files with multiple paths) while keeping externalBook r:id="rId1",
+        producing a dangling relationship that triggers Excel's repair dialog on open.
+        """
+        repaired: List[str] = []
+        links = getattr(wb, "_external_links", None)
+        if not links:
+            return repaired
+        for idx, link in enumerate(links, start=1):
+            eb = getattr(link, "externalBook", None)
+            fl = getattr(link, "file_link", None)
+            if eb is None or fl is None:
+                continue
+            eb_id = getattr(eb, "id", None)
+            fl_id = getattr(fl, "Id", None) or getattr(fl, "id", None)
+            target_rid = str(eb_id or fl_id or "rId1")
+            if eb_id != target_rid or fl_id != target_rid:
+                eb.id = target_rid
+                fl.Id = target_rid
+                repaired.append(f"externalLink{idx}: {fl_id} -> {target_rid}")
+        return repaired
+
+    @staticmethod
+    def _normalize_saved_vml_namespaces(xlsx_path: Any) -> int:
+        """Normalize openpyxl auto-generated ns0/ns1/ns2 prefixes in xl/drawings/*.vml to v/o/x.
+
+        Excel's legacy VML parser expects standard v:, o:, and x: prefixes on comment drawings.
+        Returns the count of VML entries normalized; skips ZIP rewrite if none need changes.
+        """
+        target = Path(xlsx_path)
+        if not target.exists():
+            return 0
+        try:
+            with zipfile.ZipFile(target, "r") as zin:
+                vml_names = [n for n in zin.namelist() if n.lower().endswith(".vml")]
+                if not vml_names:
+                    return 0
+                needs_fix: Dict[str, bytes] = {}
+                for prefix, uri in _VML_NS_MAP.items():
+                    ET.register_namespace(prefix, uri)
+                for name in vml_names:
+                    raw = zin.read(name)
+                    if not _VML_AUTO_PREFIX_RE.search(raw):
+                        continue
+                    try:
+                        root = ET.fromstring(raw)
+                    except ET.ParseError as exc:
+                        logger.debug(f"Skipping non-XML VML part '{name}': {exc}")
+                        continue
+                    normalized = ET.tostring(root, encoding="utf-8")
+                    if normalized != raw:
+                        needs_fix[name] = normalized
+                if not needs_fix:
+                    return 0
+                tmp_zip = target.parent / f".{target.stem}.vmlfix.{uuid.uuid4().hex[:8]}{target.suffix}"
+                try:
+                    with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+                        for info in zin.infolist():
+                            data = needs_fix.get(info.filename)
+                            if data is None:
+                                data = zin.read(info.filename)
+                            out_info = zipfile.ZipInfo(
+                                filename=info.filename, date_time=info.date_time
+                            )
+                            out_info.compress_type = info.compress_type
+                            out_info.external_attr = info.external_attr
+                            zout.writestr(out_info, data)
+                    os.replace(str(tmp_zip), str(target))
+                except Exception:
+                    try:
+                        if tmp_zip.exists():
+                            tmp_zip.unlink()
+                    except OSError:
+                        pass
+                    raise
+                return len(needs_fix)
+        except zipfile.BadZipFile:
+            return 0
+
+    def _save_workbook_ooxml(self, wb: Any, target_path: Any) -> None:
+        """Run pre-save OOXML integrity guards, serialize with openpyxl, and normalize VML prefixes."""
+        wb.template = False
+        self._ensure_valid_excel_table_headers(wb)
+        self._ensure_valid_external_links(wb)
+        wb.save(str(target_path))
+        self._normalize_saved_vml_namespaces(target_path)
 
     async def create_workbook(
         self,
@@ -155,7 +255,7 @@ class ExcelIOMixin:
 
         ext = ".xlsm" if keep_vba else ".xlsx"
         temp_file = self.temp_dir / f"{workbook_id}{ext}"
-        await asyncio.to_thread(wb.save, str(temp_file))
+        await asyncio.to_thread(self._save_workbook_ooxml, wb, temp_file)
         self._owned_temp_files.add(temp_file)
 
         opened_in_app = False
@@ -834,8 +934,14 @@ class ExcelIOMixin:
                 def _prepare_and_save() -> List[str]:
                     wb.template = False
                     self._ensure_valid_excel_table_headers(wb)
+                    self._ensure_valid_external_links(wb)
                     warnings_local = self._quick_save_sanity_warnings(wb)
-                    atomic_save_via_temp(wb.save, save_path)
+
+                    def _save_and_sanitize(tmp_p: str) -> None:
+                        wb.save(tmp_p)
+                        self._normalize_saved_vml_namespaces(tmp_p)
+
+                    atomic_save_via_temp(_save_and_sanitize, save_path)
                     return warnings_local
 
                 sanity_warnings = await asyncio.to_thread(_prepare_and_save)
@@ -1007,9 +1113,7 @@ class ExcelIOMixin:
                     stage_prefix = ".m365_pdf_stage_" if in_trusted_project else "pdf_stage_"
                     pdf_staging = stage_dir / f"{stage_prefix}{uuid.uuid4()}{ext}"
                     async with self._get_wb_lock(workbook_id):
-                        wb.template = False
-                        self._ensure_valid_excel_table_headers(wb)
-                        await asyncio.to_thread(wb.save, str(pdf_staging))
+                        await asyncio.to_thread(self._save_workbook_ooxml, wb, pdf_staging)
                     source_for_pdf = pdf_staging
                 open_res = await self.applescript.open_excel_file(
                     str(source_for_pdf),

@@ -16,7 +16,7 @@ from typing import Any
 from urllib.parse import unquote, urlparse
 import uuid
 
-VERSION = "3.0.0"
+VERSION = "3.1.0"
 PLUGIN_DIRNAME = "word-ppt-365-mcp-sjr"
 PLUGIN_DISPLAY_NAME = "Sjr Word and PPT 365 MCP"
 SERVER_KEY = "word-ppt"

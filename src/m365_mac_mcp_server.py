@@ -2395,7 +2395,7 @@ async def check_office_status(
             profile_info["restrict_write_to_project_dir"] = True
         payload: Dict[str, Any] = {
             "status": "running",
-            "server_version": "3.0.0",
+            "server_version": "3.1.0",
             "word_available": versions["word"]["installed"],
             "excel_available": versions["excel"]["installed"],
             "powerpoint_available": versions["powerpoint"]["installed"],

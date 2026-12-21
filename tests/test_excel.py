@@ -236,3 +236,182 @@ async def test_parenthetical_pct_labels_and_fragile_column_linter(tmp_path):
         assert any("COLUMN()-offset" in w for w in audit_res.get("warnings", []))
     finally:
         await excel.close_workbook(wid)
+
+
+@pytest.mark.asyncio
+async def test_ooxml_table_header_trailing_space_and_column_sync(tmp_path):
+    """Preserve valid table headers with trailing spaces and keep tableColumn names synced on repair."""
+    import xml.etree.ElementTree as ET
+    import zipfile
+    from openpyxl import Workbook
+    from openpyxl.worksheet.table import Table, TableColumn
+
+    src = tmp_path / "table_headers_src.xlsx"
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Metrics"
+    ws["A1"] = "Cohort"
+    ws["B1"] = "Minimum HHI "  # Intentional trailing space in original workbook
+    ws["C1"] = None  # Blank header requiring repair
+    ws["D1"] = "Cohort"  # Duplicate header requiring repair
+    ws.append(["Tier 1", 1200, 50, 99])
+
+    tbl = Table(displayName="MetricsTable", ref="A1:D2")
+    tbl.tableColumns = [
+        TableColumn(id=1, name="Cohort"),
+        TableColumn(id=2, name="Minimum HHI "),
+        TableColumn(id=3, name="OldBlank"),
+        TableColumn(id=4, name="Cohort"),
+    ]
+    ws.add_table(tbl)
+    wb.save(str(src))
+
+    excel = ExcelController(applescript=None)
+    opened = await excel.open_workbook(str(src))
+    wid = opened["workbook_id"]
+    out = tmp_path / "table_headers_out.xlsx"
+    try:
+        save_res = await excel.save_workbook(workbook_id=wid, file_path=str(out))
+        assert save_res["status"] == "success"
+    finally:
+        await excel.close_workbook(wid)
+
+    ns = {"m": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
+    with zipfile.ZipFile(out, "r") as zf:
+        assert zf.testzip() is None
+        t_root = ET.fromstring(zf.read("xl/tables/table1.xml"))
+        col_names = [c.attrib["name"] for c in t_root.findall(".//m:tableColumn", ns)]
+        s_root = ET.fromstring(zf.read("xl/worksheets/sheet1.xml"))
+        row1_vals = []
+        for coord in ("A1", "B1", "C1", "D1"):
+            c_el = s_root.find(f".//m:c[@r='{coord}']", ns)
+            t_el = c_el.find(".//m:is/m:t", ns) if c_el is not None else None
+            row1_vals.append(t_el.text if t_el is not None else None)
+
+    assert row1_vals == ["Cohort", "Minimum HHI ", "Column3", "Cohort_2"]
+    assert col_names == row1_vals
+
+
+@pytest.mark.asyncio
+async def test_ooxml_external_link_rid_alignment_on_roundtrip(tmp_path):
+    """Align externalBook r:id with externalLink.xml.rels when source workbook lists rId3 before rId1."""
+    import xml.etree.ElementTree as ET
+    import zipfile
+    from openpyxl import Workbook
+
+    base = tmp_path / "extlink_base.xlsx"
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Summary"
+    ws["A1"] = "Value"
+    ws["B1"] = 42
+    wb.save(str(base))
+
+    # Inject a macOS-Excel-style externalLink1 part whose .rels lists rId3 first while externalBook uses rId1
+    src = tmp_path / "extlink_src.xlsx"
+    ext_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<externalLink xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        '<externalBook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" r:id="rId1">'
+        '<sheetNames><sheetName val="Sheet1"/></sheetNames>'
+        "</externalBook></externalLink>"
+    ).encode("utf-8")
+    ext_rels = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/externalLinkPath" '
+        'Target="../RefModel.xlsx" TargetMode="External"/>'
+        '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/externalLinkPath" '
+        'Target="/Users/example/RefModel.xlsx" TargetMode="External"/>'
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/externalLinkPath" '
+        'Target="/Users/example/RefModel.xlsx" TargetMode="External"/>'
+        "</Relationships>"
+    ).encode("utf-8")
+
+    with zipfile.ZipFile(base, "r") as zin, zipfile.ZipFile(src, "w", zipfile.ZIP_DEFLATED) as zout:
+        for item in zin.infolist():
+            data = zin.read(item.filename)
+            if item.filename == "[Content_Types].xml":
+                data = data.replace(
+                    b"</Types>",
+                    b'<Override PartName="/xl/externalLinks/externalLink1.xml" '
+                    b'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.externalLink+xml"/></Types>',
+                )
+            elif item.filename == "xl/_rels/workbook.xml.rels":
+                data = data.replace(
+                    b"</Relationships>",
+                    b'<Relationship Id="rId99" '
+                    b'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/externalLink" '
+                    b'Target="externalLinks/externalLink1.xml"/></Relationships>',
+                )
+            elif item.filename == "xl/workbook.xml":
+                data = data.replace(
+                    b"</sheets>",
+                    b'</sheets><externalReferences><externalReference '
+                    b'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" '
+                    b'r:id="rId99"/></externalReferences>',
+                )
+            zout.writestr(item.filename, data)
+        zout.writestr("xl/externalLinks/externalLink1.xml", ext_xml)
+        zout.writestr("xl/externalLinks/_rels/externalLink1.xml.rels", ext_rels)
+
+    excel = ExcelController(applescript=None)
+    opened = await excel.open_workbook(str(src))
+    wid = opened["workbook_id"]
+    out = tmp_path / "extlink_out.xlsx"
+    try:
+        save_res = await excel.save_workbook(workbook_id=wid, file_path=str(out))
+        assert save_res["status"] == "success"
+    finally:
+        await excel.close_workbook(wid)
+
+    with zipfile.ZipFile(out, "r") as zf:
+        assert zf.testzip() is None
+        el_root = ET.fromstring(zf.read("xl/externalLinks/externalLink1.xml"))
+        eb = el_root.find("{http://schemas.openxmlformats.org/spreadsheetml/2006/main}externalBook")
+        assert eb is not None
+        eb_rid = eb.attrib["{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"]
+        rels_root = ET.fromstring(zf.read("xl/externalLinks/_rels/externalLink1.xml.rels"))
+        rel_ids = [r.attrib["Id"] for r in rels_root]
+        assert eb_rid in rel_ids
+
+
+@pytest.mark.asyncio
+async def test_ooxml_vml_comment_namespace_normalization(tmp_path):
+    """Normalize openpyxl ns0/ns1/ns2 VML comment drawing prefixes to standard v/o/x prefixes."""
+    import zipfile
+    from openpyxl import Workbook
+    from openpyxl.comments import Comment
+
+    src = tmp_path / "comment_src.xlsx"
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Notes"
+    ws["B2"] = 100
+    ws["B2"].comment = Comment("Check unit basis", "Analyst")
+    wb.save(str(src))
+
+    excel = ExcelController(applescript=None)
+    opened = await excel.open_workbook(str(src))
+    wid = opened["workbook_id"]
+    out = tmp_path / "comment_out.xlsx"
+    try:
+        save_res = await excel.save_workbook(workbook_id=wid, file_path=str(out))
+        assert save_res["status"] == "success"
+    finally:
+        await excel.close_workbook(wid)
+
+    with zipfile.ZipFile(out, "r") as zf:
+        assert zf.testzip() is None
+        vml_files = [n for n in zf.namelist() if n.lower().endswith(".vml")]
+        assert len(vml_files) == 1
+        vml_text = zf.read(vml_files[0]).decode("utf-8")
+        assert "ns0:" not in vml_text
+        assert "ns1:" not in vml_text
+        assert "ns2:" not in vml_text
+        assert 'xmlns:v="urn:schemas-microsoft-com:vml"' in vml_text
+        assert 'xmlns:o="urn:schemas-microsoft-com:office:office"' in vml_text
+        assert 'xmlns:x="urn:schemas-microsoft-com:office:excel"' in vml_text
+        assert "<v:shape" in vml_text
+        assert "<o:shapelayout" in vml_text
+        assert "<x:ClientData" in vml_text

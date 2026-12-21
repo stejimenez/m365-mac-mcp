@@ -1,20 +1,23 @@
 """
 High-throughput Frontier Mode Excel analyzer for 15 to 25 worksheet (150 x 55) workbooks.
 
-Provides 5 read-only analytical operations:
-  1. map_workbook       - Compact TOC + cross-sheet dependency graph
+Provides 6 read-only analytical operations:
+  1. map_workbook       - Compact TOC + per-sheet structure/value hashes + cross-sheet dependency graph
   2. read_sheets        - Multi-sheet 160x60 coordinate-keyed sparse reader + opt-in live fallback
   3. search_workbook    - Cross-sheet value/formula/regex search with row/col context
   4. trace_dependencies - Multi-hop cross-sheet precedent & dependent tracer
-  5. audit_workbook     - Full 25-tab formula, R1C1, broken-link, circular, and hardcode audit
+  5. audit_workbook     - Full or partial-sheet formula, R1C1, broken-link, circular, and hardcode audit
+  6. diff_workbooks     - 1-call incremental diff separating direct user edits from cascading recalculations
 """
 
 from __future__ import annotations
 
 import asyncio
+import math
 import re
 import threading
 from collections import Counter
+from datetime import date, datetime
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 from openpyxl.utils import column_index_from_string, get_column_letter
@@ -237,6 +240,8 @@ class FrontierExcelAnalyzer:
                 ),
                 "non_empty_cells": len(set(sh.values.keys()) | set(sh.formulas.keys())),
                 "formula_count": fml_cnt,
+                "structure_hash": sh.structure_hash,
+                "value_hash": sh.value_hash,
             }
             if sh.hidden:
                 item["hidden"] = True
@@ -259,6 +264,8 @@ class FrontierExcelAnalyzer:
             "sheet_count": len(snap.sheet_order),
             "total_formulas": total_formulas,
             "total_uncached_formulas": total_uncached,
+            "workbook_structure_hash": snap.workbook_structure_hash,
+            "workbook_value_hash": snap.workbook_value_hash,
             "sheets": sheets_summary,
         }
         if snap.file_path:
@@ -779,4 +786,303 @@ class FrontierExcelAnalyzer:
             ) from exc
         finally:
             abort_event.set()
+        return sanitize_for_json(out)
+
+    async def diff_workbooks(
+        self,
+        baseline_file_path: str,
+        current_file_path: Optional[str] = None,
+        current_workbook_id: Optional[str] = None,
+        sheet_names: Optional[Sequence[str]] = None,
+        max_edits_per_sheet: int = 50,
+    ) -> Dict[str, Any]:
+        """Compare a baseline workbook (such as a verified checkpoint) against the current workbook.
+
+        Separates direct input/formula edits from cascading recalculated formula outputs, flags any
+        new Excel error cells on downstream tabs, skips unchanged sheets, and returns the exact
+        recommended_sheets_to_audit list for incremental re-auditing.
+        """
+        base_snap, base_cache_hit = await self.cache.get_snapshot(
+            self.excel, file_path=baseline_file_path
+        )
+        curr_snap, curr_cache_hit = await self.cache.get_snapshot(
+            self.excel, file_path=current_file_path, workbook_id=current_workbook_id
+        )
+
+        cap = max(1, min(int(max_edits_per_sheet), 500))
+        err_cap = 25
+
+        def _is_excel_error(val: Any) -> bool:
+            return isinstance(val, str) and val.strip() in _EXCEL_ERROR_TOKENS
+
+        def _values_equal(a: Any, b: Any) -> bool:
+            if a == "":
+                a = None
+            if b == "":
+                b = None
+            if a is b:
+                return True
+            if a is None or b is None:
+                return False
+            if isinstance(a, bool) or isinstance(b, bool):
+                return isinstance(a, bool) and isinstance(b, bool) and a == b
+            if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+                if math.isnan(a) and math.isnan(b):
+                    return True
+                if math.isnan(a) or math.isnan(b):
+                    return False
+                return math.isclose(float(a), float(b), rel_tol=1e-9, abs_tol=1e-9)
+            if isinstance(a, (datetime, date)) and isinstance(b, (datetime, date)):
+                return a.isoformat() == b.isoformat()
+            return a == b
+
+        def _run_diff_sync() -> Dict[str, Any]:
+            if sheet_names:
+                requested = {str(s).strip().lower() for s in sheet_names if str(s).strip()}
+                base_order = [s for s in base_snap.sheet_order if s.strip().lower() in requested]
+                curr_order = [s for s in curr_snap.sheet_order if s.strip().lower() in requested]
+            else:
+                base_order = list(base_snap.sheet_order)
+                curr_order = list(curr_snap.sheet_order)
+
+            base_set = set(base_order)
+            curr_set = set(curr_order)
+            added_sheets = [s for s in curr_order if s not in base_set]
+            removed_sheets = [s for s in base_order if s not in curr_set]
+            common_sheets = [s for s in curr_order if s in base_set]
+
+            unchanged_sheets: List[str] = []
+            directly_edited_sheets: List[Dict[str, Any]] = []
+            cascading_recalc_sheets: List[Dict[str, Any]] = []
+            sheets_with_new_errors: set[str] = set()
+            edited_sheet_names: set[str] = set()
+            total_direct_edits = 0
+            total_cascading_recalcs = 0
+            total_new_errors = 0
+
+            for sname in common_sheets:
+                b_sh = base_snap.sheets[sname]
+                c_sh = curr_snap.sheets[sname]
+
+                if (
+                    b_sh.structure_hash == c_sh.structure_hash
+                    and b_sh.value_hash == c_sh.value_hash
+                ):
+                    unchanged_sheets.append(sname)
+                    continue
+
+                all_coords = sorted(
+                    set(b_sh.values.keys())
+                    | set(b_sh.formulas.keys())
+                    | set(c_sh.values.keys())
+                    | set(c_sh.formulas.keys())
+                )
+
+                direct_edits: List[Dict[str, Any]] = []
+                direct_edit_count = 0
+                recalc_count = 0
+                new_errors: List[Dict[str, Any]] = []
+
+                for coord in all_coords:
+                    r, c = coord
+                    b_fml = b_sh.formulas.get(coord)
+                    c_fml = c_sh.formulas.get(coord)
+                    b_val = b_sh.values.get(coord)
+                    c_val = c_sh.values.get(coord)
+
+                    if b_fml is not None and c_fml is not None:
+                        if b_fml != c_fml:
+                            direct_edit_count += 1
+                            if len(direct_edits) < cap:
+                                direct_edits.append(
+                                    {
+                                        "cell": f"{get_column_letter(c)}{r}",
+                                        "row_label": _row_label_text(c_sh, r, c)
+                                        or _row_label_text(b_sh, r, c),
+                                        "col_header": _col_header_label(c_sh, c)
+                                        or _col_header_label(b_sh, c),
+                                        "edit_type": "formula_changed",
+                                        "old": b_fml,
+                                        "new": c_fml,
+                                        "old_value": b_val,
+                                        "new_value": c_val,
+                                    }
+                                )
+                        elif not _values_equal(b_val, c_val):
+                            recalc_count += 1
+                    elif b_fml is None and c_fml is not None:
+                        direct_edit_count += 1
+                        if len(direct_edits) < cap:
+                            direct_edits.append(
+                                {
+                                    "cell": f"{get_column_letter(c)}{r}",
+                                    "row_label": _row_label_text(c_sh, r, c)
+                                    or _row_label_text(b_sh, r, c),
+                                    "col_header": _col_header_label(c_sh, c)
+                                    or _col_header_label(b_sh, c),
+                                    "edit_type": (
+                                        "input_to_formula"
+                                        if b_val is not None
+                                        else "formula_added"
+                                    ),
+                                    "old": b_val,
+                                    "new": c_fml,
+                                    "new_value": c_val,
+                                }
+                            )
+                    elif b_fml is not None and c_fml is None:
+                        direct_edit_count += 1
+                        if len(direct_edits) < cap:
+                            direct_edits.append(
+                                {
+                                    "cell": f"{get_column_letter(c)}{r}",
+                                    "row_label": _row_label_text(c_sh, r, c)
+                                    or _row_label_text(b_sh, r, c),
+                                    "col_header": _col_header_label(c_sh, c)
+                                    or _col_header_label(b_sh, c),
+                                    "edit_type": (
+                                        "formula_to_input"
+                                        if c_val is not None
+                                        else "formula_cleared"
+                                    ),
+                                    "old": b_fml,
+                                    "new": c_val,
+                                }
+                            )
+                    else:
+                        if not _values_equal(b_val, c_val):
+                            direct_edit_count += 1
+                            if len(direct_edits) < cap:
+                                edit_kind = (
+                                    "input_added"
+                                    if b_val is None
+                                    else (
+                                        "input_cleared"
+                                        if c_val is None
+                                        else "input_changed"
+                                    )
+                                )
+                                direct_edits.append(
+                                    {
+                                        "cell": f"{get_column_letter(c)}{r}",
+                                        "row_label": _row_label_text(c_sh, r, c)
+                                        or _row_label_text(b_sh, r, c),
+                                        "col_header": _col_header_label(c_sh, c)
+                                        or _col_header_label(b_sh, c),
+                                        "edit_type": edit_kind,
+                                        "old": b_val,
+                                        "new": c_val,
+                                    }
+                                )
+
+                    if _is_excel_error(c_val) and not _values_equal(b_val, c_val):
+                        total_new_errors += 1
+                        sheets_with_new_errors.add(sname)
+                        if len(new_errors) < err_cap:
+                            new_errors.append(
+                                {
+                                    "cell": f"{get_column_letter(c)}{r}",
+                                    "row_label": _row_label_text(c_sh, r, c),
+                                    "col_header": _col_header_label(c_sh, c),
+                                    "old_value": b_val,
+                                    "error": c_val,
+                                    "formula": c_fml,
+                                }
+                            )
+
+                total_direct_edits += direct_edit_count
+                total_cascading_recalcs += recalc_count
+
+                if direct_edit_count > 0:
+                    edited_sheet_names.add(sname)
+                    entry: Dict[str, Any] = {
+                        "sheet_name": sname,
+                        "total_direct_edits": direct_edit_count,
+                        "cascading_recalc_count": recalc_count,
+                        "direct_edits": direct_edits,
+                    }
+                    if direct_edit_count > cap:
+                        entry["truncated"] = True
+                    if new_errors:
+                        entry["new_excel_errors"] = new_errors
+                    directly_edited_sheets.append(entry)
+                elif recalc_count > 0 or new_errors:
+                    c_entry: Dict[str, Any] = {
+                        "sheet_name": sname,
+                        "recalculated_cell_count": recalc_count,
+                        "new_excel_error_count": len(new_errors),
+                    }
+                    if new_errors:
+                        c_entry["new_excel_errors"] = new_errors
+                    cascading_recalc_sheets.append(c_entry)
+                else:
+                    unchanged_sheets.append(sname)
+
+            # Dependency graph for downstream impact visibility
+            graph = build_dependency_graph(curr_snap)
+            changed_sources = edited_sheet_names | set(added_sheets) | set(removed_sheets)
+            downstream_impacted = [
+                sname
+                for sname in curr_snap.sheet_order
+                if sname not in changed_sources
+                and any(ref in changed_sources for ref in graph.sheet_edges.get(sname, []))
+            ]
+
+            audit_targets_set = (
+                set(added_sheets) | edited_sheet_names | sheets_with_new_errors
+            )
+            recommended_sheets_to_audit = [
+                s for s in curr_snap.sheet_order if s in audit_targets_set
+            ]
+
+            identical = (
+                not added_sheets
+                and not removed_sheets
+                and total_direct_edits == 0
+                and total_cascading_recalcs == 0
+                and total_new_errors == 0
+            )
+
+            return {
+                "status": "success",
+                "mode": "frontier",
+                "identical": identical,
+                "baseline_file": base_snap.file_path,
+                "current_file": curr_snap.file_path,
+                "current_workbook_id": curr_snap.workbook_id,
+                "cache_hits": {
+                    "baseline": base_cache_hit,
+                    "current": curr_cache_hit,
+                },
+                "baseline_hashes": {
+                    "structure": base_snap.workbook_structure_hash,
+                    "value": base_snap.workbook_value_hash,
+                },
+                "current_hashes": {
+                    "structure": curr_snap.workbook_structure_hash,
+                    "value": curr_snap.workbook_value_hash,
+                },
+                "summary": {
+                    "added_sheets": len(added_sheets),
+                    "removed_sheets": len(removed_sheets),
+                    "directly_edited_sheets": len(directly_edited_sheets),
+                    "cascading_recalc_sheets": len(cascading_recalc_sheets),
+                    "unchanged_sheets": len(unchanged_sheets),
+                    "total_direct_edits": total_direct_edits,
+                    "total_cascading_recalcs": total_cascading_recalcs,
+                    "total_new_excel_errors": total_new_errors,
+                },
+                "added_sheets": added_sheets,
+                "removed_sheets": removed_sheets,
+                "directly_edited_sheets": directly_edited_sheets,
+                "cascading_recalc_sheets": cascading_recalc_sheets,
+                "unchanged_sheets": unchanged_sheets,
+                "recommended_sheets_to_audit": recommended_sheets_to_audit,
+                "downstream_impacted_sheets": downstream_impacted,
+            }
+
+        out = await asyncio.wait_for(
+            asyncio.to_thread(_run_diff_sync),
+            timeout=_FRONTIER_AUDIT_TIMEOUT_SEC,
+        )
         return sanitize_for_json(out)

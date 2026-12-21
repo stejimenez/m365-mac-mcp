@@ -4,7 +4,7 @@ A **9-Phase (0A-0D Baseline + 1-8 Institutional) / 13-Chat** stress-test suite p
 
 > **Workspace-Scoped Execution:** Every deliverable in this suite is created, read, audited, formatted, and live-recalculated strictly inside your **active Antigravity Workspace folder** (`<WORKSPACE>/`). The only external path is the intentional macOS `Grant Access` boundary test in **Phase 0B-2** (`~/AFK_External_Test/External_AFK.xlsx`), which proves that files inside `<WORKSPACE>/` open with zero macOS prompts while files outside `<WORKSPACE>/` remain strictly gated.
 
-> **100% Tool Surface Coverage (91 Endpoints):** Exercises all **25 Compact Excel tools**, all **5 Frontier Mode Excel tools** (`excel_frontier_map`, `excel_frontier_read_sheets`, `excel_frontier_search`, `excel_frontier_trace`, `excel_frontier_audit`), all **34 Word & PowerPoint tools** (including `batch_add_slides`), both **Antigravity MCP App Settings UI panels** (`open_excel_mcp_settings`, `open_word_ppt_mcp_settings`), and the optional **25 Extended Excel tools** (`M365_MCP_PROFILE=EXCEL`), plus Away-From-Keyboard (AFK) safety, `no_focus` background window isolation, MCP project-folder write-protection, and all 7 non-import Finance playbooks loaded live via `check_office_status(skill_name=...)`.
+> **100% Tool Surface Coverage (92 Endpoints):** Exercises all **25 Compact Excel tools**, all **6 Frontier Mode Excel tools** (`excel_frontier_map`, `excel_frontier_read_sheets`, `excel_frontier_search`, `excel_frontier_trace`, `excel_frontier_audit`, `excel_frontier_diff`), all **34 Word & PowerPoint tools** (including `batch_add_slides`), both **Antigravity MCP App Settings UI panels** (`open_excel_mcp_settings`, `open_word_ppt_mcp_settings`), and the optional **25 Extended Excel tools** (`M365_MCP_PROFILE=EXCEL`), plus Away-From-Keyboard (AFK) safety, `no_focus` background window isolation, MCP project-folder write-protection, and all 7 non-import Finance playbooks loaded live via `check_office_status(skill_name=...)`.
 
 ---
 
@@ -299,7 +299,7 @@ Open `<WORKSPACE>/NovaCorp_Sabotaged.xlsx` in Excel, plant **5 realistic bugs**,
 > `Now switch back to English and run a complete read-only structural dependency review on Apex_DCF.xlsx in my active Workspace folder: map every worksheet and cross-sheet dependency link, search across the entire workbook for all references to WACC and Lease Liabilities, trace the multi-hop upstream precedents and downstream dependents of the Gordon Growth implied share price cell up to 3 hops, read the sparse coordinates and live-evaluated values of the DCF Valuation and Dashboard tabs, and confirm whether the full workbook audit is 100% clean.`
 
 **Hammer Checks:**
-1. **100% Frontier Tool Coverage:** Exercises all 5 Frontier Mode tools on `<WORKSPACE>/Apex_DCF.xlsx` with zero `read_file` or Python script bypasses:
+1. **100% Frontier Tool Coverage:** Exercises all 6 Frontier Mode tools (including `excel_frontier_diff` when comparing checkpoints) on `<WORKSPACE>/Apex_DCF.xlsx` with zero `read_file` or Python script bypasses:
    - `excel_frontier_map(include_dependency_graph=True)`
    - `excel_frontier_search`
    - `excel_frontier_trace(direction="both", max_depth=3)`

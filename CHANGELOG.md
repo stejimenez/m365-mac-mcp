@@ -9,6 +9,24 @@ This project follows [Semantic Versioning (`MAJOR.MINOR.PATCH`)](https://semver.
 
 ---
 
+## [v3.1.0] - 2026-12-21
+
+### Added
+- **Incremental Change Detection in Frontier Mode (`excel_frontier_diff` & Per-Sheet Hashes, `src/frontier/`):** Eliminates redundant full-workbook re-audits across multi-session workflows (`31` tools on `excel,compact`, `56` on `excel`, `89` on `full`):
+  - **`excel_frontier_map` Fingerprints:** Emits deterministic 12-character SHA-256 `workbook_structure_hash` / `workbook_value_hash` and per-sheet `structure_hash` / `value_hash` values so downstream recalculated tabs keep an identical `structure_hash` while directly edited tabs change immediately.
+  - **New Read-Only Tool `excel_frontier_diff`:** Compares a baseline workbook (such as a verified checkpoint) against the current workbook in 1 fast call, separating direct user input/formula edits from cascading recalculation counts, flagging any new downstream Excel error cells (`#REF!`, `#DIV/0!`, `#VALUE!`, `#NAME?`, `#N/A`, `#NUM!`, `#NULL!`), skipping untouched sheets, and returning `recommended_sheets_to_audit` and `downstream_impacted_sheets`.
+
+### Fixed & Hardened
+- **OOXML Workbook-Save Corruption Guards (`io_lifecycle.py`, `reader.py`):** Fixed three Excel repair-triggering OOXML serialization bugs when round-tripping complex workbooks via `openpyxl`:
+  1. **Excel Table Header / `tableColumns` Sync:** Guarantees every Excel Table header cell is non-empty, non-formula, unique, and aligned with XML `tableColumns` definitions before saving (preventing trailing-space and column-name desync repairs).
+  2. **`externalLink` Relationship ID (`rId`) Alignment:** Aligns `openpyxl` `ExternalLink.file_link` relationship IDs with `externalBook.id` during workbook serialization.
+  3. **VML Comment Namespace Normalization:** Normalizes auto-generated `ns0`/`ns1`/`ns2` prefixes inside `xl/drawings/*.vml` back to standard Excel `v`/`o`/`x` prefixes so workbooks with legacy notes/comments reopen in Excel with zero repair prompts.
+- **Frontier `ArrayFormula` & Empty-String Normalization (`snapshot_cache.py`):** Properly unwraps `openpyxl` `ArrayFormula` objects into canonical formula strings (`=`) and treats empty strings (`""`) equivalently to blank cells (`None`), eliminating false-positive hash churn and diffs on dynamic-array workbooks.
+- **Parenthetical Percentage Format & Shift-Safe Period Formula Linter (`test_excel.py`):** Preserves parenthetical percentage labels and guards against fragile column-shifted period formulas (included from commit `411d89e`).
+- **Antigravity Plugins & Settings Apps Synced to `v3.1.0`:** Updated `excel-365-mac-mcp-sjr` and `word-ppt-365-mcp-sjr` manifests, Settings UI tool counts, and expanded Frontier + Excel test coverage.
+
+---
+
 ## [v3.0.0] - 2026-12-07
 
 ### Added
