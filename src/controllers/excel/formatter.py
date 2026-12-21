@@ -1,15 +1,24 @@
 """Wall Street auto-coloring, cell/worksheet/batch formatting, named styles, and auto-fit widths."""
 
+import hashlib
 import io
 import re
 from copy import copy, deepcopy
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 from openpyxl.drawing.image import Image as OpenpyxlImage
+from openpyxl.drawing.spreadsheet_drawing import (
+    AbsoluteAnchor,
+    AnchorMarker,
+    OneCellAnchor,
+    TwoCellAnchor,
+)
+from openpyxl.drawing.xdr import XDRPoint2D, XDRPositiveSize2D
 from openpyxl.formatting.rule import CellIsRule, ColorScaleRule, DataBarRule, FormulaRule
 from openpyxl.styles import Alignment, Border, Font, NamedStyle, PatternFill, Side
 from openpyxl.utils import column_index_from_string, get_column_letter, range_boundaries
 from openpyxl.utils.cell import coordinate_from_string
+from openpyxl.utils.units import pixels_to_EMU
 
 from controllers.excel.constants import _NAMED_CELL_STYLE_PRESETS
 from utils.logger import setup_logger
@@ -214,6 +223,73 @@ class ExcelFormatterMixin:
             "show_gridlines": ws.views.sheetView[0].showGridLines,
         })
 
+    @classmethod
+    def _resolve_sheet_title(
+        cls,
+        raw_name: Any,
+        sheet_names: List[str],
+    ) -> str:
+        """Resolve a requested sheet name exact-first, then .strip(), then .strip().lower()."""
+        if not isinstance(raw_name, str) or not raw_name.strip():
+            raise ValueError(
+                f"Worksheet name must be a non-empty string. Available sheets: {sheet_names}"
+            )
+        if raw_name in sheet_names:
+            return raw_name
+        trimmed = raw_name.strip()
+        for existing in sheet_names:
+            if existing.strip() == trimmed:
+                return existing
+        low = trimmed.lower()
+        for existing in sheet_names:
+            if existing.strip().lower() == low:
+                return existing
+        raise ValueError(
+            f"Worksheet '{raw_name}' not found. Available sheets: {sheet_names}"
+        )
+
+    @classmethod
+    def _apply_sheet_order(
+        cls,
+        wb: Any,
+        sheet_order: Optional[List[str]] = None,
+        active_sheet: Optional[str] = None,
+    ) -> Tuple[List[str], str]:
+        """Losslessly reorder wb._sheets, sync wb.active + wb.views[0].activeTab, and clear multi-tab selection."""
+        sheet_map = {ws.title: ws for ws in wb._sheets}
+        current_names = list(sheet_map.keys())
+
+        if sheet_order is not None:
+            if not isinstance(sheet_order, list) or not sheet_order:
+                raise ValueError("sheet_order must be a non-empty list of worksheet names")
+            ordered = []
+            seen = set()
+            for raw_name in sheet_order:
+                resolved = cls._resolve_sheet_title(raw_name, current_names)
+                if resolved not in seen:
+                    ordered.append(sheet_map[resolved])
+                    seen.add(resolved)
+            for ws in wb._sheets:
+                if ws.title not in seen:
+                    ordered.append(ws)
+            wb._sheets = ordered
+
+        new_names = [ws.title for ws in wb._sheets]
+        target_idx = 0
+        if active_sheet is not None:
+            resolved_active = cls._resolve_sheet_title(active_sheet, new_names)
+            target_idx = new_names.index(resolved_active)
+
+        wb.active = target_idx
+        if getattr(wb, "views", None):
+            wb.views[0].activeTab = target_idx
+        for idx, ws in enumerate(wb._sheets):
+            if getattr(ws, "views", None) and getattr(ws.views, "sheetView", None):
+                ws.views.sheetView[0].tabSelected = (idx == target_idx)
+
+        active_title = wb._sheets[target_idx].title if wb._sheets else ""
+        return new_names, active_title
+
     async def batch_format_workbook(
         self,
         workbook_id: Optional[str] = None,
@@ -226,7 +302,9 @@ class ExcelFormatterMixin:
           min_col_width, max_col_width, col_padding, styles, merge_ranges/merge_cells,
           unmerge_ranges/unmerge_cells, hidden_rows, unhide_rows, hidden_columns,
           unhide_columns, row_groups, column_groups, outline_summary_below,
-          outline_summary_right, clone_images_from, show_gridlines.
+          outline_summary_right, clone_images_from, show_gridlines, tab_color,
+          auto_filter, zoom, page_setup, conditional_formatting, or workbook-level
+          sheet_order / active_sheet (no sheet_name required).
         """
         if not operations:
             raise ValueError("operations must be a non-empty list of worksheet format specs")
@@ -261,6 +339,7 @@ class ExcelFormatterMixin:
             "clone_images_from", "copy_images_from",
             "copy_style_from", "tab_color", "auto_filter",
             "zoom", "zoom_scale", "page_setup", "conditional_formatting",
+            "sheet_order", "active_sheet",
             "styles", "rules", "cell_styles", "formats", "range_styles",
             "style_rules", "cell_formats", "formatting_rules", "number_formats",
         }
@@ -292,6 +371,8 @@ class ExcelFormatterMixin:
         # Pre-normalize universal aliases (e.g. {"operation": "auto_color_financial_model", "sheet_name": None})
         # and expand workbook-wide operations (sheet_name=None/"*"/"all") across all worksheets.
         expanded_ops: List[Dict[str, Any]] = []
+        applied_sheet_order: Optional[List[str]] = None
+        applied_active_sheet: Optional[str] = None
         for raw_op in operations:
             if not isinstance(raw_op, dict):
                 raise ValueError("Each item in operations must be a JSON object/dict")
@@ -305,6 +386,9 @@ class ExcelFormatterMixin:
                     op["auto_color_financial_model"] = True
                 elif alias_key in ("auto_fit_columns", "autofit", "auto_fit"):
                     op["auto_fit_columns"] = True
+                elif alias_key in ("sheet_order", "reorder_sheets", "reorder_worksheets"):
+                    if "order" in op and "sheet_order" not in op:
+                        op["sheet_order"] = op.pop("order")
                 elif alias_key in ("freeze_panes", "freeze"):
                     raw_sn = op.get("sheet_name")
                     if (
@@ -319,19 +403,50 @@ class ExcelFormatterMixin:
                 else:
                     op["operation"] = op_alias  # keep unknown alias so warning surfaces cleanly
 
+            # Workbook-level tab ordering / active-sheet sync (no sheet_name required; never expanded per sheet)
+            if op.get("sheet_order") is not None or op.get("active_sheet") is not None:
+                wb_sheet_order = op.pop("sheet_order", None)
+                wb_active_sheet = op.pop("active_sheet", None)
+                applied_sheet_order, applied_active_sheet = self._apply_sheet_order(
+                    wb_obj,
+                    sheet_order=wb_sheet_order,
+                    active_sheet=wb_active_sheet,
+                )
+                self._sync_metadata(entry)
+                all_sheet_names = list(wb_obj.sheetnames)
+                has_other_work = (
+                    any(op.get(k) is not None for k in range_specific_keys)
+                    or any(op.get(k) is not None for k in sheet_level_flags)
+                )
+                if not has_other_work:
+                    unknown_wb_keys = sorted(k for k in op.keys() if k not in known_op_keys)
+                    if unknown_wb_keys:
+                        op_warnings.append(
+                            f"Workbook sheet_order op: ignored unrecognized keys {unknown_wb_keys}"
+                        )
+                    continue
+
             req_sheet = self._extract_batch_sheet_name(op)
             # Extract sheet prefix from embedded 'Sheet!A1:B2' range if sheet_name was omitted
             if not req_sheet:
+                trimmed_sheets = {s.strip(): s for s in all_sheet_names}
+                lower_sheets = {s.strip().lower(): s for s in all_sheet_names}
                 for rk in ("range", "cells", "cell_range", "range_ref"):
                     rv = op.get(rk)
                     if isinstance(rv, str) and "!" in rv and "," not in rv:
                         sp_raw, cell_part = rv.rsplit("!", 1)
-                        sp = sp_raw.strip()
-                        if sp.startswith("'") and sp.endswith("'") and len(sp) >= 2:
-                            sp = sp[1:-1].replace("''", "'")
-                        if sp in all_sheet_names:
-                            req_sheet = sp
-                            op["sheet_name"] = sp
+                        sp = sp_raw
+                        if sp.strip().startswith("'") and sp.strip().endswith("'") and len(sp.strip()) >= 2:
+                            sp_q = sp.strip()
+                            sp = sp_q[1:-1].replace("''", "'")
+                        resolved_sp = (
+                            sp
+                            if sp in all_sheet_names
+                            else (trimmed_sheets.get(sp.strip()) or lower_sheets.get(sp.strip().lower()))
+                        )
+                        if resolved_sp:
+                            req_sheet = resolved_sp
+                            op["sheet_name"] = resolved_sp
                             op[rk] = cell_part.strip()
                             break
 
@@ -458,6 +573,17 @@ class ExcelFormatterMixin:
 
             for rule in combined_rules:
                 ref, style_name, num_fmt, fmt = self._extract_style_rule(rule, sheet_title=ws.title)
+                if isinstance(fmt, dict):
+                    unknown_fmt = sorted(set(fmt.keys()) - self._KNOWN_CELL_FORMAT_KEYS)
+                    if unknown_fmt:
+                        warn_msg = (
+                            f"Sheet '{ws.title}' range '{ref}' ignored unrecognized formatting keys "
+                            f"{unknown_fmt}; supported keys include bold, italic, font_size, font_name, "
+                            f"font_color, bg_color, horizontal/horizontal_alignment, vertical/vertical_alignment, "
+                            f"wrap_text, shrink_to_fit, indent, border, box_border, number_format."
+                        )
+                        if warn_msg not in op_warnings:
+                            op_warnings.append(warn_msg)
                 box_spec = None
                 cell_fmt = fmt
                 if isinstance(fmt, dict) and ("box_border" in fmt or "outer_border" in fmt):
@@ -724,8 +850,9 @@ class ExcelFormatterMixin:
             if "outline_summary_right" in op and op["outline_summary_right"] is not None:
                 ws.sheet_properties.outlinePr.summaryRight = bool(op["outline_summary_right"])
 
-            # Floating worksheet image cloning (e.g. company logos across sheets)
+            # Floating worksheet image cloning (fixed-size AbsoluteAnchor by default + SHA-256 deduplication)
             images_cloned = 0
+            images_skipped_dups = 0
             raw_clone = op.get("clone_images_from") if op.get("clone_images_from") is not None else op.get("copy_images_from")
             if raw_clone is not None:
                 clone_specs = raw_clone if isinstance(raw_clone, list) else [raw_clone]
@@ -734,7 +861,13 @@ class ExcelFormatterMixin:
                         src_name = cspec
                         img_indices = None
                         anchor_override = None
+                        anchor_mode = "absolute"
+                        x_px = None
+                        y_px = None
+                        width_px = None
+                        height_px = None
                         replace_existing = False
+                        deduplicate = True
                     elif isinstance(cspec, dict):
                         src_name = cspec.get("source_sheet") or cspec.get("sheet_name") or cspec.get("sheet")
                         if not src_name:
@@ -742,8 +875,14 @@ class ExcelFormatterMixin:
                         img_indices = cspec.get("image_indices")
                         if img_indices is None and cspec.get("image_index") is not None:
                             img_indices = [int(cspec["image_index"])]
-                        anchor_override = cspec.get("anchor")
-                        replace_existing = bool(cspec.get("replace_existing", False))
+                        anchor_override = cspec.get("anchor") or cspec.get("target_cell")
+                        anchor_mode = str(cspec.get("anchor_mode") or ("one_cell" if anchor_override else "absolute")).strip().lower()
+                        x_px = cspec.get("x_px")
+                        y_px = cspec.get("y_px")
+                        width_px = cspec.get("width_px")
+                        height_px = cspec.get("height_px")
+                        replace_existing = bool(cspec.get("replace_images", cspec.get("replace_existing", False)))
+                        deduplicate = bool(cspec.get("deduplicate", True))
                     else:
                         raise ValueError("clone_images_from must be a source sheet name, dict, or list of dicts")
 
@@ -756,24 +895,74 @@ class ExcelFormatterMixin:
                         continue
                     if replace_existing:
                         ws._images.clear()
+                    existing_hashes: set[str] = set()
+                    if deduplicate and ws._images:
+                        for ex_im in ws._images:
+                            existing_hashes.add(hashlib.sha256(self._safe_image_bytes(ex_im)).hexdigest())
+
                     selected = (
                         [src_images[i] for i in img_indices if 0 <= int(i) < len(src_images)]
                         if img_indices is not None
                         else src_images
                     )
                     for src_img in selected:
-                        img_bytes = src_img._data()
-                        # openpyxl's Image._data() closes src_img.ref; re-hydrate with fresh BytesIO
-                        # so the source sheet and any further clones save cleanly.
-                        src_img.ref = io.BytesIO(img_bytes)
+                        img_bytes = self._safe_image_bytes(src_img)
+                        img_hash = hashlib.sha256(img_bytes).hexdigest()
+                        if deduplicate and img_hash in existing_hashes:
+                            images_skipped_dups += 1
+                            continue
+
+                        x_emu, y_emu, cx_emu, cy_emu = self._compute_image_abs_geometry(src_ws, src_img)
+                        nat_w = float(getattr(src_img, "width", 0) or 1)
+                        nat_h = float(getattr(src_img, "height", 0) or 1)
+                        if width_px is not None and height_px is not None:
+                            cx_emu = int(pixels_to_EMU(float(width_px)))
+                            cy_emu = int(pixels_to_EMU(float(height_px)))
+                        elif width_px is not None:
+                            w_f = float(width_px)
+                            cx_emu = int(pixels_to_EMU(w_f))
+                            cy_emu = int(pixels_to_EMU(w_f * (nat_h / nat_w)))
+                        elif height_px is not None:
+                            h_f = float(height_px)
+                            cy_emu = int(pixels_to_EMU(h_f))
+                            cx_emu = int(pixels_to_EMU(h_f * (nat_w / nat_h)))
+                        if x_px is not None:
+                            x_emu = int(pixels_to_EMU(float(x_px)))
+                        if y_px is not None:
+                            y_emu = int(pixels_to_EMU(float(y_px)))
+
                         cloned = OpenpyxlImage(io.BytesIO(img_bytes))
                         cloned.width = src_img.width
                         cloned.height = src_img.height
-                        if anchor_override:
-                            ws.add_image(cloned, validate_cell_ref(str(anchor_override)))
-                        else:
+
+                        if anchor_mode == "two_cell" and not anchor_override:
                             cloned.anchor = deepcopy(src_img.anchor)
                             ws.add_image(cloned)
+                        elif anchor_mode == "one_cell" or anchor_override:
+                            if anchor_override:
+                                c_let, r_num = coordinate_from_string(validate_cell_ref(str(anchor_override)))
+                                marker = AnchorMarker(
+                                    col=column_index_from_string(c_let) - 1,
+                                    colOff=0,
+                                    row=r_num - 1,
+                                    rowOff=0,
+                                )
+                            else:
+                                src_frm = getattr(src_img.anchor, "_from", None)
+                                marker = deepcopy(src_frm) if src_frm is not None else AnchorMarker(col=0, colOff=0, row=0, rowOff=0)
+                            cloned.anchor = OneCellAnchor(
+                                _from=marker,
+                                ext=XDRPositiveSize2D(cx=max(1, int(cx_emu)), cy=max(1, int(cy_emu))),
+                            )
+                            ws.add_image(cloned)
+                        else:
+                            # Default: AbsoluteAnchor locks exact pixel (x, y) & size (cx, cy) independent of column widths
+                            cloned.anchor = AbsoluteAnchor(
+                                pos=XDRPoint2D(x=max(0, int(x_emu)), y=max(0, int(y_emu))),
+                                ext=XDRPositiveSize2D(cx=max(1, int(cx_emu)), cy=max(1, int(cy_emu))),
+                            )
+                            ws.add_image(cloned)
+                        existing_hashes.add(img_hash)
                         images_cloned += 1
 
             if "show_gridlines" in op and op["show_gridlines"] is not None:
@@ -920,6 +1109,8 @@ class ExcelFormatterMixin:
                 sh_summary["outline_groups_applied"] = outline_groups_applied
             if images_cloned:
                 sh_summary["images_cloned"] = images_cloned
+            if images_skipped_dups:
+                sh_summary["images_skipped_duplicates"] = images_skipped_dups
             if cf_applied:
                 sh_summary["conditional_formatting_rules_added"] = cf_applied
             sheet_summaries.append(sh_summary)
@@ -932,6 +1123,9 @@ class ExcelFormatterMixin:
             "total_cells_formatted": total_cells,
             "sheets": sheet_summaries,
         }
+        if applied_sheet_order is not None:
+            out["sheet_order"] = applied_sheet_order
+            out["active_sheet"] = applied_active_sheet
         if op_warnings:
             out["warnings"] = op_warnings
         return sanitize_for_json(out)
@@ -988,6 +1182,67 @@ class ExcelFormatterMixin:
             "style_name": resolved_style,
             "cells_styled": cells_styled,
         })
+
+    _KNOWN_CELL_FORMAT_KEYS = frozenset({
+        "clear_formatting", "cell_style", "style_name",
+        "font", "bold", "italic", "underline", "strike", "strikethrough",
+        "font_size", "size", "font_color", "color", "font_name", "font_family", "name",
+        "bg_color", "background_color", "fill_color", "fill",
+        "alignment", "horizontal", "horizontal_alignment", "h_align", "align", "halign",
+        "vertical", "vertical_alignment", "v_align", "valign",
+        "wrap_text", "wrap", "text_wrap", "shrink_to_fit", "indent", "text_rotation",
+        "border", "borders", "border_color",
+        "border_top", "border_bottom", "border_left", "border_right",
+        "box_border", "outer_border",
+        "number_format", "num_format", "num_fmt", "format_code",
+    })
+
+    @staticmethod
+    def _safe_image_bytes(img: Any) -> bytes:
+        """Read image bytes and immediately re-hydrate openpyxl's BytesIO ref (which _data() closes)."""
+        raw = img._data()
+        img.ref = io.BytesIO(raw)
+        return raw
+
+    @staticmethod
+    def _compute_image_abs_geometry(src_ws: Any, src_img: Any) -> Tuple[int, int, int, int]:
+        """Compute exact rendered (x_emu, y_emu, cx_emu, cy_emu) of a source worksheet image."""
+        anc = getattr(src_img, "anchor", None)
+        fallback_cx = int(pixels_to_EMU(float(getattr(src_img, "width", 100) or 100)))
+        fallback_cy = int(pixels_to_EMU(float(getattr(src_img, "height", 50) or 50)))
+
+        if isinstance(anc, AbsoluteAnchor) and anc.pos is not None and anc.ext is not None:
+            return int(anc.pos.x), int(anc.pos.y), int(anc.ext.cx), int(anc.ext.cy)
+
+        def _col_emu(col_0: int) -> int:
+            dim = src_ws.column_dimensions.get(get_column_letter(col_0 + 1))
+            w = float(dim.width) if (dim is not None and dim.width is not None) else 8.43
+            return int(pixels_to_EMU(max(1.0, w * 7.0 + 5.0)))
+
+        def _row_emu(row_0: int) -> int:
+            dim = src_ws.row_dimensions.get(row_0 + 1)
+            h = float(dim.height) if (dim is not None and dim.height is not None) else 15.0
+            return int(round(max(1.0, h) * 12700.0))
+
+        frm = getattr(anc, "_from", None)
+        if frm is None:
+            return 0, 0, fallback_cx, fallback_cy
+
+        x1 = sum(_col_emu(c) for c in range(int(frm.col))) + int(frm.colOff or 0)
+        y1 = sum(_row_emu(r) for r in range(int(frm.row))) + int(frm.rowOff or 0)
+
+        if isinstance(anc, OneCellAnchor) and anc.ext is not None:
+            return x1, y1, int(anc.ext.cx), int(anc.ext.cy)
+
+        to = getattr(anc, "to", None)
+        if isinstance(anc, TwoCellAnchor) and to is not None:
+            x2 = sum(_col_emu(c) for c in range(int(to.col))) + int(to.colOff or 0)
+            y2 = sum(_row_emu(r) for r in range(int(to.row))) + int(to.rowOff or 0)
+            cx = (x2 - x1) if x2 > x1 else fallback_cx
+            cy = (y2 - y1) if y2 > y1 else fallback_cy
+            return x1, y1, cx, cy
+
+        return x1, y1, fallback_cx, fallback_cy
 
     @staticmethod
     def _normalize_hex_color(color: Any) -> Optional[str]:
@@ -1696,16 +1951,18 @@ class ExcelFormatterMixin:
                 if norm_bg:
                     cell.fill = PatternFill(start_color=norm_bg, end_color=norm_bg, fill_type=fill_type)
 
-        # 3. Alignment (merge with existing cell.alignment; supports flat keys, safe aliases, or nested 'alignment': {...})
-        nested_align = formatting.get("alignment") if isinstance(formatting.get("alignment"), dict) else {}
+        # 3. Alignment (merge with existing cell.alignment; supports flat keys, string shorthand 'alignment': 'center', aliases, or nested 'alignment': {...})
+        raw_align_obj = formatting.get("alignment")
+        nested_align = raw_align_obj if isinstance(raw_align_obj, dict) else {}
+        align_str_shorthand = raw_align_obj if isinstance(raw_align_obj, str) and raw_align_obj.strip() else None
         align_src: Dict[str, Any] = {**nested_align, **formatting}
         align_keys = {
-            "horizontal", "align", "halign",
-            "vertical", "valign",
+            "horizontal", "horizontal_alignment", "h_align", "align", "halign",
+            "vertical", "vertical_alignment", "v_align", "valign",
             "wrap_text", "wrap", "text_wrap",
             "shrink_to_fit", "indent", "text_rotation",
         }
-        if nested_align or any(k in formatting for k in align_keys):
+        if nested_align or align_str_shorthand or any(k in formatting for k in align_keys):
             base_align = copy(cell.alignment) if cell.alignment else Alignment()
             align_kwargs: Dict[str, Any] = {
                 "horizontal": base_align.horizontal,
@@ -1715,11 +1972,23 @@ class ExcelFormatterMixin:
                 "indent": base_align.indent,
                 "text_rotation": base_align.text_rotation,
             }
-            raw_h = align_src.get("horizontal", align_src.get("align", align_src.get("halign")))
+            raw_h = align_src.get(
+                "horizontal",
+                align_src.get(
+                    "horizontal_alignment",
+                    align_src.get(
+                        "h_align",
+                        align_src.get("align", align_src.get("halign", align_str_shorthand)),
+                    ),
+                ),
+            )
             if raw_h is not None:
                 h_str = str(raw_h).strip()
                 align_kwargs["horizontal"] = "center" if h_str.lower() == "middle" else h_str
-            raw_v = align_src.get("vertical", align_src.get("valign"))
+            raw_v = align_src.get(
+                "vertical",
+                align_src.get("vertical_alignment", align_src.get("v_align", align_src.get("valign"))),
+            )
             if raw_v is not None:
                 v_str = str(raw_v).strip()
                 # Excel XML vertical alignment uses 'center', not 'middle'

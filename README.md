@@ -2,7 +2,7 @@
 
 *Dual-mode (file-level + live AppleScript) MCP server for Microsoft Excel, Word, and PowerPoint — verified on **macOS 27.x** & **Microsoft Office 16.x** (`m365-mac-mcp`).*
 
-![Release](https://img.shields.io/badge/Release-v3.2.0-blue)
+![Release](https://img.shields.io/badge/Release-v3.3.0-blue)
 ![macOS](https://img.shields.io/badge/macOS-27.x%20(Apple%20Silicon)-000000?logo=apple)
 ![Microsoft Office](https://img.shields.io/badge/Microsoft%20Office%20for%20Mac-16.x-D83B01?logo=microsoftoffice)
 ![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)
@@ -30,8 +30,8 @@ This server combines **fast file-level manipulation** (`openpyxl`, `python-docx`
   - **Deduplicated Word reads (`read_document`) & 1-call PowerPoint decks (`batch_add_slides`):** Word reads cut tokens by **~40%–50%**, and `batch_add_slides` builds a 6-slide boardroom deck in **3 MCP calls instead of 26 (-88.5% round-trips)**.
   - **Compacted MCP tool schemas** strip Pydantic `"title"`, redundant `"default": null`, and verbose nullable `anyOf` wrappers (**-35%** per-turn schema overhead) while preserving full runtime validation.
 - **Live Excel Auto-Sync (`M365_MCP_LIVE_SYNC=auto`) & Dirty-Save Protection:** When `save_workbook` writes to a file already open in Excel with no unsaved edits, it captures window bounds, active sheet, zoom, scroll position, and selection, reloads the saved file, and restores your exact view. If you have unsaved manual edits in Excel, it refuses to overwrite. Likewise, `excel_live_save` and `word_live_save` refuse to clobber unsaved in-memory edits (`UnsavedInMemoryEditsError`).
-- **Composable Tool Profiles (`M365_MCP_PROFILE`) & Isolated Frontier Mode (`M365_MCP_MODE=frontier`):** Trim the exposed toolset (for example, `excel,compact`, `excel`, `word`, `word,powerpoint`) to cut schema token overhead by up to 65%+ on local LLMs, or enable `M365_MCP_MODE=frontier` on cloud/Antigravity agents to add 5 high-throughput 15-to-25-tab graph, search, multi-hop trace, sparse-read, and full-workbook audit tools (`88` total endpoints in `full`, `30` in `excel,compact`, `55` in `excel`).
-- **Turnkey Google Antigravity Suite (`antigravity/`):** Ships a 1-command zero-dependency installer (`python3 antigravity/install.py`) packaging **`Sjr Excel 365 Mac MCP (v3.2.0)`**, **`Sjr Word and PPT 365 MCP (v3.2.0)`**, dedicated left-panel Settings MCP Apps (`Excel MCP Settings` and `Word and PPT MCP Settings`), the **`/sjr-agwsofficeinit`** Work Agent Workspace Initializer skill, and a 9-Phase / 92-Endpoint Workspace-scoped stress-test suite.
+- **Composable Tool Profiles (`M365_MCP_PROFILE`) & Isolated Frontier Mode (`M365_MCP_MODE=frontier`):** Trim the exposed toolset (for example, `excel,compact`, `excel`, `word`, `word,powerpoint`) to cut schema token overhead by up to 65%+ on local LLMs, or enable `M365_MCP_MODE=frontier` on cloud/Antigravity agents to add 6 high-throughput 15-to-25-tab graph, incremental diff, search, multi-hop trace, sparse-read, and full-workbook audit tools (`90` total endpoints in `full`, `32` in `excel,compact`, `57` in `excel`).
+- **Turnkey Google Antigravity Suite (`antigravity/`):** Ships a 1-command zero-dependency installer (`python3 antigravity/install.py`) packaging **`Sjr Excel 365 Mac MCP (v3.3.0)`**, **`Sjr Word and PPT 365 MCP (v3.3.0)`**, dedicated left-panel Settings MCP Apps (`Excel MCP Settings` and `Word and PPT MCP Settings`), the **`/sjr-agwsofficeinit`** Work Agent Workspace Initializer skill, and a 9-Phase / 92-Endpoint Workspace-scoped stress-test suite.
 - **Hardened & Modular for Modern macOS & Office for Mac:**
   - Verified on macOS (Apple Silicon) with **Microsoft Excel 16.115** and **Microsoft Word 16.115.1**, built on clean modular domain mixins (`src/controllers/excel/*` and `src/integrations/applescript/*`) behind stable facades.
   - Per-event-loop `asyncio.Lock` AppleEvent serialization, per-workbook mutation locks, session-scoped `working_dir` isolation (`ContextVar`), strict write-fence controls (`M365_MCP_BLOCKED_DIRS`, `M365_MCP_RESTRICT_WRITE_TO_PROJECT_DIR`), and unified Away-From-Keyboard (`awaiting_user_action: true`) hard-stop guards.
@@ -44,7 +44,7 @@ This server combines **fast file-level manipulation** (`openpyxl`, `python-docx`
 
 ### Excel (File-Level & Live App)
 - **Workbook & Sheet Management:** Create (including `sheet_names=[...]` and optional 4-line institutional `header_metadata`), open, close, atomic save (`.xlsx`, `.xlsm`, `.csv`, `.pdf`), add/rename/delete/activate worksheets, optional `workbook_id` auto-resolution, and one-call `inspect_workbook` (including `detected_tables`).
-- **Bulk & Batch Operations:** Read/write cells and ranges (with `include_formulas` / `evaluate_formulas` aliases), `inspect_workbook` (with optional `include_styles=True` native style profiling for fonts, hex/theme fills, borders, alignments, column widths, row heights, tab colors, images, and merged ranges), `batch_write_ranges` (including Excel-style `fill_formula` 1D/2D drag-fill translation, dict-shaped `fill_formula`, shape-aware orientation, and universal formula quote sanitization), `batch_format_workbook` (complete Excel styling: fonts, fills, per-side + outer `box_border`, alignment/wrap/`shrink_to_fit`/`indent`/`text_rotation`, `clear_formatting`, `number_formats`, `tab_color`, `auto_filter`, `zoom`, `page_setup` with `print_title_rows`, `conditional_formatting` rules/color-scales/data-bars, overlap-safe `merge_cells`/`unmerge_cells`, `hidden_rows`/`hidden_columns`, `row_groups`/`column_groups` outline collapse buttons, `copy_style_from` native range cloning, `clone_images_from` floating logo cloning, and trailing-space tab-name safety), `excel_live_batch_read_ranges` (with live `calculate`, formatted `display_values` + `"###"` clipped-cell detection, `#VALUE!`/`#DIV/0!` error surfacing, and unsaved in-memory edit warnings), and `excel_live_batch_write_cells` (single cells, multi-cell `"range"` relative formula auto-fill, and optional live `bold`/`italic`/`font_size`/`font_name`/`font_color`/`bg_color`/`horizontal`/`wrap_text` styling in one live AppleScript call with full Formula Guard enforcement).
+- **Bulk & Batch Operations:** Read/write cells and ranges (with `include_formulas` / `evaluate_formulas` aliases), `inspect_workbook` (with optional `include_styles=True` native style profiling for fonts, hex/theme fills, borders, alignments, column widths, row heights, tab colors, images, and merged ranges), `batch_write_ranges` (including Excel-style `fill_formula` 1D/2D drag-fill translation, dict-shaped `fill_formula`, shape-aware orientation, and universal formula quote sanitization), `batch_format_workbook` (complete Excel styling: workbook-level lossless `sheet_order` & `active_sheet` tab reordering with `activeTab`/`tabSelected` sync, fonts, fills, per-side + outer `box_border`, alignment/wrap/`shrink_to_fit`/`indent`/`text_rotation`, `clear_formatting`, `number_formats`, `tab_color`, `auto_filter`, `zoom`, `page_setup` with `print_title_rows`, `conditional_formatting` rules/color-scales/data-bars, overlap-safe `merge_cells`/`unmerge_cells`, `hidden_rows`/`hidden_columns`, `row_groups`/`column_groups` outline collapse buttons, `copy_style_from` native range cloning, `clone_images_from` fixed-size floating `AbsoluteAnchor` logo cloning with SHA-256 deduplication and `replace_images`, alignment string shorthand + unrecognized-key warnings, and exact-first/trimmed/case-insensitive trailing-space tab-name safety), `excel_live_reorder_sheets` (one-call live AppleScript tab reordering with partial-list support and optional `active_sheet` focus), `excel_live_batch_read_ranges` (with live `calculate`, formatted `display_values` + `"###"` clipped-cell detection, `#VALUE!`/`#DIV/0!` error surfacing, and unsaved in-memory edit warnings), and `excel_live_batch_write_cells` (single cells, multi-cell `"range"` relative formula auto-fill, and optional live `bold`/`italic`/`font_size`/`font_name`/`font_color`/`bg_color`/`horizontal`/`wrap_text` styling in one live AppleScript call with full Formula Guard enforcement).
 - **Layout-Agnostic Financial-Model Styling & Formatting:**
   - Built-in 2D semantic multi-table analyzer (`src/utils/sheet_layout.py`) automatically detects multiple tables, ERP code/label columns, 2D sensitivity matrices, subheaders, and 2-tier subtotals/totals anywhere on a sheet (never assuming Row 1 / Col A).
   - `batch_format_workbook`, `format_range`, `format_worksheet`, and `set_column_widths` support workbook-wide `auto_color_financial_model=True` (blue inputs, black same-sheet formulas, green cross-sheet links, Smart Magnitude `$#,##0,` / `$#,##0,,` display scaling synced with Row 4 while keeping exact base currency on `Assumptions` and per-share/per-unit rows), `freeze_panes="auto"`, auto-fit column widths, comma-separated multi-ranges (`"B2:F3, B6:F7"`), and 16 built-in named cell style presets via `list_cell_styles` / `apply_cell_style`.
@@ -104,9 +104,9 @@ This server was developed, benchmarked, and end-to-end verified on the following
 
 | Apple Silicon Tier | Best Local Model (LM Studio / GGUF) | Recommended Profile | Safe Context | Expected Speed & Risk |
 | --- | --- | --- | --- | --- |
-| **16 GB M4** | `Qwen3.5-9B` *(GGUF `Q4_K_M` / MLX 4–6bit)* or `Qwen3-14B` *(4-bit, tight ctx)* | `EXCEL,COMPACT` *(25 tools, ~2.7K tok)* | `12K–16K` *(Q8 KV)* | ~20–32 tok/s; use 2-phase chunking on big builds |
+| **16 GB M4** | `Qwen3.5-9B` *(GGUF `Q4_K_M` / MLX 4–6bit)* or `Qwen3-14B` *(4-bit, tight ctx)* | `EXCEL,COMPACT` *(26 tools, ~2.8K tok)* | `12K–16K` *(Q8 KV)* | ~20–32 tok/s; use 2-phase chunking on big builds |
 | **32 GB M4 / M4 Pro** | `Qwen3.6 35B A3B` *(GGUF `Q4_K_M`)* or `gpt-oss-20b` | `EXCEL,COMPACT` or `EXCEL` | `32K` *(Q8 KV)* | ~20–30+ tok/s; all 9 skills in 1 shot, low risk |
-| **64 GB M4 Pro / Max** | `Qwen3.6 35B A3B — GGUF Q6_K / Q8_0` *(verified reference)* | `EXCEL,COMPACT` or `FULL` *(83 tools)* | `65K–128K` | ~22–32 tok/s (`Q6_K`) / ~18–26 (`Q8_0`); very low risk |
+| **64 GB M4 Pro / Max** | `Qwen3.6 35B A3B — GGUF Q6_K / Q8_0` *(verified reference)* | `EXCEL,COMPACT` or `FULL` *(84 tools)* | `65K–128K` | ~22–32 tok/s (`Q6_K`) / ~18–26 (`Q8_0`); very low risk |
 
 > **Full Hardware, Local Model & `M365_MCP_PROFILE` Decision Guide:** See [**`docs/HARDWARE_AND_PROFILE_GUIDE.md`**](docs/HARDWARE_AND_PROFILE_GUIDE.md).
 
@@ -193,14 +193,14 @@ To keep context usage low and tool selection fast on local models (such as LM St
 
 | `M365_MCP_PROFILE` | Tools | Est. Schema Tokens | Best For |
 | --- | --- | --- | --- |
-| `excel,compact` | 25 | ~2.7K | **Recommended** for daily Excel modeling, live recalc & all 8 Excel Finance Skills on local models |
-| `excel` | 50 | ~5.1K | Full Excel toolset (all single-op + batch tools, views, cell styles) |
+| `excel,compact` | 26 | ~2.8K | **Recommended** for daily Excel modeling, live recalc & all 8 Excel Finance Skills on local models |
+| `excel` | 51 | ~5.2K | Full Excel toolset (all single-op + batch tools, views, cell styles) |
 | `word` | 26 | ~2.3K | Word-only document creation, styling, and live automation |
 | `powerpoint` | 9 | ~0.7K | PowerPoint-only slide decks (including 1-call `batch_add_slides`) |
 | `word,powerpoint` | 34 | ~2.8K | Secondary MCP entry for Word + PowerPoint |
-| `compact` | 41 | ~4.1K | Core Excel, Word, and PowerPoint (`create_presentation`, `batch_add_slides`, `save_presentation`) combined |
-| `excel,word` | 75 | ~7.3K | Full Excel + Word without PowerPoint |
-| `full` *(default)* | 83 | ~7.8K | All Excel, Word, and PowerPoint tools |
+| `compact` | 42 | ~4.2K | Core Excel, Word, and PowerPoint (`create_presentation`, `batch_add_slides`, `save_presentation`) combined |
+| `excel,word` | 76 | ~7.4K | Full Excel + Word without PowerPoint |
+| `full` *(default)* | 84 | ~7.9K | All Excel, Word, and PowerPoint tools |
 
 - Values are **case-insensitive** (`EXCEL,COMPACT`, `Excel,Compact`, `excel,compact`, or `XLS,Compact` are equivalent) and accept any comma-separated combination of `excel` (`xls`/`xlsx`), `word` (`doc`/`docx`), `powerpoint` (`ppt`/`pptx`), and `compact`.
 - Unknown values log a warning to `stderr` and fall back safely to `full`.
@@ -359,11 +359,11 @@ M365_MCP_AUTH_TOKEN="<your-random-secret>" \
 | **Tables & Charts** | `add_excel_table`, `update_excel_table_style`, `create_chart` |
 | **Data Validation** | `add_data_validation`, `list_data_validations`, `clear_data_validations` |
 
-### Excel Live-App Tools (18)
+### Excel Live-App Tools (19)
 | Category | Tools |
 | --- | --- |
 | **Lifecycle** | `excel_live_list_workbooks`, `excel_live_create`, `excel_live_open`, `excel_live_save`, `excel_live_close` |
-| **Worksheets** | `excel_live_list_worksheets`, `excel_live_add_worksheet`, `excel_live_rename_worksheet`, `excel_live_activate_worksheet` |
+| **Worksheets** | `excel_live_list_worksheets`, `excel_live_add_worksheet`, `excel_live_rename_worksheet`, `excel_live_activate_worksheet`, `excel_live_reorder_sheets` |
 | **Read & Write** | `excel_live_read_range`, `excel_live_write_cell`, `excel_live_write_range`, `excel_live_batch_read_ranges`, `excel_live_batch_write_cells` |
 | **Views & Inspection** | `excel_live_circle_invalid`, `excel_live_custom_views`, `excel_live_update_table_style`, `excel_view_capabilities` |
 

@@ -448,7 +448,7 @@ async def test_batch_format_outline_groups_hidden_merges_image_cloning_and_trail
     ws_new["A8"] = "Year Index Helper"
     ws_new.merge_cells("A1:E1")  # Prior overlapping merge to test overlap-safe re-merge
 
-    ws_space = wb.create_sheet("Satell Unit Forecast (S-Curve) ")
+    ws_space = wb.create_sheet("Unit Forecast (S-Curve) ")
     ws_space["A1"] = "Trailing Space Tab"
     wb.save(str(src))
 
@@ -483,7 +483,7 @@ async def test_batch_format_outline_groups_hidden_merges_image_cloning_and_trail
                     "show_gridlines": False,
                 },
                 {
-                    "sheet_name": "Satell Unit Forecast (S-Curve) ",
+                    "sheet_name": "Unit Forecast (S-Curve) ",
                     "clone_images_from": {"source_sheet": "Income Statement", "image_indices": [0]},
                     "show_gridlines": False,
                 },
@@ -497,7 +497,7 @@ async def test_batch_format_outline_groups_hidden_merges_image_cloning_and_trail
         assert dep_sum["columns_visibility_updated"] == 1
         assert dep_sum["outline_groups_applied"] == 2
         assert dep_sum["images_cloned"] == 1
-        assert fmt_res["sheets"][1]["sheet_name"] == "Satell Unit Forecast (S-Curve) "
+        assert fmt_res["sheets"][1]["sheet_name"] == "Unit Forecast (S-Curve) "
         assert fmt_res["sheets"][1]["images_cloned"] == 1
 
         save_res = await excel.save_workbook(workbook_id=wid, file_path=str(out))
@@ -526,9 +526,9 @@ async def test_batch_format_outline_groups_hidden_merges_image_cloning_and_trail
     assert ws_d.sheet_properties.outlinePr.summaryRight is True
     assert ws_d.views.sheetView[0].showGridLines is False
     assert len(ws_d._images) == 1
-    assert ws_d._images[0].anchor._from.col == 1 and ws_d._images[0].anchor._from.row == 0
-    assert len(wb_check["Satell Unit Forecast (S-Curve) "]._images) == 1
-    assert wb_check["Satell Unit Forecast (S-Curve) "].views.sheetView[0].showGridLines is False
+    assert ws_d._images[0].anchor.pos.x > 0 and ws_d._images[0].anchor.ext.cx > 0
+    assert len(wb_check["Unit Forecast (S-Curve) "]._images) == 1
+    assert wb_check["Unit Forecast (S-Curve) "].views.sheetView[0].showGridLines is False
 
 
 @pytest.mark.asyncio
@@ -673,5 +673,247 @@ async def test_complete_excel_formatting_suite_and_native_style_discovery(tmp_pa
     assert ws_n.page_setup.fitToWidth == 1
     assert ws_n.print_title_rows == "$1:$2"
     assert sum(len(cf.rules) for cf in ws_n.conditional_formatting) == 4
+
+
+@pytest.mark.asyncio
+async def test_edge_cases_absolute_anchor_dedup_whitespace_and_alignment_warnings(tmp_path):
+    """Verify (1) AbsoluteAnchor fixed-size floating image cloning + deduplication + replace_images, (2) workbook-wide & case-insensitive trailing-space sheet lookups, and (3) alignment string shorthand, horizontal_alignment alias, and unknown-key warnings."""
+    import base64
+    import io
+    from openpyxl import Workbook, load_workbook
+    from openpyxl.drawing.image import Image as OpenpyxlImage
+    from openpyxl.drawing.spreadsheet_drawing import AbsoluteAnchor, AnchorMarker, OneCellAnchor, TwoCellAnchor
+
+    png_bytes = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+    )
+
+    src = tmp_path / "edge_src.xlsx"
+    wb = Workbook()
+    ws_is = wb.active
+    ws_is.title = "Income Statement"
+    ws_is.column_dimensions["D"].width = 43.0
+    ws_is.row_dimensions[1].height = 19.0
+    img = OpenpyxlImage(io.BytesIO(png_bytes))
+    img.width = 404
+    img.height = 65
+    # TwoCellAnchor spanning inside wide Column D (rendered ~153x31 px)
+    img.anchor = TwoCellAnchor(
+        _from=AnchorMarker(col=3, colOff=228600, row=0, rowOff=50800),
+        to=AnchorMarker(col=3, colOff=1685701, row=1, rowOff=104352),
+    )
+    ws_is.add_image(img)
+
+    ws_dep = wb.create_sheet("Depreciation")
+    ws_dep["A1"] = "Header"
+    ws_dep["A2"] = "Subheader"
+    ws_dep["A3"] = "Note"
+    ws_dep.column_dimensions["D"].width = 8.43  # Narrow column on target tab
+
+    ws_trailing = wb.create_sheet("Unit Forecast (S-Curve) ")
+    ws_trailing["A1"] = "Trailing Space"
+    wb.save(str(src))
+
+    excel = ExcelController(applescript=None)
+    opened = await excel.open_workbook(str(src))
+    wid = opened["workbook_id"]
+    out = tmp_path / "edge_out.xlsx"
+    try:
+        # 1. Workbook-wide op (no sheet_name) succeeds even with trailing-space tab
+        wb_wide = await excel.batch_format_workbook(
+            workbook_id=wid,
+            operations=[{"show_gridlines": False}],
+        )
+        assert wb_wide["status"] == "success"
+        assert wb_wide["sheets_formatted"] == 3
+
+        # 2. Clone image (AbsoluteAnchor default) + alignment shorthand + horizontal_alignment + unknown key warning
+        r1 = await excel.batch_format_workbook(
+            workbook_id=wid,
+            operations=[
+                {
+                    "sheet_name": "Depreciation",
+                    "clone_images_from": {"source_sheet": "Income Statement", "image_indices": [0]},
+                    "styles": [
+                        {"range": "A1", "formatting": {"alignment": "center"}},
+                        {"range": "A2", "formatting": {"horizontal_alignment": "right", "vertical_alignment": "middle"}},
+                        {"range": "A3", "formatting": {"bogus_style_key": True, "bold": True}},
+                    ],
+                },
+                # Trimmed & case-insensitive lookup for trailing-space tab
+                {
+                    "sheet_name": "unit forecast (s-curve)",
+                    "styles": [{"range": "A1", "formatting": {"alignment": "center"}}],
+                },
+            ],
+        )
+        assert r1["status"] == "success"
+        assert r1["sheets"][0]["images_cloned"] == 1
+        assert any("bogus_style_key" in w for w in r1.get("warnings", []))
+
+        # 3. Calling clone_images_from a SECOND time auto-deduplicates (zero stacking!)
+        r2 = await excel.batch_format_workbook(
+            workbook_id=wid,
+            operations=[
+                {
+                    "sheet_name": "Depreciation",
+                    "clone_images_from": {"source_sheet": "Income Statement", "image_indices": [0]},
+                }
+            ],
+        )
+        assert r2["status"] == "success"
+        assert r2["sheets"][0].get("images_cloned", 0) == 0
+        assert r2["sheets"][0]["images_skipped_duplicates"] == 1
+
+        # 4. replace_images=True + custom anchor="B1" produces OneCellAnchor with exact aspect-preserving width_px
+        r3 = await excel.batch_format_workbook(
+            workbook_id=wid,
+            operations=[
+                {
+                    "sheet_name": "Unit Forecast (S-Curve) ",
+                    "clone_images_from": {
+                        "source_sheet": "Income Statement",
+                        "image_indices": [0],
+                        "anchor": "B1",
+                        "width_px": 200,
+                        "replace_images": True,
+                    },
+                }
+            ],
+        )
+        assert r3["status"] == "success"
+        assert r3["sheets"][0]["images_cloned"] == 1
+
+        await excel.save_workbook(workbook_id=wid, file_path=str(out))
+    finally:
+        await excel.close_workbook(wid)
+
+    wb_re = load_workbook(str(out))
+    ws_d = wb_re["Depreciation"]
+    assert len(ws_d._images) == 1
+    assert isinstance(ws_d._images[0].anchor, AbsoluteAnchor)
+    # Preserved exact source rendered EMU dimensions (1685701 - 228600 = 1457101) despite narrow Col D!
+    assert ws_d._images[0].anchor.ext.cx == 1457101
+    assert ws_d._images[0].anchor.ext.cy == 294852
+    assert ws_d["A1"].alignment.horizontal == "center"
+    assert ws_d["A2"].alignment.horizontal == "right"
+    assert ws_d["A2"].alignment.vertical == "center"
+    assert ws_d["A3"].font.bold is True
+
+    ws_t = wb_re["Unit Forecast (S-Curve) "]
+    assert ws_t.views.sheetView[0].showGridLines is False
+    assert ws_t["A1"].alignment.horizontal == "center"
+    assert len(ws_t._images) == 1
+    assert isinstance(ws_t._images[0].anchor, OneCellAnchor)
+    assert ws_t._images[0].anchor._from.col == 1 and ws_t._images[0].anchor._from.row == 0
+
+
+@pytest.mark.asyncio
+async def test_batch_format_workbook_sheet_order_and_active_tab_sync(tmp_path):
+    """Workbook-level sheet_order + active_sheet reorders losslessly, syncs activeTab, and clears multi-tab selection."""
+    from openpyxl import Workbook, load_workbook
+
+    src = tmp_path / "reorder_src.xlsx"
+    out = tmp_path / "reorder_out.xlsx"
+
+    wb_in = Workbook()
+    ws0 = wb_in.active
+    ws0.title = "Income Statement"
+    ws0["A1"] = "Revenue"
+    ws0["B1"] = "=Assumptions!B1*2"
+
+    ws1 = wb_in.create_sheet("Assumptions")
+    ws1["A1"] = "Base"
+    ws1["B1"] = 100
+
+    ws2 = wb_in.create_sheet("Unit Forecast (S-Curve) ")
+    ws2["A1"] = "Trailing Space"
+
+    ws3 = wb_in.create_sheet("Executive DCF Scorecard")
+    ws3["A1"] = "NPV"
+    ws3["B1"] = "='Income Statement'!B1"
+
+    ws4 = wb_in.create_sheet("Notes")
+    ws4["A1"] = "Appendix"
+
+    # Simulate stale multi-tab selection before reorder
+    for ws in wb_in.worksheets:
+        ws.views.sheetView[0].tabSelected = True
+    wb_in.active = 2
+    wb_in.save(str(src))
+
+    excel = ExcelController()
+    opened = await excel.open_workbook(str(src))
+    wid = opened["workbook_id"]
+    try:
+        # 1. Atomic partial-list reorder + active_sheet + per-sheet tab_color in one call
+        res = await excel.batch_format_workbook(
+            workbook_id=wid,
+            operations=[
+                {
+                    "sheet_order": [
+                        "Assumptions",
+                        "Executive DCF Scorecard",
+                        "Unit Forecast (S-Curve)",  # trimmed lookup resolves trailing-space tab
+                        "Assumptions",  # duplicate safely ignored
+                    ],
+                    "active_sheet": "Executive DCF Scorecard",
+                },
+                {
+                    "sheet_name": "Assumptions",
+                    "tab_color": "#1F4E78",
+                },
+                {
+                    "sheet_name": "Executive DCF Scorecard",
+                    "tab_color": "#548235",
+                },
+            ],
+        )
+        assert res["status"] == "success"
+        expected_order = [
+            "Assumptions",
+            "Executive DCF Scorecard",
+            "Unit Forecast (S-Curve) ",
+            "Income Statement",
+            "Notes",
+        ]
+        assert res["sheet_order"] == expected_order
+        assert res["active_sheet"] == "Executive DCF Scorecard"
+
+        # list_worksheets reflects synced handle metadata immediately
+        listed = await excel.list_worksheets(wid)
+        assert listed == expected_order
+
+        # Missing sheet name raises clear ValueError listing available sheets
+        with pytest.raises(ValueError, match="not found"):
+            await excel.batch_format_workbook(
+                workbook_id=wid,
+                operations=[{"sheet_order": ["Nonexistent Tab"]}],
+            )
+
+        # Reordering without active_sheet defaults cleanly to index 0
+        res2 = await excel.batch_format_workbook(
+            workbook_id=wid,
+            operations=[{"sheet_order": ["Assumptions", "Executive DCF Scorecard"]}],
+        )
+        assert res2["active_sheet"] == "Assumptions"
+
+        await excel.save_workbook(workbook_id=wid, file_path=str(out))
+    finally:
+        await excel.close_workbook(wid)
+
+    wb_re = load_workbook(str(out))
+    assert wb_re.sheetnames == expected_order
+    assert wb_re.active.title == "Assumptions"
+    assert wb_re.views[0].activeTab == 0
+    selected_flags = [ws.views.sheetView[0].tabSelected for ws in wb_re.worksheets]
+    assert selected_flags == [True, False, False, False, False]
+    assert wb_re["Assumptions"].sheet_properties.tabColor.rgb.endswith("1F4E78")
+    assert wb_re["Executive DCF Scorecard"].sheet_properties.tabColor.rgb.endswith("548235")
+    # Formulas preserved losslessly
+    assert wb_re["Income Statement"]["B1"].value == "=Assumptions!B1*2"
+    assert wb_re["Executive DCF Scorecard"]["B1"].value == "='Income Statement'!B1"
+
+
 
 

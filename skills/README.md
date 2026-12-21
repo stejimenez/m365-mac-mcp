@@ -4,7 +4,7 @@
 > These Finance Skills are actively evolving as we test new workflows on local Apple Silicon and cloud Frontier models and refine accounting/modeling edge cases. Feedback, real-world test cases, and suggestions are welcome (`development@sterlingjimenez.com`).
 
 **Author:** Sterling Jimenez, Ph.D. (development@sterlingjimenez.com)  
-**Finance Skills Suite Version:** `v3.2.0` *(each skill carries an independent project-anchored version `<ProjectVer><Letter>`, e.g., `2.3.1A` -> `2.3.1B`, visible in Bionic's Skills UI via `[v2.3.1A]` in `description:`)*
+**Finance Skills Suite Version:** `v3.3.0` *(each skill carries an independent project-anchored version `<ProjectVer><Letter>`, e.g., `2.3.1A` -> `2.3.1B`, visible in Bionic's Skills UI via `[v2.3.1A]` in `description:`)*
 
 This folder contains **9 ready-to-use**, pure-Markdown (**2.5–4.0 KB** each) **Finance Skills (`SKILL.md`)** supporting **natural-language prompts in English, French, and Spanish (EN / FR / ES)** so **non-technical finance professionals** can run institutional Excel, Word, and PowerPoint workflows—powered by **`m365-mac-mcp`**.
 
@@ -18,8 +18,8 @@ Before using these skills, make sure **`m365-mac-mcp`** is installed and connect
 
 Recommended MCP environment variables *(all optional — if omitted or left blank in Bionic, the server automatically applies its safe defaults: `full`, `auto`, `literals_only`; legacy `OFFICE_MCP_*` names remain supported)*:
 - `M365_MCP_PROFILE`:
-  - **`EXCEL,COMPACT`** *(25 tools, ~2.7K schema tokens — recommended)* or **`EXCEL`** *(50 tools, ~5.1K)* — covers **all 8 Excel skills** (`financial-statement-extractor`, `historical-3stmt-rebuilder`, `wall-street-formatter`, `model-auditor`, `live-what-if-runner`, `three-statement-projector`, `capex-project-analyzer`, `dcf-investment-template-builder`), including `create_chart`, `delete_worksheet`, and `excel_live_list_workbooks`.
-  - **`FULL`** *(83 tools, ~7.8K schema tokens)* or **`EXCEL,WORD`** *(75 tools)* / secondary **`WORD,POWERPOINT`** *(34 tools, ~2.8K)* — required for **`boardroom-brief-generator`** (Excel → Word/PDF/PowerPoint).
+  - **`EXCEL,COMPACT`** *(26 tools, ~2.8K schema tokens, recommended)* or **`EXCEL`** *(51 tools, ~5.2K)*: covers **all 8 Excel skills** (`financial-statement-extractor`, `historical-3stmt-rebuilder`, `wall-street-formatter`, `model-auditor`, `live-what-if-runner`, `three-statement-projector`, `capex-project-analyzer`, `dcf-investment-template-builder`), including `create_chart`, `delete_worksheet`, `excel_live_reorder_sheets`, and `excel_live_list_workbooks`.
+  - **`FULL`** *(84 tools, ~7.9K schema tokens)* or **`EXCEL,WORD`** *(76 tools)* / secondary **`WORD,POWERPOINT`** *(34 tools, ~2.8K)*: required for **`boardroom-brief-generator`** (Excel -> Word/PDF/PowerPoint).
 - `M365_MCP_LIVE_SYNC=AUTO` — automatically reloads your open Excel window and restores your exact sheet, zoom, and selection after `save_workbook` (and refuses to overwrite if you have unsaved edits).
 - `M365_MCP_FORMULA_GUARD=LITERALS_ONLY` *(default)* — blocks any accidental overwrite of an existing formula with a hardcoded number or blank (`STRICT` blocks even Formula → Formula edits on finalized models).
 - `M365_MCP_BACKGROUND_MODE=no_focus` *(default)* — keeps live Office operations in the background (`open -g -j`, minimizes newly opened MCP windows, and restores your active Excel workbook / Word document) so stray keystrokes never hit an MCP-managed file while you multitask (`strict` hides MCP windows completely; `off` restores legacy foreground focus).
@@ -38,7 +38,7 @@ Recommended MCP environment variables *(all optional — if omitted or left blan
 5. Toggle your `m365-mac-mcp` MCP connection **OFF → ON** if you changed any environment variables.
 
 ### Option B: Google Antigravity (`python3 antigravity/install.py` + `/sjr-agwsofficeinit`)
-1. Run `python3 antigravity/install.py` once from the repository root to install **`Sjr Excel 365 Mac MCP (v3.2.0)`**, **`Sjr Word and PPT 365 MCP (v3.2.0)`**, and the global **`/sjr-agwsofficeinit`** skill (see [`../antigravity/README.md`](../antigravity/README.md)).
+1. Run `python3 antigravity/install.py` once from the repository root to install **`Sjr Excel 365 Mac MCP (v3.3.0)`**, **`Sjr Word and PPT 365 MCP (v3.3.0)`**, and the global **`/sjr-agwsofficeinit`** skill (see [`../antigravity/README.md`](../antigravity/README.md)).
 2. Open your target project folder in Antigravity, run **`/sjr-agwsofficeinit`**, and answer **Yes** when asked to enable the 9 Finance Playbooks. The generated hidden `.agents/rules/work-agent.md` loads each matching playbook dynamically via `check_office_status(working_dir="<WORKSPACE>", skill_name="<name>")` as the single source of truth (zero duplicate skill copies and zero Finance skill noise in non-finance coding workspaces).
 
 ### Option C: Claude Desktop / Cline (VS Code)

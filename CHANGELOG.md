@@ -9,6 +9,27 @@ This project follows [Semantic Versioning (`MAJOR.MINOR.PATCH`)](https://semver.
 
 ---
 
+## [v3.3.0] - 2026-12-21
+
+### Added
+- **Lossless File-Level Worksheet Reordering (`batch_format_workbook`, `src/controllers/excel/formatter.py`):**
+  - Accepts workbook-level `{"sheet_order": [...], "active_sheet": "..."}` operations (no `sheet_name` required), runnable standalone or combined atomically with `tab_color` and other per-sheet formatting in a single call.
+  - Supports partial lists (places listed tabs first in exact sequence and appends unlisted tabs in original relative order), automatic deduplication, and exact-first -> `.strip()` -> `.strip().lower()` matching for trailing-space tab names.
+  - Syncs `wb.active` and `wb.views[0].activeTab` (defaulting to index `0` when `active_sheet` is omitted), resets `ws.views.sheetView[0].tabSelected = (idx == target_idx)` on every worksheet to prevent Excel multi-tab grouping, and immediately syncs cached workbook handle metadata.
+- **Live Open-Workbook Tab Reordering (`excel_live_reorder_sheets`, `src/integrations/applescript/excel_core.py`, `src/m365_mac_mcp_server.py`):**
+  - Registered `@_tool(app="excel")` `excel_live_reorder_sheets(sheet_order, active_sheet=None, workbook_name=None)` (active on `EXCEL,COMPACT`, `EXCEL`, and `FULL`).
+  - Resolves live tab names exact-first -> `.strip()` -> `.strip().lower()`, validates missing tabs before invoking `osascript`, and reorders tabs in one batched AppleScript call (`move worksheet ... to before worksheet 1` / `to after worksheet ...`, skipping already-positioned tabs, optional `activate object worksheet ...`, and restoring `screen updating` / `display alerts` on error).
+
+### Fixed & Hardened
+- **Aspect-Ratio-Safe Floating Image Cloning & Idempotency (`clone_images_from`, `formatter.py`):**
+  - Defaults to `AbsoluteAnchor` (`anchor_mode="absolute"`), computing exact rendered `(x, y)` and `(cx, cy)` EMU geometry from source column widths and row heights so destination column widths never stretch or compress cloned logos.
+  - Adds SHA-256 deduplication (`deduplicate=True` default, reporting `images_skipped_duplicates`), `replace_images: true`, optional `anchor_mode="one_cell"`/`"two_cell"`, optional `anchor="B1"` placement, and aspect-preserving `width_px` / `height_px` overrides.
+- **Exact-First Whitespace Tab Resolution (`excel_controller.py`, `formatter.py`, `reader.py`):** Matches exact unmodified sheet names in `wb.sheetnames` before `.strip()` and `.strip().lower()` fallbacks across direct lookups, embedded `'Sheet!A1:B2'` prefixes, and workbook-wide operations (such as `{"show_gridlines": false}`).
+- **Alignment Shorthand & Unrecognized-Key Warnings (`formatter.py`):** Accepts `"alignment": "center"` string shorthand plus `"horizontal_alignment"` / `"h_align"` and `"vertical_alignment"` / `"v_align"` aliases, and emits deduplicated warnings for unrecognized cell-formatting keys instead of ignoring them silently.
+- **Expanded Automated Test Suite:** Grew test coverage to **95 passing tests** across all 5 suites (`test_basic.py`, `test_excel.py`, `test_frontier_mode.py`, `test_antigravity_suite.py`, `test_word_excel_rw.py`) and synced Antigravity plugins and Settings Apps to `v3.3.0`.
+
+---
+
 ## [v3.2.0] - 2026-12-21
 
 ### Added

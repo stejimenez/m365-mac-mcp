@@ -544,14 +544,19 @@ class ExcelReaderMixin:
                 target_sheets = list(wb.worksheets)
                 missing_sheets: List[str] = []
                 if sheet_names:
-                    requested = [str(s).strip() for s in sheet_names if str(s).strip()]
+                    requested = [str(s) for s in sheet_names if str(s).strip()]
                     if requested:
                         exact_map = {ws.title: ws for ws in wb.worksheets}
+                        trimmed_map = {ws.title.strip(): ws for ws in wb.worksheets}
                         lower_map = {ws.title.strip().lower(): ws for ws in wb.worksheets}
                         matched = []
                         seen_titles: set[str] = set()
                         for req in requested:
-                            ws_hit = exact_map.get(req) or lower_map.get(req.lower())
+                            ws_hit = (
+                                exact_map.get(req)
+                                or trimmed_map.get(req.strip())
+                                or lower_map.get(req.strip().lower())
+                            )
                             if ws_hit is None:
                                 missing_sheets.append(req)
                             elif ws_hit.title not in seen_titles:

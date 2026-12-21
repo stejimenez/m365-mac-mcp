@@ -118,12 +118,18 @@ class ExcelController(
         wb = entry["workbook_object"]
         if not sheet_name:
             return wb.active
+        # 1. Exact unmodified match first (preserves native leading/trailing spaces)
         if sheet_name in wb.sheetnames:
             return wb[sheet_name]
-        # Fallback for worksheets whose native tab name has leading/trailing spaces
+        # 2. Whitespace-trimmed exact match
         trimmed = str(sheet_name).strip()
         for existing in wb.sheetnames:
             if existing.strip() == trimmed:
+                return wb[existing]
+        # 3. Case-insensitive trimmed match
+        low = trimmed.lower()
+        for existing in wb.sheetnames:
+            if existing.strip().lower() == low:
                 return wb[existing]
         raise ValueError(
             f"Worksheet '{sheet_name}' not found. Available sheets: {wb.sheetnames}"

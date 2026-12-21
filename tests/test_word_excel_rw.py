@@ -584,6 +584,75 @@ async def test_excel_live_batch_write_cells_basic_live_styling(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_excel_live_reorder_sheets_applescript_and_partial_list(monkeypatch):
+    """excel_live_reorder_sheets resolves exact/trimmed/trailing-space names and emits verified move worksheet AppleScript."""
+    live_sheets = [
+        "Income Statement",
+        "Balance Sheet",
+        "Assumptions",
+        "Unit Forecast (S-Curve) ",
+        "Notes",
+    ]
+    captured = []
+
+    async def fake_list_sheets(workbook_name=None):
+        return {
+            "status": "success",
+            "workbook_name": workbook_name or "Model.xlsx",
+            "active_sheet": "Income Statement",
+            "worksheets": list(live_sheets),
+            "method": "applescript",
+        }
+
+    async def fake_execute(script: str, args=None, timeout=None) -> str:
+        captured.append({"script": script, "args": list(args or [])})
+        us, rs = "\x1f", "\x1e"
+        ordered = [s for s in args[1].split(us) if s]
+        remaining = [s for s in live_sheets if s not in ordered]
+        final_order = ordered + remaining
+        active_out = args[2] if args[2] else "Income Statement"
+        return f"Model.xlsx{rs}{active_out}{rs}{len(ordered)}{rs}{us.join(final_order)}"
+
+    monkeypatch.setattr(server.applescript, "list_live_excel_worksheets", fake_list_sheets)
+    monkeypatch.setattr(server.applescript, "execute_applescript", fake_execute)
+
+    res = await server.excel_live_reorder_sheets(
+        sheet_order=[
+            "Assumptions",
+            "Unit Forecast (S-Curve)",  # trimmed match resolves trailing-space tab
+            "assumptions",  # duplicate after case-insensitive resolution ignored
+        ],
+        active_sheet="Assumptions",
+        workbook_name="Model.xlsx",
+    )
+    _assert_strict_json(res)
+    assert res["status"] == "success"
+    assert res["workbook_name"] == "Model.xlsx"
+    assert res["active_sheet"] == "Assumptions"
+    assert res["requested_order"] == ["Assumptions", "Unit Forecast (S-Curve) "]
+    assert res["sheet_order"] == [
+        "Assumptions",
+        "Unit Forecast (S-Curve) ",
+        "Income Statement",
+        "Balance Sheet",
+        "Notes",
+    ]
+    assert len(captured) == 1
+    assert captured[0]["args"][1] == "Assumptions\x1fUnit Forecast (S-Curve) "
+    assert captured[0]["args"][2] == "Assumptions"
+    assert "move worksheet firstName of wb to before worksheet 1 of wb" in captured[0]["script"]
+    assert "move worksheet currName of wb to after worksheet prevName of wb" in captured[0]["script"]
+    assert "activate object worksheet activeTarget of wb" in captured[0]["script"]
+
+    # Missing sheet fails cleanly before invoking osascript
+    err = await server.excel_live_reorder_sheets(sheet_order=["Does Not Exist"])
+    assert err["status"] == "error"
+    assert "Does Not Exist" in err["error"]
+    assert len(captured) == 1
+
+
+
+@pytest.mark.asyncio
 async def test_excel_formatting_column_widths_borders_and_no_external_links(tmp_path: Path):
     """Verify explicit column widths, fills, fonts, per-side borders, number formats, freeze panes, and zero external links."""
     import zipfile
@@ -940,7 +1009,7 @@ async def test_mcp_server_compact_profile_reduces_tools():
     assert {"create_presentation", "batch_add_slides", "save_presentation"} <= names
     assert "add_slide" not in names
 
-    # Verify composable app profiles: excel,compact (25), word,powerpoint (33), invalid fallback, and legacy shim + OFFICE_MCP_PROFILE fallback
+    # Verify composable app profiles: excel,compact (26), word,powerpoint (33), invalid fallback, and legacy shim + OFFICE_MCP_PROFILE fallback
     for prof, must_have, must_not_have in (
         (
             "excel,compact",
@@ -948,6 +1017,7 @@ async def test_mcp_server_compact_profile_reduces_tools():
                 "inspect_workbook",
                 "audit_workbook_formulas",
                 "excel_live_batch_write_cells",
+                "excel_live_reorder_sheets",
                 "create_chart",
                 "delete_worksheet",
                 "excel_live_list_workbooks",
@@ -1006,7 +1076,7 @@ async def test_mcp_server_compact_profile_reduces_tools():
     assert p_leg.returncode == 0, err_leg.decode("utf-8", errors="replace")
     parsed_leg = json.loads(out_leg.decode("utf-8"))
     assert parsed_leg["profile"] == "excel,compact"
-    assert parsed_leg["count"] == 25
+    assert parsed_leg["count"] == 26
     err_leg_text = err_leg.decode("utf-8", errors="replace")
     assert "deprecated" in err_leg_text.lower()
 

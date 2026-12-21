@@ -303,29 +303,29 @@
 
   const PROTOCOL_VERSION = "2026-01-26";
   const RAW_VERSION = "{{VERSION}}";
-  const APP_VERSION = RAW_VERSION.indexOf("VERSION") === -1 ? RAW_VERSION : "3.2.0";
+  const APP_VERSION = RAW_VERSION.indexOf("VERSION") === -1 ? RAW_VERSION : "3.3.0";
   const CUSTOM_SENTINEL = "__custom__";
 
   const TOOL_COUNTS = {
-    "EXCEL,COMPACT|frontier|true": 31,
+    "EXCEL,COMPACT|frontier|true": 32,
     "EXCEL,COMPACT|frontier|false": 23,
-    "EXCEL,COMPACT|standard|true": 25,
+    "EXCEL,COMPACT|standard|true": 26,
     "EXCEL,COMPACT|standard|false": 17,
-    "EXCEL|frontier|true": 56,
+    "EXCEL|frontier|true": 57,
     "EXCEL|frontier|false": 39,
-    "EXCEL|standard|true": 50,
+    "EXCEL|standard|true": 51,
     "EXCEL|standard|false": 33,
-    "COMPACT|frontier|true": 47,
+    "COMPACT|frontier|true": 48,
     "COMPACT|frontier|false": 31,
-    "COMPACT|standard|true": 41,
+    "COMPACT|standard|true": 42,
     "COMPACT|standard|false": 25,
-    "EXCEL,WORD|frontier|true": 81,
+    "EXCEL,WORD|frontier|true": 82,
     "EXCEL,WORD|frontier|false": 56,
-    "EXCEL,WORD|standard|true": 75,
+    "EXCEL,WORD|standard|true": 76,
     "EXCEL,WORD|standard|false": 50,
-    "FULL|frontier|true": 89,
+    "FULL|frontier|true": 90,
     "FULL|frontier|false": 64,
-    "FULL|standard|true": 83,
+    "FULL|standard|true": 84,
     "FULL|standard|false": 58
   };
 
@@ -430,11 +430,11 @@
       ["standard", "standard (Local / Bionic Parity)"]
     ],
     profile: [
-      ["EXCEL,COMPACT", "EXCEL,COMPACT (Recommended: 25 Core / 31 Frontier)"],
-      ["EXCEL", "EXCEL (Full Excel: 50 Standard / 56 Frontier)"],
-      ["COMPACT", "COMPACT (Core Excel + Word + PPT: 41 / 46)"],
-      ["EXCEL,WORD", "EXCEL,WORD (Excel + Full Word: 75 / 80)"],
-      ["FULL", "FULL (All Excel, Word & PPT: 83 / 89)"]
+      ["EXCEL,COMPACT", "EXCEL,COMPACT (Recommended: 26 Core / 32 Frontier)"],
+      ["EXCEL", "EXCEL (Full Excel: 51 Standard / 57 Frontier)"],
+      ["COMPACT", "COMPACT (Core Excel + Word + PPT: 42 / 48)"],
+      ["EXCEL,WORD", "EXCEL,WORD (Excel + Full Word: 76 / 82)"],
+      ["FULL", "FULL (All Excel, Word & PPT: 84 / 90)"]
     ],
     reqTimeout: [
       ["30", "30 seconds"],

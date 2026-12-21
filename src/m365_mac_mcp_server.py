@@ -1547,7 +1547,7 @@ async def batch_format_workbook(
     workbook_id: Optional[str] = None,
     operations: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
-    """Batch-format worksheets in one call. workbook_id auto-resolves if 1 workbook is active. Supports fonts, fills, borders (per-side + box_border), alignment (left/center/right/top/bottom/wrap_text/shrink_to_fit/indent/text_rotation), clear_formatting, number_formats, column_widths, row_heights, freeze_panes, show_gridlines, tab_color, auto_filter, zoom, page_setup (print_title_rows/fit_to_width/print_area), conditional_formatting (cell_is/contains_text/formula/color_scale/data_bar), merge_cells/unmerge_cells, hidden_rows/hidden_columns, row_groups/column_groups (outline 1-2-3 buttons), copy_style_from (clone native range styles), and clone_images_from (clone logos across tabs). For range rules, ALWAYS include explicit 'sheet_name'."""
+    """Batch-format worksheets in one call. workbook_id auto-resolves if 1 workbook is active. Supports workbook-level sheet_order & active_sheet (lossless tab reorder + activeTab/tabSelected sync, no sheet_name required), fonts, fills, borders (per-side + box_border), alignment (horizontal/horizontal_alignment/'alignment':'center', vertical/vertical_alignment, wrap_text, shrink_to_fit, indent, text_rotation), clear_formatting, number_formats, column_widths, row_heights, freeze_panes, show_gridlines, tab_color, auto_filter, zoom, page_setup (print_title_rows/fit_to_width/print_area), conditional_formatting (cell_is/contains_text/formula/color_scale/data_bar), merge_cells/unmerge_cells, hidden_rows/hidden_columns, row_groups/column_groups (outline 1-2-3 buttons), copy_style_from (clone native range styles), and clone_images_from (fixed-size floating AbsoluteAnchor by default with auto-deduplication, replace_images, anchor_mode, anchor, width_px/height_px). For range rules, ALWAYS include explicit 'sheet_name'."""
     try:
         return await excel.batch_format_workbook(
             workbook_id=workbook_id, operations=operations
@@ -1867,6 +1867,23 @@ async def excel_live_activate_worksheet(
         )
     except Exception as exc:
         return _error_response("excel_live_activate_worksheet", exc)
+
+
+@_tool(app="excel")
+async def excel_live_reorder_sheets(
+    sheet_order: List[str],
+    active_sheet: Optional[str] = None,
+    workbook_name: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Reorder worksheets in a live open Excel workbook in one call (partial list places listed sheets first and keeps unlisted sheets in relative order; optional active_sheet activates that tab)."""
+    try:
+        return await applescript.reorder_live_excel_worksheets(
+            sheet_order=sheet_order,
+            active_sheet=active_sheet,
+            workbook_name=workbook_name,
+        )
+    except Exception as exc:
+        return _error_response("excel_live_reorder_sheets", exc)
 
 
 def _attach_dirty_in_memory_excel_warning(result: Dict[str, Any]) -> Dict[str, Any]:
@@ -2397,7 +2414,7 @@ async def check_office_status(
             profile_info["restrict_write_to_project_dir"] = True
         payload: Dict[str, Any] = {
             "status": "running",
-            "server_version": "3.2.0",
+            "server_version": "3.3.0",
             "word_available": versions["word"]["installed"],
             "excel_available": versions["excel"]["installed"],
             "powerpoint_available": versions["powerpoint"]["installed"],

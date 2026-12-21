@@ -768,6 +768,219 @@ class AppleScriptExcelCoreMixin:
             "method": "applescript",
         }
 
+    async def reorder_live_excel_worksheets(
+        self,
+        sheet_order: List[str],
+        active_sheet: Optional[str] = None,
+        workbook_name: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Reorder worksheets in a live open Excel workbook in one batched AppleScript call."""
+        if not isinstance(sheet_order, list) or not sheet_order:
+            raise ValueError("sheet_order must be a non-empty list of worksheet names")
+
+        live_info = await self.list_live_excel_worksheets(workbook_name=workbook_name)
+        target_wb = live_info.get("workbook_name") or workbook_name or ""
+        existing_sheets: List[str] = list(live_info.get("worksheets") or [])
+        if not existing_sheets:
+            raise ValueError(
+                f"No worksheets found in live workbook '{target_wb or 'active workbook'}'"
+            )
+
+        def _resolve_live_name(raw_name: Any) -> str:
+            if not isinstance(raw_name, str) or not raw_name.strip():
+                raise ValueError(
+                    f"Worksheet name must be a non-empty string. Available live sheets: {existing_sheets}"
+                )
+            if raw_name in existing_sheets:
+                return raw_name
+            trimmed = raw_name.strip()
+            for existing in existing_sheets:
+                if existing.strip() == trimmed:
+                    return existing
+            low = trimmed.lower()
+            for existing in existing_sheets:
+                if existing.strip().lower() == low:
+                    return existing
+            raise ValueError(
+                f"Worksheet '{raw_name}' not found in live workbook '{target_wb}'. "
+                f"Available live sheets: {existing_sheets}"
+            )
+
+        resolved_order: List[str] = []
+        seen = set()
+        for raw_name in sheet_order:
+            resolved = _resolve_live_name(raw_name)
+            if resolved not in seen:
+                resolved_order.append(resolved)
+                seen.add(resolved)
+
+        resolved_active = _resolve_live_name(active_sheet) if active_sheet is not None else ""
+        bg_mode = get_background_mode()
+        order_payload = _US.join(resolved_order)
+
+        script = """
+        on run argv
+            set wbTarget to item 1 of argv
+            set orderPayload to item 2 of argv
+            set activeTarget to item 3 of argv
+            set bgMode to item 4 of argv
+            set us to character id 31
+            set rs to character id 30
+            set prevDelims to AppleScript's text item delimiters
+            set AppleScript's text item delimiters to us
+            set orderList to text items of orderPayload
+            set AppleScript's text item delimiters to prevDelims
+
+            set prevFrontApp to ""
+            set wasFrontmost to false
+            if bgMode is not "off" then
+                tell application "System Events"
+                    try
+                        set prevFrontApp to (name of first application process whose frontmost is true) as text
+                        if prevFrontApp is "Microsoft Excel" then set wasFrontmost to true
+                    end try
+                end tell
+            end if
+
+            tell application "Microsoft Excel"
+                if (count of workbooks) is 0 then
+                    error "No open Excel workbooks"
+                end if
+                if wbTarget is "" then
+                    set wb to active workbook
+                else
+                    set wb to workbook wbTarget
+                end if
+                set wbNameOut to (name of wb) as text
+                set prevCol to false
+                set prevVis to true
+                set prevScreen to true
+                set prevAlerts to true
+                try
+                    set prevScreen to screen updating
+                end try
+                try
+                    set prevAlerts to display alerts
+                end try
+                try
+                    set wTarget to window 1 of wb
+                    set prevCol to collapsed of wTarget
+                    set prevVis to visible of wTarget
+                end try
+                set movedCount to 0
+                try
+                    try
+                        set display alerts to false
+                    end try
+                    try
+                        set screen updating to false
+                    end try
+
+                    if (count of orderList) > 0 then
+                        set firstName to item 1 of orderList
+                        set currentFirst to (name of worksheet 1 of wb) as text
+                        if currentFirst is not firstName then
+                            move worksheet firstName of wb to before worksheet 1 of wb
+                            set movedCount to movedCount + 1
+                        end if
+                        if (count of orderList) > 1 then
+                            repeat with i from 2 to (count of orderList)
+                                set prevName to item (i - 1) of orderList
+                                set currName to item i of orderList
+                                set currentAtIdx to (name of worksheet i of wb) as text
+                                if currentAtIdx is not currName then
+                                    move worksheet currName of wb to after worksheet prevName of wb
+                                    set movedCount to movedCount + 1
+                                end if
+                            end repeat
+                        end if
+                    end if
+
+                    if activeTarget is not "" then
+                        activate object worksheet activeTarget of wb
+                    end if
+
+                    set finalNames to {}
+                    set shCount to count of worksheets of wb
+                    repeat with j from 1 to shCount
+                        set end of finalNames to (name of worksheet j of wb) as text
+                    end repeat
+                    set activeOut to ""
+                    try
+                        set activeOut to (name of active sheet of wb) as text
+                    on error
+                        try
+                            set activeOut to (name of active sheet) as text
+                        end try
+                    end try
+
+                    if bgMode is not "off" then
+                        try
+                            set wTarget to window 1 of wb
+                            if (not prevVis) or bgMode is "strict" then
+                                set visible of wTarget to false
+                            else if prevCol or (not wasFrontmost) then
+                                set collapsed of wTarget to true
+                            end if
+                        end try
+                    end if
+                    try
+                        set screen updating to prevScreen
+                    end try
+                    try
+                        set display alerts to prevAlerts
+                    end try
+                on error errMsg number errNum
+                    try
+                        set screen updating to prevScreen
+                    end try
+                    try
+                        set display alerts to prevAlerts
+                    end try
+                    error errMsg number errNum
+                end try
+            end tell
+
+            if bgMode is not "off" and (not wasFrontmost) and prevFrontApp is not "" then
+                tell application "System Events"
+                    try
+                        if (name of first application process whose frontmost is true) is "Microsoft Excel" then
+                            set frontmost of process prevFrontApp to true
+                        end if
+                    end try
+                end tell
+            end if
+
+            set prevDelims2 to AppleScript's text item delimiters
+            set AppleScript's text item delimiters to us
+            set joinedFinal to finalNames as text
+            set AppleScript's text item delimiters to prevDelims2
+            return wbNameOut & rs & activeOut & rs & (movedCount as text) & rs & joinedFinal
+        end run
+        """
+        raw = await self.execute_applescript(
+            script,
+            args=[target_wb, order_payload, resolved_active, bg_mode],
+            timeout=30.0,
+        )
+        parts = raw.split(_RS)
+        final_sheets = [s for s in parts[3].split(_US) if s] if len(parts) > 3 else []
+        moved_count = 0
+        if len(parts) > 2:
+            try:
+                moved_count = int(parts[2])
+            except ValueError:
+                moved_count = 0
+        return {
+            "status": "success",
+            "workbook_name": parts[0] if parts else target_wb,
+            "active_sheet": parts[1] if len(parts) > 1 else "",
+            "moved_count": moved_count,
+            "sheet_order": final_sheets,
+            "requested_order": resolved_order,
+            "method": "applescript",
+        }
+
     async def activate_live_excel_worksheet(
         self,
         sheet_name: str,
