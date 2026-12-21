@@ -16,7 +16,7 @@ from typing import Any
 from urllib.parse import unquote, urlparse
 import uuid
 
-VERSION = "3.1.0"
+VERSION = "3.1.1"
 PLUGIN_DIRNAME = "excel-365-mac-mcp-sjr"
 PLUGIN_DISPLAY_NAME = "Sjr Excel 365 Mac MCP"
 SERVER_KEY = "excel"

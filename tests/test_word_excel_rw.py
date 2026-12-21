@@ -480,6 +480,64 @@ async def test_excel_live_batch_write_and_read(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_excel_live_batch_write_cells_range_formula_translation_and_bounds(monkeypatch):
+    """excel_live_batch_write_cells translates relative formulas across rectangular ranges, collapses range readback, and enforces range size bounds."""
+    captured = []
+
+    async def fake_list_sheets(workbook_name=None):
+        return {"status": "success", "worksheets": ["Investment CF", "Cash Flow"]}
+
+    async def fake_execute(script: str, args=None, timeout=None) -> str:
+        captured.append({"script": script, "args": list(args or [])})
+        us, rs, gs = "\x1f", "\x1e", "\x1d"
+        in_rows = [r for r in args[1].split(rs) if r]
+        out_rows = []
+        for idx, r in enumerate(in_rows, start=1):
+            parts = r.split(us)
+            out_rows.append(us.join([parts[0], parts[1], str(idx * 100)]))
+        return f"Model.xlsx{gs}{rs.join(out_rows)}{gs}4"
+
+    monkeypatch.setattr(server.applescript, "list_live_excel_worksheets", fake_list_sheets)
+    monkeypatch.setattr(server.applescript, "execute_applescript", fake_execute)
+
+    res = await server.excel_live_batch_write_cells(
+        cells=[
+            {"range": "E42:H42", "value": "=E40+$E$29+Cash Flow!E5", "sheet_name": "Investment CF"},
+            {"cell": "B3", "value": "FIXED", "sheet_name": "Investment CF"},
+        ],
+        recalculate=True,
+    )
+    _assert_strict_json(res)
+    assert res["status"] == "success"
+    assert res["cells_written"] == 5
+    assert res["formulas_updated"] == 4
+    payload = captured[0]["args"][1]
+    assert "E42\x1fF\x1f=E40+$E$29+'Cash Flow'!E5" in payload
+    assert "F42\x1fF\x1f=F40+$E$29+'Cash Flow'!F5" in payload
+    assert "G42\x1fF\x1f=G40+$E$29+'Cash Flow'!G5" in payload
+    assert "H42\x1fF\x1f=H40+$E$29+'Cash Flow'!H5" in payload
+    assert res["results"][0] == {
+        "sheet_name": "Investment CF",
+        "range": "E42:H42",
+        "cells_updated": 4,
+        "first_cell_value": "100",
+        "last_cell_value": "400",
+    }
+    assert res["results"][1] == {
+        "sheet_name": "Investment CF",
+        "cell": "B3",
+        "evaluated_value": "500",
+    }
+
+    # Oversized range (>500 cells) rejected cleanly with actionable error
+    err = await server.excel_live_batch_write_cells(
+        cells=[{"range": "A1:Z30", "value": "=A1", "sheet_name": "Investment CF"}]
+    )
+    assert err["status"] == "error"
+    assert "500" in err["error"]
+
+
+@pytest.mark.asyncio
 async def test_excel_formatting_column_widths_borders_and_no_external_links(tmp_path: Path):
     """Verify explicit column widths, fills, fonts, per-side borders, number formats, freeze panes, and zero external links."""
     import zipfile

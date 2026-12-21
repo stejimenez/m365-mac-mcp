@@ -4,6 +4,10 @@ import os
 import re
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from openpyxl.formula.translate import Translator
+from openpyxl.utils import get_column_letter
+from openpyxl.utils.cell import range_boundaries
+
 from utils.logger import setup_logger
 from utils.validators import (
     sanitize_excel_formula_quotes,
@@ -981,18 +985,20 @@ class AppleScriptExcelIOMixin:
         recalculate: bool = True,
         allow_formula_overwrite: bool = False,
     ) -> Dict[str, Any]:
-        """Write multiple non-contiguous cells/formulas in ONE osascript call and recalculate once.
+        """Write multiple non-contiguous cells, formulas, or rectangular ranges in ONE osascript call and recalculate once.
 
         `cells` may be either:
-          - A dict mapping cell ref to value: `{'G2': '=...', 'G11': 'N/A'}`
-          - A list of dicts: `[{'cell': 'G2', 'value': '=...', 'sheet_name': 'Income Statement', 'number_format': '0.0%'}]`
+          - A dict mapping cell/range ref to value: `{'G2': '=...', 'E42:AN42': '=E40+E29', 'G11': 'N/A'}`
+          - A list of dicts: `[{'cell': 'G2', 'value': '=...', 'sheet_name': 'Income Statement', 'number_format': '0.0%'}, {'range': 'E42:AN42', 'value': '=E40+E29', 'sheet_name': 'Investment CF'}]`
         """
-        normalized_items: List[Dict[str, Any]] = []
+        _MAX_LIVE_RANGE_CELLS = 500
+
+        raw_specs: List[Dict[str, Any]] = []
         if isinstance(cells, dict):
             for cell_ref, val in cells.items():
-                normalized_items.append({
+                raw_specs.append({
                     "sheet_name": sheet_name or "",
-                    "cell": validate_cell_ref(str(cell_ref)),
+                    "ref": str(cell_ref).strip(),
                     "value": val,
                     "number_format": "",
                     "is_formula": False,
@@ -1000,13 +1006,13 @@ class AppleScriptExcelIOMixin:
         elif isinstance(cells, list):
             for item in cells:
                 if not isinstance(item, dict):
-                    raise ValueError("Each item in cells list must be a dict with 'cell' and 'value'")
-                raw_cell = item.get("cell") or item.get("cell_ref")
+                    raise ValueError("Each item in cells list must be a dict with 'cell' (or 'range') and 'value'")
+                raw_cell = item.get("range") or item.get("range_ref") or item.get("cell") or item.get("cell_ref")
                 if not raw_cell:
-                    raise ValueError("Each cell update must include 'cell' (e.g. 'G2')")
-                normalized_items.append({
+                    raise ValueError("Each update must include 'cell' (e.g. 'G2') or 'range' (e.g. 'E42:AN42')")
+                raw_specs.append({
                     "sheet_name": item.get("sheet_name") or sheet_name or "",
-                    "cell": validate_cell_ref(str(raw_cell)),
+                    "ref": str(raw_cell).strip(),
                     "value": item.get("value"),
                     "number_format": str(item.get("number_format") or ""),
                     "is_formula": bool(item.get("is_formula", False)),
@@ -1014,14 +1020,14 @@ class AppleScriptExcelIOMixin:
         else:
             raise ValueError("cells must be a dict ({'G2': ...}) or non-empty list of dicts")
 
-        if not normalized_items:
+        if not raw_specs:
             raise ValueError("cells cannot be empty")
 
         # Sanitize any cross-sheet formulas once against the live workbook's sheet list
         has_cross_sheet = any(
-            (it["is_formula"] or (isinstance(it["value"], str) and it["value"].startswith("=")))
-            and "!" in str(it["value"] or "")
-            for it in normalized_items
+            (sp["is_formula"] or (isinstance(sp["value"], str) and sp["value"].startswith("=")))
+            and "!" in str(sp["value"] or "")
+            for sp in raw_specs
         )
         live_sheets: List[str] = []
         if has_cross_sheet:
@@ -1031,18 +1037,72 @@ class AppleScriptExcelIOMixin:
             except Exception:
                 live_sheets = []
 
+        # Expand single cells and rectangular ranges (with openpyxl relative formula translation)
+        normalized_items: List[Dict[str, Any]] = []
+        for group_idx, sp in enumerate(raw_specs):
+            ref_str = sp["ref"]
+            raw_val = sp["value"]
+            is_fml = sp["is_formula"] or (isinstance(raw_val, str) and raw_val.startswith("="))
+            if is_fml:
+                base_fml = raw_val if str(raw_val).startswith("=") else f"={raw_val}"
+                if "!" in base_fml and live_sheets:
+                    base_fml = self._sanitize_live_excel_formula(base_fml, live_sheets)
+            else:
+                base_fml = ""
+
+            if ":" in ref_str:
+                validated_rng = validate_range_ref(ref_str)
+                min_c, min_r, max_c, max_r = range_boundaries(validated_rng)
+                cell_count = (max_c - min_c + 1) * (max_r - min_r + 1)
+                if cell_count > _MAX_LIVE_RANGE_CELLS:
+                    raise ValueError(
+                        f"Live range '{validated_rng}' spans {cell_count} cells (max {_MAX_LIVE_RANGE_CELLS}). "
+                        "Use smaller ranges or file-level batch_write_ranges for bulk builds."
+                    )
+                origin_cell = f"{get_column_letter(min_c)}{min_r}"
+                translator = Translator(base_fml, origin=origin_cell) if is_fml else None
+                for r in range(min_r, max_r + 1):
+                    for c in range(min_c, max_c + 1):
+                        target_ref = f"{get_column_letter(c)}{r}"
+                        if is_fml and translator is not None:
+                            cell_val: Any = (
+                                base_fml
+                                if target_ref == origin_cell
+                                else translator.translate_formula(target_ref)
+                            )
+                        else:
+                            cell_val = raw_val
+                        normalized_items.append({
+                            "sheet_name": sp["sheet_name"],
+                            "cell": target_ref,
+                            "value": cell_val,
+                            "number_format": sp["number_format"],
+                            "is_formula": is_fml,
+                            "_group_idx": group_idx,
+                            "_group_range": validated_rng,
+                        })
+            else:
+                validated_cell = validate_cell_ref(ref_str)
+                normalized_items.append({
+                    "sheet_name": sp["sheet_name"],
+                    "cell": validated_cell,
+                    "value": base_fml if is_fml else raw_val,
+                    "number_format": sp["number_format"],
+                    "is_formula": is_fml,
+                    "_group_idx": group_idx,
+                    "_group_range": None,
+                })
+
         encoded_rows: List[str] = []
         for it in normalized_items:
             raw_val = it["value"]
-            is_fml = it["is_formula"] or (isinstance(raw_val, str) and raw_val.startswith("="))
+            is_fml = it["is_formula"]
             val = raw_val if is_fml else sanitize_excel_write_value(raw_val)
             if val is None:
                 vtype, vstr = "N", ""
             elif is_fml:
                 vtype = "F"
-                vstr = val if str(val).startswith("=") else f"={val}"
-                if "!" in vstr and live_sheets:
-                    vstr = self._sanitize_live_excel_formula(vstr, live_sheets)
+                vstr = str(val)
             elif isinstance(val, bool):
                 vtype, vstr = "B", ("true" if val else "false")
             elif isinstance(val, (int, float)):
@@ -1279,12 +1339,33 @@ class AppleScriptExcelIOMixin:
         fml_updated_str = sections[2] if len(sections) > 2 else "0"
 
         results: List[Dict[str, Any]] = []
+        range_groups: Dict[int, Dict[str, Any]] = {}
+        total_cells_written = 0
         if rows_raw:
-            for row in rows_raw.split(_RS):
-                if not row:
-                    continue
+            parsed_rows = [r for r in rows_raw.split(_RS) if r]
+            for idx, row in enumerate(parsed_rows):
                 parts = row.split(_US)
-                if len(parts) >= 3:
+                if len(parts) < 3:
+                    continue
+                total_cells_written += 1
+                meta = normalized_items[idx] if idx < len(normalized_items) else None
+                grp_rng = meta.get("_group_range") if meta else None
+                if grp_rng:
+                    grp_idx = meta["_group_idx"]
+                    if grp_idx not in range_groups:
+                        entry = {
+                            "sheet_name": parts[0],
+                            "range": grp_rng,
+                            "cells_updated": 1,
+                            "first_cell_value": parts[2],
+                            "last_cell_value": parts[2],
+                        }
+                        range_groups[grp_idx] = entry
+                        results.append(entry)
+                    else:
+                        range_groups[grp_idx]["cells_updated"] += 1
+                        range_groups[grp_idx]["last_cell_value"] = parts[2]
+                else:
                     results.append({
                         "sheet_name": parts[0],
                         "cell": parts[1],
@@ -1294,7 +1375,7 @@ class AppleScriptExcelIOMixin:
         out: Dict[str, Any] = {
             "status": "success",
             "workbook_name": wb_name,
-            "cells_written": len(results),
+            "cells_written": total_cells_written,
             "recalculated": recalculate,
             "results": results,
         }

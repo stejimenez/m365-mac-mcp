@@ -9,6 +9,17 @@ This project follows [Semantic Versioning (`MAJOR.MINOR.PATCH`)](https://semver.
 
 ---
 
+## [v3.1.1] - 2026-12-21
+
+### Enhanced
+- **Live Range Formula Auto-Fill in `excel_live_batch_write_cells` (`src/integrations/applescript/excel_io.py`):** Enables surgical live edits across multi-column rows or rectangular ranges (for example, `{"range": "E42:AN42", "value": "=E40+E29"}`, capped at `500` cells per live range) inside an already-open Excel workbook without closing or reopening Excel:
+  - Translates relative formula references deterministically in Python via `openpyxl.formula.translate.Translator` (preserving `$` anchors and auto-quoted cross-sheet sheet names) before dispatching one batched AppleScript call.
+  - Enforces exact cell-by-cell `M365_MCP_FORMULA_GUARD` (`literals_only` / `strict` / `off`) checks across every cell in the range and preserves native Excel borders, fills, and formatting.
+  - Collapses range readback into compact entries (`{sheet_name, range, cells_updated, first_cell_value, last_cell_value}`) while maintaining 100% backward compatibility for single-cell updates.
+- **Expanded Automated Test Coverage:** Added `test_excel_live_batch_write_cells_range_formula_translation_and_bounds` (**89 passing tests** across all 5 test suites) and synced Antigravity plugins and Settings Apps to `v3.1.1`.
+
+---
+
 ## [v3.1.0] - 2026-12-21
 
 ### Added

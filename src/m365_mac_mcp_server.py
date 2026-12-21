@@ -1961,9 +1961,9 @@ async def excel_live_batch_write_cells(
     recalculate: bool = True,
     allow_formula_overwrite: bool = False,
 ) -> Dict[str, Any]:
-    """Write multiple non-contiguous cells/formulas in ONE live Excel call and recalculate once.
+    """Write multiple non-contiguous cells, formulas, or rectangular ranges (native Excel relative formula auto-fill) in ONE live Excel call and recalculate once.
 
-    Pass `cells` as {'G2': '=...', 'G11': 'N/A'} or [{'cell': 'G2', 'value': '=...', 'sheet_name': '...', 'number_format': '0.0%'}].
+    Pass `cells` as {'G2': '=...', 'E42:AN42': '=E40+E29', 'G11': 'N/A'} or [{'cell': 'G2', 'value': '=...', 'sheet_name': '...', 'number_format': '0.0%'}, {'range': 'E42:AN42', 'value': '=E40+E29', 'sheet_name': '...'}].
     """
     try:
         return await applescript.batch_write_live_excel_cells(
@@ -2395,7 +2395,7 @@ async def check_office_status(
             profile_info["restrict_write_to_project_dir"] = True
         payload: Dict[str, Any] = {
             "status": "running",
-            "server_version": "3.1.0",
+            "server_version": "3.1.1",
             "word_available": versions["word"]["installed"],
             "excel_available": versions["excel"]["installed"],
             "powerpoint_available": versions["powerpoint"]["installed"],
