@@ -135,6 +135,7 @@ def _inspect_server_subprocess(env_overrides: dict[str, str]) -> dict:
         capture_output=True,
         text=True,
         check=True,
+        timeout=30,
     )
     return json.loads(proc.stdout.strip())
 
@@ -643,6 +644,126 @@ async def test_frontier_map_comment_count_and_read_sheets_include_comments(tmp_p
     assert cm["B2"]["type"] == "note" and cm["B2"]["text"] == "Source: Damodaran Jan 2026"
     assert cm["B3"]["type"] == "threaded" and cm["B3"]["text"] == "Long-term US CPI anchor"
     assert "[Threaded comment]" not in cm["B3"]["text"]
+
+
+@pytest.mark.asyncio
+async def test_audit_v342_frontier_security_chunking_diff_and_refs(tmp_path, monkeypatch):
+    """Regression suite for v3.4.2 audit fixes in Frontier mode: .xlsb zip-bomb, ReDoS guard, wide-sheet live chunking, diff validation, lowercase refs."""
+    import asyncio
+    import zipfile
+    from openpyxl import Workbook
+    from frontier.analyzer import FrontierExcelAnalyzer
+    from frontier.dependency_graph import extract_formula_refs
+    from integrations.applescript.base import FocusCollisionError
+    import utils.config as _cfg_mod
+
+    # 1. dependency_graph handles lowercase refs & ignores unquoted sheet names with spaces
+    refs = extract_formula_refs("=sum(a1:a5)+b2+'My Sheet'!c3", "Sheet1")
+    coords = {(r["sheet"], r["ref"]) for r in refs}
+    assert ("Sheet1", "A1:A5") in coords
+    assert ("Sheet1", "B2") in coords
+    assert ("My Sheet", "C3") in coords
+
+    # 2. .xlsb zip-bomb rejected by FrontierSnapshotCache
+    xlsb_bomb = tmp_path / "bomb.xlsb"
+    with zipfile.ZipFile(xlsb_bomb, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("xl/workbook.bin", b"A" * 2048)
+    monkeypatch.setenv("M365_MCP_MAX_UNCOMPRESSED_MB", "0.0001")
+    with pytest.raises(ValueError, match="safety limit"):
+        _cfg_mod.assert_safe_zip_size(xlsb_bomb)
+    monkeypatch.delenv("M365_MCP_MAX_UNCOMPRESSED_MB", raising=False)
+
+    # Build a small test workbook for search / diff / wide-sheet live fallback
+    wb_path = tmp_path / "wide_frontier.xlsx"
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Wide"
+    # 100 rows x 50 cols = 5,000 cells (> 3,000 live band cap) with uncached formulas in row 1 & row 90
+    ws["A1"] = 10
+    ws["B1"] = "=A1*2"
+    ws.cell(row=100, column=50, value="=A1*3")
+    wb.save(str(wb_path))
+    wb.close()
+
+    # 3. ReDoS guard rejects nested quantifiers and overlapping alternations
+    excel = ExcelController()
+    analyzer = FrontierExcelAnalyzer(excel, AsyncMock())
+    for evil in ("((a+))+", "(a|aa)+", "(a+)*", "((a|aa))+", "(?:(?:a|aa))+"):
+        with pytest.raises(ValueError, match="Unsafe"):
+            await analyzer.search_workbook(query=evil, regex=True, file_path=str(wb_path))
+
+    # 4. Wide-sheet live_fallback auto-chunks 100x50 (5,000 cells) into <=3,000-cell bands
+    band_calls = []
+
+    class _FakeBridge:
+        async def find_open_excel_workbook_by_path(self, _p):
+            return {"name": "wide_frontier.xlsx", "full_name": str(wb_path), "saved": True}
+
+        async def open_excel_file(self, _p, read_only=True, activate=False):
+            return {"status": "success", "workbook_name": "wide_frontier.xlsx", "already_open": True}
+
+        async def batch_read_live_excel_ranges(self, ranges, workbook_name=None, **_kw):
+            band_calls.append(list(ranges))
+            results = []
+            for spec in ranges:
+                rref = spec["range_ref"]
+                # Parse start/end rows to synthesize matching grid
+                parts = rref.split(":")
+                r1 = int("".join(ch for ch in parts[0] if ch.isdigit()))
+                r2 = int("".join(ch for ch in parts[1] if ch.isdigit()))
+                grid = [[None] * 50 for _ in range(r2 - r1 + 1)]
+                if r1 <= 1 <= r2:
+                    grid[1 - r1][0] = 10
+                    grid[1 - r1][1] = 20
+                if r1 <= 100 <= r2:
+                    grid[100 - r1][49] = 30
+                results.append({"sheet_name": spec["sheet_name"], "range": rref, "values": grid, "truncated": False})
+            return {"status": "success", "results": results}
+
+        async def close_excel_workbook(self, **_kw):
+            return {"status": "success"}
+
+    analyzer_live = FrontierExcelAnalyzer(excel, _FakeBridge())
+    rd = await analyzer_live.read_sheets(
+        sheet_names=["Wide"], file_path=str(wb_path), max_rows=100, max_cols=50, live_fallback=True
+    )
+    assert len(band_calls) == 1
+    assert len(band_calls[0]) >= 2, f"Expected >=2 chunked row bands, got {band_calls[0]}"
+    assert rd["sheets"][0]["rows"]["1"]["B"] == 20
+    assert rd["sheets"][0]["rows"]["100"]["AX"] == 30
+    assert "uncached_formula_count" not in rd["sheets"][0]
+
+    # 4b. FocusCollisionError & PermissionError surface awaiting_user_action=True in live_fallback
+    for exc_obj in (
+        FocusCollisionError("Excel busy", app_name="Microsoft Excel", active_document="User.xlsx", target_document="wide_frontier.xlsx"),
+        PermissionError("Automation -1743 denied"),
+    ):
+        err_bridge = AsyncMock()
+        err_bridge.find_open_excel_workbook_by_path = AsyncMock(side_effect=exc_obj)
+        an_err = FrontierExcelAnalyzer(excel, err_bridge)
+        res_err = await an_err.read_sheets(sheet_names=["Wide"], file_path=str(wb_path), live_fallback=True)
+        assert res_err.get("awaiting_user_action") is True
+        assert "HARD STOP" in (res_err.get("hint") or "")
+
+    # 5. diff_workbooks rejects typoed sheet_names and maps timeout to ValueError
+    with pytest.raises(ValueError, match="None of the requested sheet_names"):
+        await analyzer.diff_workbooks(
+            baseline_file_path=str(wb_path),
+            current_file_path=str(wb_path),
+            sheet_names=["TypoSheet"],
+        )
+
+    async def _slow_wait_for(coro, timeout=None):
+        coro.close()
+        raise asyncio.TimeoutError()
+
+    monkeypatch.setattr(asyncio, "wait_for", _slow_wait_for)
+    with pytest.raises(ValueError, match="timed out"):
+        await analyzer.diff_workbooks(
+            baseline_file_path=str(wb_path),
+            current_file_path=str(wb_path),
+        )
+
 
 
 

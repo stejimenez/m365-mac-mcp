@@ -152,6 +152,7 @@ def test_sjr_agwsofficeinit_workspace_guards_and_hidden_rule_generation(tmp_path
         capture_output=True,
         text=True,
         check=False,
+        timeout=30,
     )
     assert proc_repo.returncode == 2
     assert "HARD_STOP_MCP_SERVER_REPO" in proc_repo.stdout
@@ -161,6 +162,7 @@ def test_sjr_agwsofficeinit_workspace_guards_and_hidden_rule_generation(tmp_path
         capture_output=True,
         text=True,
         check=False,
+        timeout=30,
     )
     assert proc_home.returncode == 2
     assert "HARD_STOP_UNSAFE_ROOT" in proc_home.stdout
@@ -186,6 +188,7 @@ def test_sjr_agwsofficeinit_workspace_guards_and_hidden_rule_generation(tmp_path
         capture_output=True,
         text=True,
         check=True,
+        timeout=30,
     )
     res_flat = json.loads(proc_flat.stdout)
     assert res_flat["status"] == "applied"
@@ -195,7 +198,7 @@ def test_sjr_agwsofficeinit_workspace_guards_and_hidden_rule_generation(tmp_path
     assert not (ws_flat / "AGENTS.md").exists()
     assert not (ws_flat / "inputs").exists()
     rule_txt = rule_p.read_text(encoding="utf-8")
-    assert "UNIVERSAL STERLING ENGINE v3.4.1 + FRONTIER" in rule_txt
+    assert "UNIVERSAL STERLING ENGINE v3.4.2 + FRONTIER" in rule_txt
     assert "excel_frontier_diff" in rule_txt
     assert "excel_live_reorder_sheets" in rule_txt
     assert "excel_live_recalc_and_save" in rule_txt
@@ -210,6 +213,7 @@ def test_sjr_agwsofficeinit_workspace_guards_and_hidden_rule_generation(tmp_path
         capture_output=True,
         text=True,
         check=False,
+        timeout=30,
     )
     assert proc_dup.returncode == 1
     assert "confirmation_required" in proc_dup.stdout
@@ -239,6 +243,7 @@ def test_sjr_agwsofficeinit_workspace_guards_and_hidden_rule_generation(tmp_path
         capture_output=True,
         text=True,
         check=True,
+        timeout=30,
     )
     res_struct = json.loads(proc_struct.stdout)
     assert res_struct["removed_root_agents_md"] is True
@@ -372,4 +377,140 @@ def test_antigravity_settings_apps_validation_atomic_0600_and_annotations(tmp_pa
         finally:
             sys.path[:] = orig_path
             sys.modules.pop("settings_core", None)
+
+
+def test_audit_v342_plugin_parity_validation_symlinks_and_installer(tmp_path, capsys):
+    """Regression suite for v3.4.2 Antigravity plugin hardening, cross-plugin parity lock, installer, and init_workspace."""
+    import asyncio
+    import inspect
+    import pytest
+
+    excel_core = _load_module(
+        "excel_settings_core_parity",
+        REPO_ROOT / "antigravity" / "plugins" / "excel-365-mac-mcp-sjr" / "app" / "settings_core.py",
+    )
+    wp_core = _load_module(
+        "wp_settings_core_parity",
+        REPO_ROOT / "antigravity" / "plugins" / "word-ppt-365-mcp-sjr" / "app" / "settings_core.py",
+    )
+
+    # 1. Parity lock: shared validation & atomic-write helpers stay identical across both self-contained plugins
+    for fn_name in ("_validate_int_range", "_validate_bool_str", "_atomic_write_json_0600"):
+        assert inspect.getsource(getattr(excel_core, fn_name)) == inspect.getsource(
+            getattr(wp_core, fn_name)
+        ), f"{fn_name} drifted between Excel and Word/PPT settings_core.py!"
+
+    # 2. Strict validation & symlink refusal across both plugins + corrupt JSON returns is_error=True
+    for slug, srv_key, core_mod, open_tool, get_tool, profile in (
+        ("excel-365-mac-mcp-sjr", "excel", excel_core, "open_excel_mcp_settings", "get_excel_mcp_settings", "EXCEL,COMPACT"),
+        ("word-ppt-365-mcp-sjr", "word-ppt", wp_core, "open_word_ppt_mcp_settings", "get_word_ppt_mcp_settings", "WORD,POWERPOINT"),
+    ):
+        cfg_file = tmp_path / f"{slug}_mcp_config.json"
+        cfg_file.write_text(
+            json.dumps({"mcpServers": {srv_key: {"command": "python3", "args": [], "env": {}, "timeoutSeconds": 60}}}),
+            encoding="utf-8",
+        )
+        base_updates = {
+            "timeoutSeconds": 60,
+            "M365_MCP_MODE": "frontier",
+            "M365_MCP_PROFILE": profile,
+            "M365_MCP_APPLESCRIPT_TIMEOUT": "30",
+        }
+        # Reject typoed booleans
+        for bad_bool in ("ture", "strict"):
+            with pytest.raises(ValueError, match="Allowed values: true, false"):
+                core_mod.save_settings({**base_updates, "M365_MCP_ENABLE_APPLESCRIPT": bad_bool}, home_dir=tmp_path, config_path=cfg_file, projects_dir=tmp_path)
+        # Reject inf, fractional, and bool ints
+        for bad_int in ("inf", "30.9", True):
+            with pytest.raises(ValueError, match="integer"):
+                core_mod.save_settings({**base_updates, "M365_MCP_APPLESCRIPT_TIMEOUT": bad_int}, home_dir=tmp_path, config_path=cfg_file, projects_dir=tmp_path)
+
+        # Reject symlinked mcp_config.json on BOTH read_settings and save_settings
+        sym_cfg = tmp_path / f"{slug}_sym.json"
+        sym_cfg.symlink_to(cfg_file)
+        with pytest.raises(PermissionError, match="symlink"):
+            core_mod.read_settings(home_dir=tmp_path, config_path=sym_cfg, projects_dir=tmp_path)
+        with pytest.raises(PermissionError, match="symlink"):
+            core_mod.save_settings(base_updates, home_dir=tmp_path, config_path=sym_cfg, projects_dir=tmp_path)
+
+        # Corrupt JSON returns CallToolResult(is_error=True) on open_* and get_* tools
+        bad_cfg = tmp_path / f"{slug}_bad.json"
+        bad_cfg.write_text("{corrupt json", encoding="utf-8")
+        app_dir = REPO_ROOT / "antigravity" / "plugins" / slug / "app"
+        orig_path = list(sys.path)
+        sys.path.insert(0, str(app_dir))
+        sys.modules.pop("settings_core", None)
+        try:
+            srv_mod = _load_module(f"srv_err_{slug.replace('-', '_')}", app_dir / "server.py")
+            app_srv = srv_mod.build_server(home_dir=tmp_path, config_path=bad_cfg, projects_dir=tmp_path)
+            for tname in (open_tool, get_tool):
+                tool_obj = app_srv._tool_manager.get_tool(tname)
+                res = tool_obj.fn()
+                assert getattr(res, "is_error", False) is True
+        finally:
+            sys.path[:] = orig_path
+            sys.modules.pop("settings_core", None)
+
+    # 3. install.py reports preserved_existing_env=False on fresh install and handles malformed JSON
+    installer = _load_module("install_audit_v342", REPO_ROOT / "antigravity" / "install.py")
+    cfg_root = tmp_path / "fresh_cfg"
+    fake_python = tmp_path / "fake_python"
+    fake_python.write_text("#!/bin/sh\n", encoding="utf-8")
+    rc = installer.main(
+        ["--config-dir", str(cfg_root), "--python", str(fake_python), "--skip-import-check"]
+    )
+    assert rc == 0
+    out_text = capsys.readouterr().out
+    json_blob = out_text[: out_text.index("\nNext steps")]
+    summary = json.loads(json_blob)
+    for p_info in summary["plugins"].values():
+        assert p_info["preserved_existing_env"] is False
+
+    # Malformed non-dict existing mcp_config.json safely falls back without crashing
+    bad_existing = tmp_path / "bad_existing_cfg.json"
+    bad_existing.write_text(
+        json.dumps({"mcpServers": {"excel": {"env": "not_a_dict", "timeoutSeconds": True}}}),
+        encoding="utf-8",
+    )
+    rendered = installer._render_mcp_config(
+        template_path=REPO_ROOT / "antigravity" / "plugins" / "excel-365-mac-mcp-sjr" / "mcp_config.example.json",
+        existing_config_path=bad_existing,
+        python_bin=fake_python,
+        repo_root=REPO_ROOT,
+        server_key="excel",
+        reset_config=False,
+    )
+    assert isinstance(rendered["mcpServers"]["excel"]["env"], dict)
+    assert rendered["mcpServers"]["excel"]["timeoutSeconds"] == 90
+
+    # 4. init_workspace.py rejects file-as-workspace, NUL byte, and symlinked .agents/rules/work-agent.md / .gitignore
+    init_mod = _load_module(
+        "init_ws_audit_v342",
+        REPO_ROOT / "antigravity" / "skills" / "sjr-agwsofficeinit" / "scripts" / "init_workspace.py",
+    )
+    file_as_ws = tmp_path / "not_a_dir.txt"
+    file_as_ws.write_text("hi", encoding="utf-8")
+    _, code_file, _ = init_mod._validate_workspace(str(file_as_ws))
+    assert code_file == "HARD_STOP_NOT_A_DIRECTORY"
+    _, code_nul, _ = init_mod._validate_workspace(str(tmp_path) + "\x00bad")
+    assert code_nul == "HARD_STOP_INVALID_WORKSPACE"
+
+    sym_ws = tmp_path / "sym_ws"
+    (sym_ws / ".agents" / "rules").mkdir(parents=True)
+    outside = tmp_path / "outside_secret.md"
+    outside.write_text("keep", encoding="utf-8")
+    (sym_ws / ".agents" / "rules" / "work-agent.md").symlink_to(outside)
+    rc_sym = init_mod.main(["--apply", "--workspace", str(sym_ws), "--force"])
+    assert rc_sym == 2
+    assert outside.read_text(encoding="utf-8") == "keep"
+
+    sym_ws2 = tmp_path / "sym_ws2"
+    sym_ws2.mkdir()
+    outside_gi = tmp_path / "outside_gi"
+    outside_gi.write_text("orig\n", encoding="utf-8")
+    (sym_ws2 / ".gitignore").symlink_to(outside_gi)
+    rc_gi = init_mod.main(["--apply", "--workspace", str(sym_ws2), "--layout", "structured", "--force"])
+    assert rc_gi == 2
+    assert outside_gi.read_text(encoding="utf-8") == "orig\n"
+
 

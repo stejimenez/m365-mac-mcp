@@ -21,6 +21,7 @@ from utils.validators import (
 logger = setup_logger(__name__)
 from integrations.applescript.base import (
     AppleScriptTimeoutError,
+    _AS_EXCEL_CALC_PRESERVE_SAVED,
     _FS,
     _GS,
     _RS,
@@ -329,23 +330,11 @@ class AppleScriptExcelIOMixin:
         # Parse top-left (col, row) for exact clipped cell coordinates
         start_col_idx, start_row_idx = 1, 1
         try:
-            first_part = (range_str or "A1").split(":", 1)[0].strip().replace("$", "")
-            m = re.match(r"^([A-Za-z]+)(\d+)$", first_part)
-            if m:
-                col_s, row_s = m.group(1).upper(), int(m.group(2))
-                c_num = 0
-                for ch in col_s:
-                    c_num = c_num * 26 + (ord(ch) - ord("A") + 1)
-                start_col_idx, start_row_idx = c_num, row_s
-        except (ValueError, IndexError):
+            start_col_idx, start_row_idx, _, _ = range_boundaries(
+                (range_str or "A1").strip().replace("$", "").upper()
+            )
+        except (ValueError, TypeError):
             pass
-
-        def _col_to_letters(n: int) -> str:
-            out = ""
-            while n > 0:
-                n, rem = divmod(n - 1, 26)
-                out = chr(65 + rem) + out
-            return out
 
         clipped_cells: List[str] = []
         has_meaningful_format_diff = False
@@ -365,7 +354,7 @@ class AppleScriptExcelIOMixin:
                 # Detect Excel column-width overflow ('###' / '########')
                 if len(sv) >= 3 and set(sv) == {"#"}:
                     if len(clipped_cells) < 10:
-                        clipped_cells.append(f"{_col_to_letters(start_col_idx + c_i)}{start_row_idx + r_i}")
+                        clipped_cells.append(f"{get_column_letter(start_col_idx + c_i)}{start_row_idx + r_i}")
                 # Check if formatted display string adds real formatting/scaling info over raw value
                 raw_s = "" if cell_val is None else str(cell_val).strip()
                 if sv and raw_s and sv != raw_s:
@@ -513,7 +502,12 @@ class AppleScriptExcelIOMixin:
         fml_block = sections[2] if len(sections) > 2 else ""
         str_block = sections[3] if len(sections) > 3 else ""
 
-        values = [row.split(_US) for row in val_block.split(_RS)] if val_block else []
+        if val_block:
+            values = [row.split(_US) for row in val_block.split(_RS)]
+        elif str_block:
+            values = [["" for _ in row.split(_US)] for row in str_block.split(_RS)]
+        else:
+            values = []
         display_values, clipped_cells = self._process_live_display_strings(
             values, str_block, clean_ref, include_display_values=include_display_values
         )
@@ -553,29 +547,19 @@ class AppleScriptExcelIOMixin:
         """Extract only formula cells ('=...') from a serialized formula matrix into a sparse A1->formula map."""
         if not fml_block:
             return {}
-        start_part = (range_ref or "A1").split(":")[0].replace("$", "").strip().upper()
-        m = re.match(r"^([A-Z]+)([0-9]+)$", start_part)
-        if m:
-            col_letters, row_str = m.group(1), m.group(2)
-            start_col = 0
-            for ch in col_letters:
-                start_col = start_col * 26 + (ord(ch) - ord("A") + 1)
-            start_row = int(row_str)
-        else:
-            start_col, start_row = 1, 1
-
-        def _idx_to_col(idx: int) -> str:
-            out = ""
-            while idx > 0:
-                idx, rem = divmod(idx - 1, 26)
-                out = chr(65 + rem) + out
-            return out
+        start_col, start_row = 1, 1
+        try:
+            start_col, start_row, _, _ = range_boundaries(
+                (range_ref or "A1").strip().replace("$", "").upper()
+            )
+        except (ValueError, TypeError):
+            pass
 
         sparse: Dict[str, str] = {}
         for r_off, row_str_val in enumerate(fml_block.split(_RS)):
             for c_off, cell_val in enumerate(row_str_val.split(_US)):
                 if cell_val.startswith("="):
-                    coord = f"{_idx_to_col(start_col + c_off)}{start_row + r_off}"
+                    coord = f"{get_column_letter(start_col + c_off)}{start_row + r_off}"
                     sparse[coord] = cell_val
         return sparse
 
@@ -707,7 +691,9 @@ class AppleScriptExcelIOMixin:
             val_str = ""
         elif is_formula or (isinstance(norm_val, str) and norm_val.startswith("=")):
             val_type = "formula"
-            val_str = norm_val if str(norm_val).startswith("=") else f"={norm_val}"
+            val_str = sanitize_excel_formula_quotes(
+                norm_val if str(norm_val).startswith("=") else f"={norm_val}"
+            )
             if "!" in val_str:
                 try:
                     ws_info = await self.list_live_excel_worksheets(workbook_name=workbook_name)
@@ -930,11 +916,9 @@ class AppleScriptExcelIOMixin:
                     encoded_cells.append(f"D:{cell_val}")
                 elif isinstance(cell_val, str) and cell_val.startswith("="):
                     has_any_formula = True
-                    safe_fml = (
-                        self._sanitize_live_excel_formula(cell_val, live_sheets)
-                        if "!" in cell_val and live_sheets
-                        else cell_val
-                    )
+                    safe_fml = sanitize_excel_formula_quotes(cell_val)
+                    if "!" in safe_fml and live_sheets:
+                        safe_fml = self._sanitize_live_excel_formula(safe_fml, live_sheets)
                     encoded_cells.append(f"F:{_STRIP_AS_SEPS_RE.sub('', safe_fml)}")
                 else:
                     encoded_cells.append(f"S:{_STRIP_AS_SEPS_RE.sub('', str(cell_val))}")
@@ -1282,7 +1266,13 @@ class AppleScriptExcelIOMixin:
             for item in cells:
                 if not isinstance(item, dict):
                     raise ValueError("Each item in cells list must be a dict with 'cell' (or 'range') and 'value'")
-                raw_cell = item.get("range") or item.get("range_ref") or item.get("cell") or item.get("cell_ref")
+                raw_cell = (
+                    item.get("range")
+                    or item.get("range_ref")
+                    or item.get("cell_range")
+                    or item.get("cell")
+                    or item.get("cell_ref")
+                )
                 if not raw_cell:
                     raise ValueError("Each update must include 'cell' (e.g. 'G2') or 'range' (e.g. 'E42:AN42')")
                 raw_specs.append({
@@ -1320,7 +1310,9 @@ class AppleScriptExcelIOMixin:
             raw_val = sp["value"]
             is_fml = sp["is_formula"] or (isinstance(raw_val, str) and raw_val.startswith("="))
             if is_fml:
-                base_fml = raw_val if str(raw_val).startswith("=") else f"={raw_val}"
+                base_fml = sanitize_excel_formula_quotes(
+                    raw_val if str(raw_val).startswith("=") else f"={raw_val}"
+                )
                 if "!" in base_fml and live_sheets:
                     base_fml = self._sanitize_live_excel_formula(base_fml, live_sheets)
             else:
@@ -1334,6 +1326,11 @@ class AppleScriptExcelIOMixin:
             if ":" in ref_str:
                 validated_rng = validate_range_ref(ref_str)
                 min_c, min_r, max_c, max_r = range_boundaries(validated_rng)
+                if min_c > max_c:
+                    min_c, max_c = max_c, min_c
+                if min_r > max_r:
+                    min_r, max_r = max_r, min_r
+                validated_rng = f"{get_column_letter(min_c)}{min_r}:{get_column_letter(max_c)}{max_r}"
                 cell_count = (max_c - min_c + 1) * (max_r - min_r + 1)
                 if cell_count > _MAX_LIVE_RANGE_CELLS:
                     raise ValueError(
@@ -2147,9 +2144,9 @@ class AppleScriptExcelIOMixin:
                         if len(rp) >= 2 and rp[0].isdigit():
                             target_idx = int(rp[0])
                             if 0 <= target_idx < len(results):
-                                if "range" in results[target_idx] and len(rp) >= 3:
+                                if "range" in results[target_idx]:
                                     results[target_idx]["first_cell_value"] = rp[1]
-                                    results[target_idx]["last_cell_value"] = rp[2]
+                                    results[target_idx]["last_cell_value"] = rp[2] if len(rp) >= 3 else rp[1]
                                 else:
                                     results[target_idx]["evaluated_value"] = rp[1]
             else:
@@ -2244,28 +2241,7 @@ class AppleScriptExcelIOMixin:
                     set wb to workbook wbTarget
                 end if
                 set wbName to name of wb
-                set cleanWbs to {}
-                try
-                    repeat with wIdx from 1 to (count of workbooks)
-                        try
-                            set wChk to workbook wIdx
-                            if (saved of wChk) is true then
-                                set end of cleanWbs to (name of wChk) as text
-                            end if
-                        end try
-                    end repeat
-                end try
-                try
-                    calculate
-                end try
-                repeat with wClean in cleanWbs
-                    try
-                        set wObj to workbook (wClean as text)
-                        if (saved of wObj) is false then
-                            set saved of wObj to true
-                        end if
-                    end try
-                end repeat
+""" + _AS_EXCEL_CALC_PRESERVE_SAVED + """
                 repeat with reqStr in reqList
                     set AppleScript's text item delimiters to us
                     set parts to text items of (reqStr as text)
@@ -2342,7 +2318,12 @@ class AppleScriptExcelIOMixin:
             val_block = secs[1] if len(secs) > 1 else ""
             fml_block = secs[2] if len(secs) > 2 else ""
             str_block = secs[3] if len(secs) > 3 else ""
-            values = [row.split(_US) for row in val_block.split(_RS)] if val_block else []
+            if val_block:
+                values = [row.split(_US) for row in val_block.split(_RS)]
+            elif str_block:
+                values = [["" for _ in row.split(_US)] for row in str_block.split(_RS)]
+            else:
+                values = []
             range_str = hdr[1] if len(hdr) > 1 else ""
             display_values, clipped_cells = self._process_live_display_strings(
                 values, str_block, range_str, include_display_values=include_display_values

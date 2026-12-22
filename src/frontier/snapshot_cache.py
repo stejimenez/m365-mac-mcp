@@ -303,8 +303,7 @@ class FrontierSnapshotCache:
 
     def _build_from_disk(self, resolved: Path) -> WorkbookSnapshot:
         """Build a full sparse snapshot from disk in one value pass + one formula pass."""
-        if resolved.suffix.lower() != ".xlsb":
-            assert_safe_zip_size(resolved)
+        assert_safe_zip_size(resolved)
         eval_by_sheet, val_engine = self._load_disk_values(resolved)
         ext_links = _count_external_links_zip(resolved)
 

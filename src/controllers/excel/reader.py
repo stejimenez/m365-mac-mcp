@@ -22,7 +22,7 @@ from controllers.excel.comments_ooxml import (
 )
 from utils.config import assert_safe_zip_size
 from utils.logger import setup_logger
-from utils.sheet_layout import analyze_worksheet_layout
+from utils.sheet_layout import FRAGILE_COLUMN_OFFSET_RE, analyze_worksheet_layout
 from utils.validators import (
     has_invalid_excel_formula_quotes,
     resolve_file_path,
@@ -70,6 +70,38 @@ class ExcelReaderMixin:
             entry["_eval_cache"] = cache
         return cache["sheets"].get(sheet_title)
 
+    _CROSS_SHEET_REF_STRIP_RE = re.compile(
+        r"(?:'(?:''|[^'])+'|[A-Za-z_][A-Za-z0-9_.]*)!\$?[A-Za-z]{1,3}\$?[1-9]\d*(?::\$?[A-Za-z]{1,3}\$?[1-9]\d*)?"
+    )
+    _INVALID_1ARG_NPV_RE = re.compile(r"(?<![A-Za-z0-9_])NPV\s*\(\s*[^,()]+\s*\)", re.IGNORECASE)
+
+    @classmethod
+    def _has_same_sheet_self_reference(cls, formula_no_str: str, col_let: str, row_num: int) -> bool:
+        """Return True if a formula references its own cell on the same sheet (ignoring cross-sheet ranges)."""
+        same_sheet_only = cls._CROSS_SHEET_REF_STRIP_RE.sub(" ", formula_no_str)
+        self_pat = rf"(?<![A-Za-z0-9_!'$])\$?{col_let}\$?{row_num}(?![A-Za-z0-9_])"
+        return bool(re.search(self_pat, same_sheet_only, re.IGNORECASE))
+
+    @classmethod
+    def _has_invalid_1arg_npv(cls, formula_no_str: str) -> bool:
+        return bool(cls._INVALID_1ARG_NPV_RE.search(formula_no_str))
+
+    @staticmethod
+    def _read_sparse_cell_value(ws: Any, col_str: str, row_str: str) -> Any:
+        """Read cell value from ws._cells without mutating ws._cells or crashing on out-of-bounds coords."""
+        try:
+            col_i = column_index_from_string(col_str.upper())
+            row_i = int(row_str)
+        except (ValueError, TypeError):
+            return None
+        if not (1 <= col_i <= 16384 and 1 <= row_i <= 1048576):
+            return None
+        cells_dict = getattr(ws, "_cells", None)
+        if isinstance(cells_dict, dict):
+            cobj = cells_dict.get((row_i, col_i))
+            return cobj.value if cobj is not None else None
+        return ws.cell(row=row_i, column=col_i).value
+
     async def read_cell(
         self,
         workbook_id: str,
@@ -80,37 +112,41 @@ class ExcelReaderMixin:
         """Read a single cell's value, formula, cached evaluated value, and number format."""
         entry = self._get_entry(workbook_id)
         workbook_id = entry["metadata"]["workbook_id"]
-        ws = self._get_sheet(entry, sheet_name)
         clean_cell = validate_cell_ref(cell)
 
-        cell_obj = ws[clean_cell]
-        raw_val = cell_obj.value
-        is_formula = isinstance(raw_val, str) and raw_val.startswith("=")
+        async with self._get_wb_lock(workbook_id):
+            ws = self._get_sheet(entry, sheet_name)
+            cell_obj = ws[clean_cell]
+            raw_val = cell_obj.value
+            is_formula = isinstance(raw_val, str) and raw_val.startswith("=")
+            num_fmt = cell_obj.number_format
+            data_type = cell_obj.data_type
+            sheet_title = ws.title
 
-        evaluated_val = raw_val
-        if include_evaluated and is_formula:
-            col_l, row_i = coordinate_from_string(clean_cell)
-            col_i = column_index_from_string(col_l)
+            evaluated_val = raw_val
+            if include_evaluated and is_formula:
+                col_l, row_i = coordinate_from_string(clean_cell)
+                col_i = column_index_from_string(col_l)
 
-            def _fetch_eval():
-                s_map = self._get_cached_evaluated_sheet_map(entry, ws.title)
-                if s_map is None:
-                    return None
-                return s_map.get((row_i, col_i))
+                def _fetch_eval():
+                    s_map = self._get_cached_evaluated_sheet_map(entry, sheet_title)
+                    if s_map is None:
+                        return None
+                    return s_map.get((row_i, col_i))
 
-            evaluated_val = await asyncio.to_thread(_fetch_eval)
+                evaluated_val = await asyncio.to_thread(_fetch_eval)
 
         return sanitize_for_json({
             "status": "success",
             "workbook_id": workbook_id,
-            "sheet_name": ws.title,
+            "sheet_name": sheet_title,
             "cell": clean_cell,
             "value": raw_val,
             "is_formula": is_formula,
             "formula": raw_val if is_formula else None,
             "evaluated_value": evaluated_val,
-            "number_format": cell_obj.number_format,
-            "data_type": cell_obj.data_type,
+            "number_format": num_fmt,
+            "data_type": data_type,
         })
 
     async def read_range(
@@ -142,6 +178,8 @@ class ExcelReaderMixin:
             max_col = ws.max_column or 1
             max_row = ws.max_row or 1
 
+        max_rows = max(1, int(max_rows))
+        max_cols = max(1, int(max_cols))
         orig_rows = max_row - min_row + 1
         orig_cols = max_col - min_col + 1
         truncated = False
@@ -151,6 +189,7 @@ class ExcelReaderMixin:
         if orig_cols > max_cols:
             max_col = min_col + max_cols - 1
             truncated = True
+        req_max_row, req_max_col = max_row, max_col
 
         def _extract() -> tuple[List[List[Any]], int]:
             uncached_formulas = 0
@@ -255,7 +294,7 @@ class ExcelReaderMixin:
                     try:
                         c_let, r_num = coordinate_from_string(c_ref)
                         c_idx = column_index_from_string(c_let)
-                        if min_row <= r_num <= max_row and min_col <= c_idx <= max_col:
+                        if min_row <= r_num <= req_max_row and min_col <= c_idx <= req_max_col:
                             in_bounds[c_ref] = c_info
                     except Exception:
                         continue
@@ -354,40 +393,42 @@ class ExcelReaderMixin:
         """List and read structured Excel Tables in a sheet or entire workbook (capped per table to protect context)."""
         entry = self._get_entry(workbook_id)
         workbook_id = entry["metadata"]["workbook_id"]
-        wb = entry["workbook_object"]
-        sheets = [self._get_sheet(entry, sheet_name)] if sheet_name else list(wb.worksheets)
         row_cap = max(1, int(max_rows_per_table))
 
-        tables_out: List[Dict[str, Any]] = []
-        for ws in sheets:
-            for tbl in ws.tables.values():
-                min_col, min_row, max_col, max_row = range_boundaries(tbl.ref)
-                total_body_rows = max(0, max_row - min_row)
-                eff_max_row = min(max_row, min_row + row_cap)
-                rows_data = [
-                    list(row)
-                    for row in ws.iter_rows(
-                        min_row=min_row,
-                        max_row=eff_max_row,
-                        min_col=min_col,
-                        max_col=max_col,
-                        values_only=True,
-                    )
-                ]
-                headers = rows_data[0] if rows_data else []
-                body = rows_data[1:] if len(rows_data) > 1 else []
-                tbl_info: Dict[str, Any] = {
-                    "sheet_name": ws.title,
-                    "table_name": tbl.name,
-                    "ref": tbl.ref,
-                    "headers": headers,
-                    "row_count": total_body_rows,
-                    "rows": body,
-                }
-                if total_body_rows > row_cap:
-                    tbl_info["truncated"] = True
-                    tbl_info["returned_rows"] = len(body)
-                tables_out.append(tbl_info)
+        async with self._get_wb_lock(workbook_id):
+            wb = entry["workbook_object"]
+            sheets = [self._get_sheet(entry, sheet_name)] if sheet_name else list(wb.worksheets)
+
+            tables_out: List[Dict[str, Any]] = []
+            for ws in sheets:
+                for tbl in ws.tables.values():
+                    min_col, min_row, max_col, max_row = range_boundaries(tbl.ref)
+                    total_body_rows = max(0, max_row - min_row)
+                    eff_max_row = min(max_row, min_row + row_cap)
+                    rows_data = [
+                        list(row)
+                        for row in ws.iter_rows(
+                            min_row=min_row,
+                            max_row=eff_max_row,
+                            min_col=min_col,
+                            max_col=max_col,
+                            values_only=True,
+                        )
+                    ]
+                    headers = rows_data[0] if rows_data else []
+                    body = rows_data[1:] if len(rows_data) > 1 else []
+                    tbl_info: Dict[str, Any] = {
+                        "sheet_name": ws.title,
+                        "table_name": tbl.name,
+                        "ref": tbl.ref,
+                        "headers": headers,
+                        "row_count": total_body_rows,
+                        "rows": body,
+                    }
+                    if total_body_rows > row_cap:
+                        tbl_info["truncated"] = True
+                        tbl_info["returned_rows"] = len(body)
+                    tables_out.append(tbl_info)
 
         return sanitize_for_json({
             "status": "success",
@@ -439,13 +480,16 @@ class ExcelReaderMixin:
         seen_sigs: set[str] = set()
         max_scan_r = min(ws.max_row or 1, 120)
         max_scan_c = min(ws.max_column or 1, 55)
+        cells_dict = getattr(ws, "_cells", None)
         for r in range(1, max_scan_r + 1):
             if len(sampled_cells) >= max_samples:
                 break
             for c in range(1, max_scan_c + 1):
                 if len(sampled_cells) >= max_samples:
                     break
-                cell = ws.cell(row=r, column=c)
+                cell = cells_dict.get((r, c)) if isinstance(cells_dict, dict) else ws.cell(row=r, column=c)
+                if cell is None:
+                    continue
                 if cell.value is None and not (cell.fill and cell.fill.fill_type):
                     continue
                 f = cell.font
@@ -996,23 +1040,26 @@ class ExcelReaderMixin:
                             if ws.cell(row=r, column=c).value is not None
                         ]
 
-                    # Bound wb_eval read strictly to populated bounds so ghost 1,048,576-row sheets never OOM
+                    # Sparse evaluated-value lookup (avoids OOM when a stray cell sits at e.g. A500000)
                     ws_e = wb_eval[ws.title] if (wb_eval is not None and ws.title in wb_eval.sheetnames) else None
+                    eval_map: Dict[Tuple[int, int], Any] = {}
                     if ws_e is not None and iter_coords:
+                        needed_coords = set(iter_coords)
                         max_pop_r = max(r for r, _ in iter_coords)
                         max_pop_c = max(c for _, c in iter_coords)
-                        eval_rows = [
-                            list(r)
-                            for r in ws_e.iter_rows(
+                        for r_i, e_row in enumerate(
+                            ws_e.iter_rows(
                                 min_row=1,
                                 max_row=max_pop_r,
                                 min_col=1,
                                 max_col=max_pop_c,
                                 values_only=True,
-                            )
-                        ]
-                    else:
-                        eval_rows = []
+                            ),
+                            start=1,
+                        ):
+                            for c_i, e_val in enumerate(e_row, start=1):
+                                if (r_i, c_i) in needed_coords and e_val is not None:
+                                    eval_map[(r_i, c_i)] = e_val
 
                     for r, c in iter_coords:
                             val = ws._cells[(r, c)].value if isinstance(cells_dict, dict) else ws.cell(row=r, column=c).value
@@ -1020,17 +1067,11 @@ class ExcelReaderMixin:
                                 continue
                             blk = sheet_layout.block_at(r, c)
                             blk_id = block_index_map.get(id(blk), -1) if blk is not None else -1
-                            row_label = (
-                                ws.cell(row=r, column=blk.label_col).value
-                                if blk is not None
-                                else ws.cell(row=r, column=1).value
-                            )
+                            lbl_c = blk.label_col if blk is not None else 1
+                            lbl_obj = cells_dict.get((r, lbl_c)) if isinstance(cells_dict, dict) else ws.cell(row=r, column=lbl_c)
+                            row_label = lbl_obj.value if lbl_obj is not None else None
                             coord = f"{get_column_letter(c)}{r}"
-                            cached_val = (
-                                eval_rows[r - 1][c - 1]
-                                if (r - 1 < len(eval_rows) and c - 1 < len(eval_rows[r - 1]))
-                                else None
-                            )
+                            cached_val = eval_map.get((r, c))
 
                             is_fml = isinstance(val, str) and val.startswith("=")
                             if is_fml:
@@ -1047,8 +1088,7 @@ class ExcelReaderMixin:
                                 # Catch circular self-references & invalid 1-argument NPV() directly as error_cells
                                 s_no_str = re.sub(r'"[^"]*"', '""', val.strip())
                                 col_let = get_column_letter(c)
-                                self_pat = rf"(?<![A-Za-z0-9_!'$])\$?{col_let}\$?{r}(?![A-Za-z0-9_])"
-                                if re.search(self_pat, s_no_str, re.IGNORECASE):
+                                if self._has_same_sheet_self_reference(s_no_str, col_let, r):
                                     error_cells.append({
                                         "sheet_name": ws.title,
                                         "cell": coord,
@@ -1058,7 +1098,7 @@ class ExcelReaderMixin:
                                         "cached_value": cached_val,
                                         "reason": f"Self-referencing circular formula ({coord} references itself)",
                                     })
-                                if re.search(r"(?<![A-Za-z0-9_])NPV\s*\(\s*[^,()]+\s*\)", s_no_str, re.IGNORECASE):
+                                if self._has_invalid_1arg_npv(s_no_str):
                                     error_cells.append({
                                         "sheet_name": ws.title,
                                         "cell": coord,
@@ -1078,9 +1118,7 @@ class ExcelReaderMixin:
                                         "cached_value": cached_val,
                                         "reason": "Invalid quote syntax in Excel formula (backslash-escaped \\\" or standalone single-quoted string literal); Excel requires double quotes \"...\"",
                                     })
-                                if (blk is None or blk.kind == "DATA_TABLE") and re.search(
-                                    r"\bCOLUMN\s*\(\s*\)\s*[-+]\s*\d+(?:\.\d+)?", s_no_str, re.IGNORECASE
-                                ):
+                                if (blk is None or blk.kind == "DATA_TABLE") and FRAGILE_COLUMN_OFFSET_RE.search(s_no_str):
                                     fragile_column_warnings.append(f"{ws.title}!{coord}")
                             elif isinstance(val, (int, float)) and not isinstance(val, bool):
                                 # Layout-agnostic literal filtering: skip TITLE_BLOCK, SECTION_BANNER,

@@ -82,9 +82,11 @@ def _verify_python_imports(python_bin: Path) -> tuple[bool, str]:
 
 
 def _atomic_write_0600(target: Path, content: str) -> None:
+    if target.is_symlink():
+        raise PermissionError(f"Refusing to write symlinked target: '{target}'.")
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = target.parent / f".{target.name}.{uuid.uuid4().hex}.tmp"
-    fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(content)
@@ -123,18 +125,22 @@ def _render_mcp_config(
                 for arg in entry["args"]
             ]
 
-    if not reset_config and existing_config_path.is_file():
+    if not reset_config and existing_config_path.is_file() and not existing_config_path.is_symlink():
         try:
             existing_doc = json.loads(existing_config_path.read_text(encoding="utf-8"))
-            existing_srv = (existing_doc.get("mcpServers") or {}).get(server_key)
+            existing_servers = existing_doc.get("mcpServers") if isinstance(existing_doc, dict) else None
+            existing_srv = existing_servers.get(server_key) if isinstance(existing_servers, dict) else None
             target_srv = servers.get(server_key)
             if isinstance(existing_srv, dict) and isinstance(target_srv, dict):
-                if isinstance(existing_srv.get("timeoutSeconds"), int):
-                    target_srv["timeoutSeconds"] = existing_srv["timeoutSeconds"]
+                raw_to = existing_srv.get("timeoutSeconds")
+                if isinstance(raw_to, int) and not isinstance(raw_to, bool):
+                    target_srv["timeoutSeconds"] = raw_to
+                existing_env = existing_srv.get("env")
                 merged_env = dict(target_srv.get("env") or {})
-                for ek, ev in (existing_srv.get("env") or {}).items():
-                    if isinstance(ek, str) and isinstance(ev, str):
-                        merged_env[ek] = ev
+                if isinstance(existing_env, dict):
+                    for ek, ev in existing_env.items():
+                        if isinstance(ek, str) and isinstance(ev, str):
+                            merged_env[ek] = ev
                 target_srv["env"] = merged_env
         except (OSError, json.JSONDecodeError) as exc:
             print(f"Warning: could not merge existing '{existing_config_path}': {exc}", file=sys.stderr)
@@ -235,14 +241,20 @@ def main(argv: list[str] | None = None) -> int:
         removed: list[str] = []
         for slug in PLUGIN_SLUGS:
             target = plugins_dst_root / slug
-            if target.exists():
+            if target.is_symlink() or target.exists():
                 if not args.dry_run:
-                    shutil.rmtree(target)
+                    if target.is_symlink():
+                        target.unlink()
+                    else:
+                        shutil.rmtree(target)
                 removed.append(str(target))
         skill_target = skills_dst_root / SKILL_SLUG
-        if skill_target.exists():
+        if skill_target.is_symlink() or skill_target.exists():
             if not args.dry_run:
-                shutil.rmtree(skill_target)
+                if skill_target.is_symlink():
+                    skill_target.unlink()
+                else:
+                    shutil.rmtree(skill_target)
             removed.append(str(skill_target))
         print(json.dumps({"status": "dry_run_uninstall" if args.dry_run else "uninstalled", "removed": removed}, indent=2))
         return 0
@@ -296,6 +308,7 @@ def main(argv: list[str] | None = None) -> int:
         dst_cfg = dst_pdir / "mcp_config.json"
         server_key = PRIMARY_SERVER_KEYS[slug]
 
+        had_existing_cfg = dst_cfg.is_file() and not dst_cfg.is_symlink()
         rendered_cfg = _render_mcp_config(
             template_path=tpl_cfg,
             existing_config_path=dst_cfg,
@@ -307,17 +320,16 @@ def main(argv: list[str] | None = None) -> int:
 
         if not args.dry_run:
             _copy_tree_clean(src_pdir, dst_pdir, skip_names={"mcp_config.example.json"})
-            if dst_cfg.is_file():
+            if had_existing_cfg:
                 bak = dst_pdir / "mcp_config.json.bak"
-                shutil.copy2(dst_cfg, bak)
-                os.chmod(bak, 0o600)
+                _atomic_write_0600(bak, dst_cfg.read_text(encoding="utf-8"))
             _atomic_write_0600(dst_cfg, json.dumps(rendered_cfg, indent=2) + "\n")
 
         summary["plugins"][slug] = {
             "target_dir": str(dst_pdir),
             "mcp_config": str(dst_cfg),
             "customization_uri": f"customization://{slug}",
-            "preserved_existing_env": bool(dst_cfg.is_file() and not args.reset_config),
+            "preserved_existing_env": bool(had_existing_cfg and not args.reset_config),
         }
 
     src_skill = ANTIGRAVITY_DIR / "skills" / SKILL_SLUG

@@ -281,11 +281,6 @@ class AppleScriptWordMixin:
         except Exception:
             return "", prev_front or ""
 
-    async def _preflight_word_background_state(self, prev_front: str = "") -> str:
-        """Single osascript pre-flight: capture frontmost app and hide idle Word if not frontmost with 0 user docs."""
-        prev_app, _ = await self._preflight_word_frontmost_state(prev_front)
-        return prev_app
-
     def _matches_open_word_doc(self, doc_name: str, doc_full: str, target_resolved: Path) -> bool:
         """Match an open Word document by full path (including macOS HFS paths) before basename fallback."""
         target_str = str(target_resolved)
@@ -306,9 +301,7 @@ class AppleScriptWordMixin:
                 set uSep to character id 31
                 set rSep to character id 30
                 set outRows to {}
-                tell application "System Events"
-                    if not (exists process "Microsoft Word") then return ""
-                end tell
+                if application "Microsoft Word" is not running then return ""
                 tell application "Microsoft Word"
                     try
                         set wCount to count of windows
@@ -769,9 +762,11 @@ class AppleScriptWordMixin:
                 set selStart to -1
                 set selEnd to -1
                 try
-                    set selText to content of text object of selection
-                    set selStart to selection start of selection
-                    set selEnd to selection end of selection
+                    if (name of active document) is docName then
+                        set selText to content of text object of selection
+                        set selStart to selection start of selection
+                        set selEnd to selection end of selection
+                    end if
                 end try
 
                 set tableBlocks to {}
@@ -924,6 +919,9 @@ class AppleScriptWordMixin:
                 if writeMode is "replace_all" then
                     set content of text object of targetDoc to bodyText
                 else if writeMode is "insert_at_selection" then
+                    if (name of active document) is not (name of targetDoc) then
+                        error "Cannot use insert_at_selection on background document '" & (name of targetDoc) & "' while '" & (name of active document) & "' is active. Use mode='append', 'prepend', or 'replace_all'."
+                    end if
                     if addBreak then
                         insert text (bodyText & return) at selection
                     else
@@ -1010,8 +1008,6 @@ class AppleScriptWordMixin:
         self, document_name: Optional[str]
     ) -> str:
         """Verify an in-place live Word save/save-on-close targets a saved file allowed by write fences."""
-        from utils.validators import assert_safe_write_path
-
         probe_script = """
         on run argv
             set targetName to item 1 of argv
@@ -1055,8 +1051,7 @@ class AppleScriptWordMixin:
                 "pass an explicit file_path to word_live_save (or save_changes='no' on close)."
             )
         posix_path = self._normalize_office_full_name(doc_full)
-        safe_path = assert_safe_write_path(Path(posix_path))
-        return str(safe_path)
+        return self._verify_live_inplace_write_path(posix_path, doc_label)
 
     async def save_word_document(
         self,
@@ -1150,7 +1145,19 @@ class AppleScriptWordMixin:
                 end if
                 if bgMode is not "off" and (prevCol or (not wasFrontmost)) then
                     try
-                        set collapsed of (active window of targetDoc) to true
+                        set targetWin to active window of targetDoc
+                        if bgMode is "strict" then
+                            try
+                                set visible of targetWin to false
+                                if visible of targetWin is true then
+                                    set collapsed of targetWin to true
+                                end if
+                            on error
+                                set collapsed of targetWin to true
+                            end try
+                        else
+                            set collapsed of targetWin to true
+                        end if
                     end try
                 end if
             end tell
@@ -1172,7 +1179,7 @@ class AppleScriptWordMixin:
                 args=[document_name or "", resolved_path, fmt_key, bg_mode],
                 timeout=30.0,
             )
-        except Exception:
+        except BaseException:
             if created_placeholder and target_path_obj is not None and target_path_obj.exists():
                 try:
                     if target_path_obj.stat().st_size == 0:

@@ -49,7 +49,15 @@ def _is_mcp_server_repo(target: Path) -> bool:
 def _validate_workspace(raw_workspace: str) -> tuple[Path | None, str | None, str | None]:
     if not raw_workspace or not raw_workspace.strip():
         return None, "HARD_STOP_EMPTY_WORKSPACE", "Workspace path cannot be empty."
+    if "\x00" in raw_workspace:
+        return None, "HARD_STOP_INVALID_WORKSPACE", "Workspace path contains an invalid null byte."
     resolved = Path(raw_workspace).expanduser().resolve()
+    if resolved.exists() and not resolved.is_dir():
+        return (
+            resolved,
+            "HARD_STOP_NOT_A_DIRECTORY",
+            f"Workspace path '{resolved}' exists and is not a directory.",
+        )
     home = Path.home().resolve()
     disallowed_exact: set[Path] = {
         Path("/").resolve(),
@@ -110,7 +118,7 @@ def build_work_agent_rule(
     deliverables_dir = f"{ws_str}/deliverables" if layout == "structured" else ws_str
 
     if persona == "finance":
-        header_title = "# SYSTEM: UNIVERSAL STERLING ENGINE v3.4.1 + FRONTIER (FINANCE & M365 SPECIALIST)"
+        header_title = "# SYSTEM: UNIVERSAL STERLING ENGINE v3.4.2 + FRONTIER (FINANCE & M365 SPECIALIST)"
         intro = (
             f'You are a Principal Financial Modeling, Corporate Valuation, and Microsoft 365 Specialist operating inside the `"{ws_name}"` '
             "workspace on Antigravity (Frontier model environment). You execute 15 to 30 worksheet model analysis, institutional "
@@ -305,6 +313,21 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 1
 
+    agents_dir = ws_path / ".agents"
+    rules_dir = agents_dir / "rules"
+    for sym_check in (agents_dir, rules_dir, hidden_rule):
+        if sym_check.is_symlink():
+            print(
+                json.dumps(
+                    {
+                        "status": "HARD_STOP_SYMLINK_TARGET",
+                        "error": f"Refusing to write through symlinked path '{sym_check}'.",
+                    },
+                    indent=2,
+                )
+            )
+            return 2
+
     ws_path.mkdir(parents=True, exist_ok=True)
     hidden_rule.parent.mkdir(parents=True, exist_ok=True)
     hidden_rule.write_text(rule_text, encoding="utf-8")
@@ -317,6 +340,17 @@ def main(argv: list[str] | None = None) -> int:
             d.mkdir(parents=True, exist_ok=True)
             created_dirs.append(str(d))
         gi_path = ws_path / ".gitignore"
+        if gi_path.is_symlink():
+            print(
+                json.dumps(
+                    {
+                        "status": "HARD_STOP_SYMLINK_TARGET",
+                        "error": f"Refusing to modify symlinked .gitignore '{gi_path}'.",
+                    },
+                    indent=2,
+                )
+            )
+            return 2
         gi_entries = ["~$*", "*.tmp", ".DS_Store"]
         existing_lines = gi_path.read_text(encoding="utf-8").splitlines() if gi_path.is_file() else []
         missing = [e for e in gi_entries if e not in existing_lines]

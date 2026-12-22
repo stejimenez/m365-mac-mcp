@@ -12,11 +12,12 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import re
 from typing import Any
 from urllib.parse import unquote, urlparse
 import uuid
 
-VERSION = "3.4.1"
+VERSION = "3.4.2"
 PLUGIN_DIRNAME = "word-ppt-365-mcp-sjr"
 PLUGIN_DISPLAY_NAME = "Sjr Word and PPT 365 MCP"
 SERVER_KEY = "word-ppt"
@@ -248,6 +249,8 @@ def read_settings(
         "pptTemplates": [],
     }
 
+    if cfg_file.is_symlink():
+        raise PermissionError(f"Refusing to read symlinked config file: '{cfg_file}'.")
     if not cfg_file.is_file():
         tpls = _discover_templates("", home)
         base_discovery["wordTemplates"] = tpls["word"]
@@ -334,6 +337,8 @@ def read_settings(
 
 
 def _validate_int_range(name: str, raw: Any, lo: int, hi: int, *, allow_empty: bool = False) -> str:
+    if isinstance(raw, bool):
+        raise ValueError(f"{name} must be an integer between {lo} and {hi} (got '{raw}').")
     s = str(raw if raw is not None else "").strip()
     if not s:
         if allow_empty:
@@ -341,13 +346,27 @@ def _validate_int_range(name: str, raw: Any, lo: int, hi: int, *, allow_empty: b
         raise ValueError(f"{name} is required.")
     if "\x00" in s:
         raise ValueError(f"{name} contains an invalid null byte.")
-    try:
-        val = int(float(s))
-    except ValueError as exc:
-        raise ValueError(f"{name} must be an integer between {lo} and {hi} (got '{s}').") from exc
+    if not re.fullmatch(r"[+-]?\d+", s):
+        raise ValueError(f"{name} must be an integer between {lo} and {hi} (got '{s}').")
+    val = int(s)
     if val < lo or val > hi:
         raise ValueError(f"{name} must be between {lo} and {hi} (got {val}).")
     return str(val)
+
+
+def _validate_bool_str(name: str, raw: Any, default: str) -> str:
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        return "true" if raw else "false"
+    s = str(raw).strip().lower()
+    if not s:
+        return default
+    if s in ("true", "1", "yes", "on"):
+        return "true"
+    if s in ("false", "0", "no", "off"):
+        return "false"
+    raise ValueError(f"Invalid {name}='{raw}'. Allowed values: true, false.")
 
 
 def _validate_choice(name: str, raw: Any, allowed: tuple[str, ...], *, case: str = "preserve") -> str:
@@ -382,12 +401,14 @@ def _atomic_write_json_0600(target: Path, doc: dict[str, Any], *, max_backups: i
             return
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         bak_path = parent / f".{target.name}.{stamp}.bak"
-        fd_bak = os.open(str(bak_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        try:
-            os.write(fd_bak, old_bytes)
-            os.fsync(fd_bak)
-        finally:
-            os.close(fd_bak)
+        if bak_path.is_symlink():
+            raise PermissionError(f"Refusing to write symlinked backup file: '{bak_path}'.")
+        bak_flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+        fd_bak = os.open(str(bak_path), bak_flags, 0o600)
+        with os.fdopen(fd_bak, "wb") as fh_bak:
+            fh_bak.write(old_bytes)
+            fh_bak.flush()
+            os.fsync(fh_bak.fileno())
         os.chmod(bak_path, 0o600)
         backups = sorted(parent.glob(f".{target.name}.*.bak"), key=lambda p: p.name)
         for stale in backups[:-max_backups]:
@@ -399,16 +420,16 @@ def _atomic_write_json_0600(target: Path, doc: dict[str, Any], *, max_backups: i
     tmp_path = parent / f".{target.name}.tmp.{uuid.uuid4().hex[:8]}"
     fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
-        os.write(fd, serialized)
-        os.fsync(fd)
-    except Exception:
-        os.close(fd)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(serialized)
+            fh.flush()
+            os.fsync(fh.fileno())
+    except BaseException:
         try:
             tmp_path.unlink()
         except OSError:
             pass
         raise
-    os.close(fd)
     os.chmod(tmp_path, 0o600)
     os.replace(str(tmp_path), str(target))
 
@@ -423,6 +444,8 @@ def save_settings(
     home, cfg_file, projs = _resolve_roots(
         home_dir=home_dir, config_path=config_path, projects_dir=projects_dir
     )
+    if cfg_file.is_symlink():
+        raise PermissionError(f"Refusing to write symlinked config file: '{cfg_file}'.")
     if not cfg_file.is_file():
         raise FileNotFoundError(f"Config file not found: '{cfg_file}'.")
 
@@ -439,8 +462,8 @@ def save_settings(
     bg_mode = _validate_choice("M365_MCP_BACKGROUND_MODE", updates.get("M365_MCP_BACKGROUND_MODE", "no_focus"), VALID_BACKGROUND_MODES, case="lower")
     log_level = _validate_choice("M365_MCP_LOG_LEVEL", updates.get("M365_MCP_LOG_LEVEL", "WARNING"), VALID_LOG_LEVELS, case="upper")
     debug_log = _validate_path_str("M365_MCP_DEBUG_LOG", updates.get("M365_MCP_DEBUG_LOG", ""))
-    enable_as = _validate_choice("M365_MCP_ENABLE_APPLESCRIPT", _normalize_bool_str(updates.get("M365_MCP_ENABLE_APPLESCRIPT", "true"), "true"), VALID_BOOL_STRS, case="lower")
-    restrict_write = _validate_choice("M365_MCP_RESTRICT_WRITE_TO_PROJECT_DIR", _normalize_bool_str(updates.get("M365_MCP_RESTRICT_WRITE_TO_PROJECT_DIR", "false"), "false"), VALID_BOOL_STRS, case="lower")
+    enable_as = _validate_bool_str("M365_MCP_ENABLE_APPLESCRIPT", updates.get("M365_MCP_ENABLE_APPLESCRIPT", "true"), "true")
+    restrict_write = _validate_bool_str("M365_MCP_RESTRICT_WRITE_TO_PROJECT_DIR", updates.get("M365_MCP_RESTRICT_WRITE_TO_PROJECT_DIR", "false"), "false")
     max_docs = _validate_int_range("M365_MCP_MAX_DOCUMENTS", updates.get("M365_MCP_MAX_DOCUMENTS", ""), 1, 200, allow_empty=True)
     max_ppts = _validate_int_range("M365_MCP_MAX_PRESENTATIONS", updates.get("M365_MCP_MAX_PRESENTATIONS", ""), 1, 200, allow_empty=True)
     max_mb = _validate_int_range("M365_MCP_MAX_UNCOMPRESSED_MB", updates.get("M365_MCP_MAX_UNCOMPRESSED_MB", ""), 10, 5000, allow_empty=True)

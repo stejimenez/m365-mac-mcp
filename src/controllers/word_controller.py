@@ -104,14 +104,9 @@ class WordController(HandleLockMixin):
         resolved = self._resolve_document_id(document_id)
         return self.active_documents[resolved]
 
-    async def _save_working_copy(self, entry: Dict[str, Any], force: bool = False) -> None:
-        """Mark document dirty and defer disk serialization until save_document/export (or force=True)."""
-        if not force:
-            entry["dirty"] = True
-            return
-        doc = entry["docx_object"]
-        target = Path(entry["working_path"])
-        await asyncio.to_thread(atomic_save_via_temp, doc.save, target)
+    async def _save_working_copy(self, entry: Dict[str, Any]) -> None:
+        """Mark document dirty and defer disk serialization until save_document/export."""
+        entry["dirty"] = True
 
     # ------------------------------------------------------------------
     # Create / Open / Close
@@ -241,6 +236,14 @@ class WordController(HandleLockMixin):
                     file_path=str(converted),
                     file_format="docx",
                 )
+                doc = await asyncio.to_thread(Document, str(converted))
+            except BaseException:
+                if converted.exists():
+                    try:
+                        converted.unlink()
+                    except OSError:
+                        pass
+                raise
             finally:
                 if live_name and not was_already_open:
                     try:
@@ -252,7 +255,6 @@ class WordController(HandleLockMixin):
                         staged_doc.unlink()
                     except OSError:
                         pass
-            doc = await asyncio.to_thread(Document, str(converted))
             working_path = converted
             temp_file = converted
             self._owned_temp_files.add(converted)
@@ -260,7 +262,15 @@ class WordController(HandleLockMixin):
             tpl_source = open_office_template(resolved)
             doc = await asyncio.to_thread(Document, tpl_source)
             staged_tpl = self.temp_dir / f"{document_id}_template.docx"
-            await asyncio.to_thread(doc.save, str(staged_tpl))
+            try:
+                await asyncio.to_thread(doc.save, str(staged_tpl))
+            except BaseException:
+                if staged_tpl.exists():
+                    try:
+                        staged_tpl.unlink()
+                    except OSError:
+                        pass
+                raise
             working_path = staged_tpl
             temp_file = staged_tpl
             self._owned_temp_files.add(staged_tpl)
@@ -345,90 +355,94 @@ class WordController(HandleLockMixin):
         """Read indexed paragraphs, tables, styles, and non-empty metadata from a Word document (paginated to protect context)."""
         document_id = self._resolve_document_id(document_id)
         entry = self._get_entry(document_id)
-        doc = entry["docx_object"]
-
-        total_paras = len(doc.paragraphs)
         start_idx = max(0, int(start_paragraph))
         para_cap = max(1, int(max_paragraphs))
-        end_idx = min(total_paras, start_idx + para_cap)
 
-        paragraphs = []
-        for idx in range(start_idx, end_idx):
-            para = doc.paragraphs[idx]
-            style_name = para.style.name if para.style else "Normal"
-            item: Dict[str, Any] = {
-                "index": idx,
-                "text": para.text,
-            }
-            if style_name and style_name != "Normal":
-                item["style"] = style_name
-            paragraphs.append(item)
+        async with self._get_handle_lock(document_id):
+            if document_id not in self.active_documents:
+                raise ValueError(f"Document '{document_id}' was closed before read completed.")
+            doc = entry["docx_object"]
 
-        truncated = end_idx < total_paras
-        result: Dict[str, Any] = {
-            "status": "success",
-            "document_id": document_id,
-            "file_path": entry["metadata"]["file_path"],
-            "paragraph_count": total_paras,
-            "paragraphs": paragraphs,
-        }
-        if truncated or start_idx > 0:
-            result["returned_paragraphs"] = len(paragraphs)
-            result["start_paragraph"] = start_idx
-        if truncated:
-            result["truncated"] = True
-            result["pagination_hint"] = (
-                f"Showing paragraphs {start_idx}..{end_idx - 1} of {total_paras}. "
-                f"Pass start_paragraph={end_idx} to read the next slice."
-            )
-        if include_full_text:
-            result["full_text"] = "\n".join(p["text"] for p in paragraphs)
+            total_paras = len(doc.paragraphs)
+            end_idx = min(total_paras, start_idx + para_cap)
 
-        if include_tables:
-            tables = []
-            max_tbl_rows = 100
-            for t_idx, table in enumerate(doc.tables):
-                total_t_rows = len(table.rows)
-                rows_data = [
-                    [cell.text for cell in row.cells]
-                    for row in table.rows[:max_tbl_rows]
-                ]
-                tbl_entry: Dict[str, Any] = {
-                    "table_index": t_idx,
-                    "rows": total_t_rows,
-                    "columns": len(table.columns),
-                    "data": rows_data,
+            paragraphs = []
+            for idx in range(start_idx, end_idx):
+                para = doc.paragraphs[idx]
+                style_name = para.style.name if para.style else "Normal"
+                item: Dict[str, Any] = {
+                    "index": idx,
+                    "text": para.text,
                 }
-                if total_t_rows > max_tbl_rows:
-                    tbl_entry["truncated"] = True
-                    tbl_entry["returned_rows"] = len(rows_data)
-                if table.style and table.style.name:
-                    tbl_entry["style"] = table.style.name
-                tables.append(tbl_entry)
-            result["table_count"] = len(tables)
-            if tables:
-                result["tables"] = tables
+                if style_name and style_name != "Normal":
+                    item["style"] = style_name
+                paragraphs.append(item)
 
-        if include_styles:
-            result["available_styles"] = sorted(
-                {s.name for s in doc.styles if s.name}
-            )
-
-        if include_metadata:
-            cp = doc.core_properties
-            raw_props = {
-                "title": cp.title or "",
-                "author": cp.author or "",
-                "subject": cp.subject or "",
-                "keywords": cp.keywords or "",
-                "comments": cp.comments or "",
-                "created": cp.created,
-                "modified": cp.modified,
-                "last_modified_by": cp.last_modified_by or "",
+            truncated = end_idx < total_paras
+            result: Dict[str, Any] = {
+                "status": "success",
+                "document_id": document_id,
+                "file_path": entry["metadata"]["file_path"],
+                "paragraph_count": total_paras,
+                "paragraphs": paragraphs,
             }
-            props = {k: v for k, v in raw_props.items() if v not in (None, "")}
-            if props:
-                result["properties"] = props
+            if truncated or start_idx > 0:
+                result["returned_paragraphs"] = len(paragraphs)
+                result["start_paragraph"] = start_idx
+            if truncated:
+                result["truncated"] = True
+                result["pagination_hint"] = (
+                    f"Showing paragraphs {start_idx}..{end_idx - 1} of {total_paras}. "
+                    f"Pass start_paragraph={end_idx} to read the next slice."
+                )
+            if include_full_text:
+                result["full_text"] = "\n".join(p["text"] for p in paragraphs)
+
+            if include_tables:
+                tables = []
+                max_tbl_rows = 100
+                for t_idx, table in enumerate(doc.tables):
+                    total_t_rows = len(table.rows)
+                    rows_data = [
+                        [cell.text for cell in row.cells]
+                        for row in table.rows[:max_tbl_rows]
+                    ]
+                    tbl_entry: Dict[str, Any] = {
+                        "table_index": t_idx,
+                        "rows": total_t_rows,
+                        "columns": len(table.columns),
+                        "data": rows_data,
+                    }
+                    if total_t_rows > max_tbl_rows:
+                        tbl_entry["truncated"] = True
+                        tbl_entry["returned_rows"] = len(rows_data)
+                    if table.style and table.style.name:
+                        tbl_entry["style"] = table.style.name
+                    tables.append(tbl_entry)
+                result["table_count"] = len(tables)
+                if tables:
+                    result["tables"] = tables
+
+            if include_styles:
+                result["available_styles"] = sorted(
+                    {s.name for s in doc.styles if s.name}
+                )
+
+            if include_metadata:
+                cp = doc.core_properties
+                raw_props = {
+                    "title": cp.title or "",
+                    "author": cp.author or "",
+                    "subject": cp.subject or "",
+                    "keywords": cp.keywords or "",
+                    "comments": cp.comments or "",
+                    "created": cp.created,
+                    "modified": cp.modified,
+                    "last_modified_by": cp.last_modified_by or "",
+                }
+                props = {k: v for k, v in raw_props.items() if v not in (None, "")}
+                if props:
+                    result["properties"] = props
 
         return sanitize_for_json(result)
 
@@ -576,26 +590,31 @@ class WordController(HandleLockMixin):
             return replace_text
 
         def _replace_in_paragraph(para) -> int:
-            count = 0
-            # Fast path: replace within individual runs to preserve run-level formatting
-            run_hits = False
-            for run in para.runs:
-                if run.text and pattern.search(run.text):
-                    new_txt, n = pattern.subn(_literal_repl, run.text)
-                    run.text = new_txt
-                    count += n
-                    run_hits = True
-            # Fallback: text spans multiple runs
-            if not run_hits and para.text and pattern.search(para.text):
-                new_txt, n = pattern.subn(_literal_repl, para.text)
-                if para.runs:
-                    para.runs[0].text = new_txt
-                    for r in para.runs[1:]:
-                        r.text = ""
-                else:
-                    para.text = new_txt
-                count += n
-            return count
+            full_text = para.text
+            if not full_text:
+                return 0
+            full_count = len(pattern.findall(full_text))
+            if full_count == 0:
+                return 0
+            run_count = sum(len(pattern.findall(r.text)) for r in para.runs if r.text)
+            # Fast path: every occurrence sits cleanly inside a single run (preserves run formatting)
+            if run_count == full_count and para.runs:
+                count = 0
+                for run in para.runs:
+                    if run.text and pattern.search(run.text):
+                        new_txt, n = pattern.subn(_literal_repl, run.text)
+                        run.text = new_txt
+                        count += n
+                return count
+            # Cross-run match (alone or mixed with single-run matches): replace across merged paragraph text
+            new_txt, n = pattern.subn(_literal_repl, full_text)
+            if para.runs:
+                para.runs[0].text = new_txt
+                for r in para.runs[1:]:
+                    r.text = ""
+            else:
+                para.text = new_txt
+            return n
 
         async with self._get_handle_lock(document_id):
             doc = entry["docx_object"]
@@ -956,6 +975,8 @@ class WordController(HandleLockMixin):
         entry = self._get_entry(document_id)
         doc = entry["docx_object"]
         fmt = format.lower().lstrip(".")
+        if fmt not in ("docx", "pdf", "rtf", "txt", "doc"):
+            raise ValueError(f"Unsupported format: '{format}'. Supported: docx, pdf, rtf, txt, doc.")
 
         if file_path:
             save_path = resolve_file_path(file_path, must_exist=False, for_write=True)
@@ -965,9 +986,13 @@ class WordController(HandleLockMixin):
                     "Document has no saved path yet; provide file_path to save."
                 )
             save_path = assert_safe_write_path(Path(entry["working_path"]))
+            if fmt != "docx" and save_path.suffix.lower() != f".{fmt}":
+                save_path = assert_safe_write_path(save_path.with_suffix(f".{fmt}"))
 
         if not save_path.suffix:
-            save_path = save_path.with_suffix(f".{fmt}")
+            save_path = assert_safe_write_path(
+                save_path.with_suffix(f".{fmt}"), raw_input=file_path
+            )
         save_path.parent.mkdir(parents=True, exist_ok=True)
 
         if fmt == "docx":
@@ -994,6 +1019,8 @@ class WordController(HandleLockMixin):
                 except Exception as exc:
                     logger.warning(f"Could not verify live Word open state before save_document: {exc}")
             async with self._get_handle_lock(document_id):
+                if document_id not in self.active_documents:
+                    raise ValueError(f"Document '{document_id}' was closed before save could complete.")
                 await asyncio.to_thread(atomic_save_via_temp, doc.save, save_path)
                 entry["working_path"] = save_path
                 entry["metadata"]["file_path"] = str(save_path)
@@ -1254,11 +1281,12 @@ class WordController(HandleLockMixin):
                         right=cell_padding.get("right"),
                     )
 
-                if r_idx == 0 and header_formatting:
-                    fmt = dict(header_formatting)
+                if r_idx == 0:
+                    fmt = dict(header_formatting) if header_formatting else {}
                     if column_alignments and c_idx < len(column_alignments) and "alignment" not in fmt:
                         fmt["alignment"] = column_alignments[c_idx]
-                    self._apply_cell_formatting(cell, fmt)
+                    if fmt:
+                        self._apply_cell_formatting(cell, fmt)
                 elif r_idx > 0:
                     fmt = dict(body_formatting) if body_formatting else {}
                     if alternating_row_color and (r_idx % 2 == 0) and "bg_color" not in fmt:

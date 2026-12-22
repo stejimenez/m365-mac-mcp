@@ -21,7 +21,13 @@ from utils.validators import (
 )
 
 logger = setup_logger(__name__)
-from integrations.applescript.base import FocusCollisionError, _GS, _RS, _US
+from integrations.applescript.base import (
+    FocusCollisionError,
+    _AS_EXCEL_CALC_PRESERVE_SAVED,
+    _GS,
+    _RS,
+    _US,
+)
 
 class AppleScriptExcelCoreMixin:
     """Live Microsoft Excel workbook, worksheet, view-state, and table-style automation."""
@@ -214,38 +220,21 @@ class AppleScriptExcelCoreMixin:
             existing = await self.find_open_excel_workbook_by_path(target_str)
             if existing is not None:
                 wb_name = str(existing.get("name") or resolved.name)
-                calc_script = """
+                calc_script = (
+                    """
                 on run argv
                     set wbTarget to item 1 of argv
                     set shouldActivate to (item 2 of argv) is "true"
                     tell application "Microsoft Excel"
                         if shouldActivate then activate
-                        set cleanWbs to {}
-                        try
-                            repeat with wIdx from 1 to (count of workbooks)
-                                try
-                                    set wChk to workbook wIdx
-                                    if (saved of wChk) is true then
-                                        set end of cleanWbs to (name of wChk) as text
-                                    end if
-                                end try
-                            end repeat
-                        end try
-                        try
-                            calculate
-                        end try
-                        repeat with wClean in cleanWbs
-                            try
-                                set wObj to workbook (wClean as text)
-                                if (saved of wObj) is false then
-                                    set saved of wObj to true
-                                end if
-                            end try
-                        end repeat
+"""
+                    + _AS_EXCEL_CALC_PRESERVE_SAVED
+                    + """
                         return name of active sheet of workbook wbTarget
                     end tell
                 end run
                 """
+                )
                 active_sh = ""
                 try:
                     active_sh = await self.execute_applescript(
@@ -253,6 +242,8 @@ class AppleScriptExcelCoreMixin:
                         args=[wb_name, "true" if effective_activate else "false"],
                         timeout=15.0,
                     )
+                except (TimeoutError, PermissionError):
+                    raise
                 except Exception:
                     active_sh = str(existing.get("active_sheet") or "")
                 return {
@@ -299,7 +290,8 @@ class AppleScriptExcelCoreMixin:
                     found = await self.find_open_excel_workbook_by_path(target_str)
                     if found is not None:
                         wb_name = str(found.get("name") or resolved.name)
-                        calc_script = """
+                        calc_script = (
+                            """
                         on run argv
                             set wbTarget to item 1 of argv
                             set bgMode to item 2 of argv
@@ -337,28 +329,9 @@ class AppleScriptExcelCoreMixin:
                                         end try
                                     end try
                                 end if
-                                set cleanWbs to {}
-                                try
-                                    repeat with wIdx from 1 to (count of workbooks)
-                                        try
-                                            set wChk to workbook wIdx
-                                            if (saved of wChk) is true then
-                                                set end of cleanWbs to (name of wChk) as text
-                                            end if
-                                        end try
-                                    end repeat
-                                end try
-                                try
-                                    calculate
-                                end try
-                                repeat with wClean in cleanWbs
-                                    try
-                                        set wObj to workbook (wClean as text)
-                                        if (saved of wObj) is false then
-                                            set saved of wObj to true
-                                        end if
-                                    end try
-                                end repeat
+"""
+                            + _AS_EXCEL_CALC_PRESERVE_SAVED
+                            + """
                                 set activeSh to name of active sheet of workbook wbTarget
                             end tell
                             if bgMode is not "off" and (not wasFrontmost) then
@@ -382,6 +355,7 @@ class AppleScriptExcelCoreMixin:
                             return activeSh
                         end run
                         """
+                        )
                         active_sh = ""
                         try:
                             active_sh = await self.execute_applescript(
@@ -389,6 +363,8 @@ class AppleScriptExcelCoreMixin:
                                 args=[wb_name, bg_mode, prev_front, prev_front_app],
                                 timeout=15.0,
                             )
+                        except (TimeoutError, PermissionError):
+                            raise
                         except Exception:
                             active_sh = str(found.get("active_sheet") or "")
                         return {
@@ -401,6 +377,8 @@ class AppleScriptExcelCoreMixin:
                             "background_mode": bg_mode,
                             "method": "launchservices+applescript",
                         }
+            except (TimeoutError, PermissionError):
+                raise
             except Exception as exc:
                 logger.warning(f"LaunchServices open_excel_file fallback to AppleScript: {exc}")
 
@@ -480,28 +458,7 @@ class AppleScriptExcelCoreMixin:
                             end try
                         end try
                     end if
-                    set cleanWbs to {}
-                    try
-                        repeat with wIdx from 1 to (count of workbooks)
-                            try
-                                set wChk to workbook wIdx
-                                if (saved of wChk) is true then
-                                    set end of cleanWbs to (name of wChk) as text
-                                end if
-                            end try
-                        end repeat
-                    end try
-                    try
-                        calculate
-                    end try
-                    repeat with wClean in cleanWbs
-                        try
-                            set wObj to workbook (wClean as text)
-                            if (saved of wObj) is false then
-                                set saved of wObj to true
-                            end if
-                        end try
-                    end repeat
+""" + _AS_EXCEL_CALC_PRESERVE_SAVED + """
                     set activeSh to name of active sheet of wb
                     try
                         set screen updating to prevScreen
@@ -1209,15 +1166,8 @@ class AppleScriptExcelCoreMixin:
             "method": "applescript",
         }
 
-    @classmethod
-    def _normalize_excel_full_name(cls, raw_full_name: str) -> str:
-        """Convert macOS HFS path ('Macintosh HD:Users:...') to POSIX ('/Users/...') for path matching."""
-        return cls._normalize_office_full_name(raw_full_name)
-
     async def find_open_excel_workbook_by_path(self, file_path: str) -> Optional[Dict[str, Any]]:
         """Return matching open live Excel workbook metadata if `file_path` is currently open in Excel (fast 1-script header scan)."""
-        if not await self.is_app_running(self.excel_app):
-            return None
         target = Path(file_path).expanduser().resolve()
         target_str = str(target)
         target_name = target.name.lower()
@@ -1226,6 +1176,7 @@ class AppleScriptExcelCoreMixin:
         on run argv
             set us to character id 31
             set rs to character id 30
+            if application "Microsoft Excel" is not running then return ""
             set outRows to {}
             tell application "Microsoft Excel"
                 set wbCount to 0
@@ -1280,7 +1231,7 @@ class AppleScriptExcelCoreMixin:
                 "saved": wb_saved.lower() == "true",
                 "active_sheet": active_sh,
             }
-            norm_full = self._normalize_excel_full_name(wb_full)
+            norm_full = self._normalize_office_full_name(wb_full)
             if norm_full.startswith("/"):
                 try:
                     if str(Path(norm_full).resolve()) == target_str:
@@ -1551,8 +1502,6 @@ class AppleScriptExcelCoreMixin:
         self, workbook_name: Optional[str]
     ) -> str:
         """Verify an in-place live Excel save/save-on-close targets a saved file allowed by write fences."""
-        from utils.validators import assert_safe_write_path
-
         probe_script = """
         on run argv
             set wbTarget to item 1 of argv
@@ -1595,8 +1544,7 @@ class AppleScriptExcelCoreMixin:
                 "pass an explicit file_path to excel_live_save (or save_changes='no' on close)."
             )
         posix_path = self._normalize_office_full_name(wb_full)
-        safe_path = assert_safe_write_path(Path(posix_path))
-        return str(safe_path)
+        return self._verify_live_inplace_write_path(posix_path, wb_label)
 
     async def save_excel_workbook(
         self,
@@ -1725,7 +1673,7 @@ class AppleScriptExcelCoreMixin:
             return savedName & (character id 31) & wbSavedOut
         end run
         """
-        raw_saved = await self.execute_applescript(
+        raw_saved = await self._execute_live_excel_write(
             script,
             args=[
                 workbook_name or "",
@@ -1735,6 +1683,9 @@ class AppleScriptExcelCoreMixin:
                 "true" if recalculate else "false",
             ],
             timeout=30.0,
+            restore_calculation=False,
+            partial_write_possible=False,
+            restore_timeout=2.0,
         )
         s_parts = raw_saved.split(_US)
         saved_name = s_parts[0] if s_parts else ""
@@ -1903,10 +1854,13 @@ class AppleScriptExcelCoreMixin:
             end tell
         end run
         """
-        closed_name = await self.execute_applescript(
+        closed_name = await self._execute_live_excel_write(
             script,
             args=[workbook_name or "", save_changes],
             timeout=20.0,
+            restore_calculation=False,
+            partial_write_possible=False,
+            restore_timeout=2.0,
         )
         return {
             "status": "success",
@@ -1961,10 +1915,13 @@ class AppleScriptExcelCoreMixin:
             end tell
         end run
         """
-        raw = await self.execute_applescript(
+        raw = await self._execute_live_excel_write(
             script,
             args=[workbook_name or "", sheet_name or "", "true" if clear else "false"],
             timeout=15.0,
+            restore_calculation=False,
+            partial_write_possible=False,
+            restore_timeout=2.0,
         )
         parts = raw.split(_US)
         return sanitize_for_json({
@@ -2130,8 +2087,13 @@ class AppleScriptExcelCoreMixin:
             return wbNameOut & (character id 31) & targetView
         end run
         """
-        raw = await self.execute_applescript(
-            script, args=[workbook_name or "", view_name or "", bg_mode], timeout=15.0
+        raw = await self._execute_live_excel_write(
+            script,
+            args=[workbook_name or "", view_name or "", bg_mode],
+            timeout=15.0,
+            restore_calculation=False,
+            partial_write_possible=False,
+            restore_timeout=2.0,
         )
         parts = raw.split(_US)
         return sanitize_for_json({
@@ -2214,7 +2176,7 @@ class AppleScriptExcelCoreMixin:
             end tell
         end run
         """
-        raw = await self.execute_applescript(
+        raw = await self._execute_live_excel_write(
             script,
             args=[
                 workbook_name or "",
@@ -2227,6 +2189,9 @@ class AppleScriptExcelCoreMixin:
                 _tri(show_last_column),
             ],
             timeout=15.0,
+            restore_calculation=False,
+            partial_write_possible=False,
+            restore_timeout=2.0,
         )
         parts = raw.split(_US)
         return sanitize_for_json({

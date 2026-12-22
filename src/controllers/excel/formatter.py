@@ -1,5 +1,6 @@
 """Wall Street auto-coloring, cell/worksheet/batch formatting, named styles, and auto-fit widths."""
 
+import asyncio
 import hashlib
 import io
 import re
@@ -28,7 +29,6 @@ from utils.sheet_layout import (
     INT_COUNT_KEYWORDS,
     MULT_KEYWORDS,
     PAYBACK_KEYWORDS,
-    PCT_KEYWORDS,
     TEXT_STATUS_KEYWORDS,
     analyze_worksheet_layout,
     build_magnitude_spec,
@@ -225,13 +225,19 @@ class ExcelFormatterMixin:
         pair_rules: List[Dict[str, Optional[str]]] = []
         include_cf = True
 
+        def _norm_rgb6(val: Any) -> Optional[str]:
+            norm = cls._normalize_hex_color(val)
+            if not norm:
+                return None
+            return norm[2:] if len(norm) == 8 else norm
+
         def _norm_target_fill(val: Any) -> Optional[str]:
             if val is None:
                 return None
             s = str(val).strip()
             if s == "" or s.lower() == "none":
                 return "NONE"
-            norm = cls._normalize_hex_color(s)
+            norm = _norm_rgb6(s)
             if not norm:
                 raise ValueError(f"Invalid target fill hex color: '{val}'")
             return norm
@@ -241,13 +247,13 @@ class ExcelFormatterMixin:
                 raise ValueError("Each replace_colors entry must be a dict")
             if r.get("include_conditional_formatting") is False:
                 include_cf = False
-            ff = cls._normalize_hex_color(r.get("from_fill") or r.get("from_bg") or r.get("from_fill_color"))
+            ff = _norm_rgb6(r.get("from_fill") or r.get("from_bg") or r.get("from_fill_color"))
             tf = _norm_target_fill(r.get("to_fill", r.get("to_bg", r.get("to_fill_color"))))
-            fn_from = cls._normalize_hex_color(r.get("from_font") or r.get("from_font_color"))
-            fn_to = cls._normalize_hex_color(r.get("to_font") or r.get("to_font_color"))
-            bd_from = cls._normalize_hex_color(r.get("from_border") or r.get("from_border_color"))
-            bd_to = cls._normalize_hex_color(r.get("to_border") or r.get("to_border_color"))
-            tb_from = cls._normalize_hex_color(r.get("from_tab_color"))
+            fn_from = _norm_rgb6(r.get("from_font") or r.get("from_font_color"))
+            fn_to = _norm_rgb6(r.get("to_font") or r.get("to_font_color"))
+            bd_from = _norm_rgb6(r.get("from_border") or r.get("from_border_color"))
+            bd_to = _norm_rgb6(r.get("to_border") or r.get("to_border_color"))
+            tb_from = _norm_rgb6(r.get("from_tab_color"))
             tb_to = _norm_target_fill(r.get("to_tab_color"))
 
             matched_any_pair = False
@@ -677,17 +683,19 @@ class ExcelFormatterMixin:
         entry = self._get_entry(workbook_id)
         workbook_id = entry["metadata"]["workbook_id"]
         async with self._get_wb_lock(workbook_id):
-            return await self._batch_format_workbook_locked(
-                entry, workbook_id, operations, verbose=verbose
+            out, sheets_modified = await asyncio.to_thread(
+                self._batch_format_workbook_sync, entry, workbook_id, operations, verbose
             )
+            await self._save_working_copy(entry, sheet_names=sheets_modified)
+            return out
 
-    async def _batch_format_workbook_locked(
+    def _batch_format_workbook_sync(
         self,
         entry: Dict[str, Any],
         workbook_id: str,
         operations: List[Dict[str, Any]],
         verbose: Optional[bool] = None,
-    ) -> Dict[str, Any]:
+    ) -> Tuple[Dict[str, Any], List[str]]:
         sheet_summaries: List[Dict[str, Any]] = []
         op_warnings: List[str] = []
         total_cells = 0
@@ -744,6 +752,7 @@ class ExcelFormatterMixin:
         # Pre-normalize universal aliases (e.g. {"operation": "auto_color_financial_model", "sheet_name": None})
         # and expand workbook-wide operations (sheet_name=None/"*"/"all") across all worksheets.
         expanded_ops: List[Dict[str, Any]] = []
+        pending_sheet_orders: List[Tuple[Any, Any]] = []
         applied_sheet_order: Optional[List[str]] = None
         applied_active_sheet: Optional[str] = None
         for raw_op in operations:
@@ -776,17 +785,11 @@ class ExcelFormatterMixin:
                 else:
                     op["operation"] = op_alias  # keep unknown alias so warning surfaces cleanly
 
-            # Workbook-level tab ordering / active-sheet sync (no sheet_name required; never expanded per sheet)
+            # Workbook-level tab ordering / active-sheet sync (defer mutation until all ops validate)
             if op.get("sheet_order") is not None or op.get("active_sheet") is not None:
                 wb_sheet_order = op.pop("sheet_order", None)
                 wb_active_sheet = op.pop("active_sheet", None)
-                applied_sheet_order, applied_active_sheet = self._apply_sheet_order(
-                    wb_obj,
-                    sheet_order=wb_sheet_order,
-                    active_sheet=wb_active_sheet,
-                )
-                self._sync_metadata(entry)
-                all_sheet_names = list(wb_obj.sheetnames)
+                pending_sheet_orders.append((wb_sheet_order, wb_active_sheet))
                 has_other_work = (
                     any(op.get(k) is not None for k in range_specific_keys)
                     or any(op.get(k) is not None for k in sheet_level_flags)
@@ -840,6 +843,15 @@ class ExcelFormatterMixin:
                         f"flags like {{'auto_color_financial_model': true, 'auto_fit_columns': true, 'freeze_panes': 'auto'}}."
                     )
             expanded_ops.append(op)
+
+        for wb_sheet_order, wb_active_sheet in pending_sheet_orders:
+            applied_sheet_order, applied_active_sheet = self._apply_sheet_order(
+                wb_obj,
+                sheet_order=wb_sheet_order,
+                active_sheet=wb_active_sheet,
+            )
+            self._sync_metadata(entry)
+            all_sheet_names = list(wb_obj.sheetnames)
 
         cached_layouts: Optional[Dict[str, Any]] = None
         cached_mag_spec: Optional[Any] = None
@@ -1615,7 +1627,6 @@ class ExcelFormatterMixin:
             sheet_summaries.append(sh_summary)
 
         sheets_modified = list(dict.fromkeys(s["sheet_name"] for s in sheet_summaries))
-        await self._save_working_copy(entry, sheet_names=sheets_modified)
         use_compact = (verbose is False) or (verbose is None and len(sheet_summaries) > 10)
         out: Dict[str, Any] = {
             "status": "success",
@@ -1635,7 +1646,7 @@ class ExcelFormatterMixin:
             out["active_sheet"] = applied_active_sheet
         if op_warnings:
             out["warnings"] = op_warnings
-        return sanitize_for_json(out)
+        return sanitize_for_json(out), sheets_modified
 
     async def list_cell_styles(self, workbook_id: str) -> Dict[str, Any]:
         """List workbook named styles and built-in Excel financial-model style presets."""
@@ -1849,6 +1860,17 @@ class ExcelFormatterMixin:
             raise ValueError(f"Row index must be between 1 and 1048576, got {idx}")
         return [idx]
 
+    _MAX_EXPLICIT_FORMAT_CELLS = 100_000
+
+    @classmethod
+    def _assert_format_cell_cap(cls, min_col: int, min_row: int, max_col: int, max_row: int, raw_ref: str) -> None:
+        cell_count = (max_col - min_col + 1) * (max_row - min_row + 1)
+        if cell_count > cls._MAX_EXPLICIT_FORMAT_CELLS:
+            raise ValueError(
+                f"Formatting range '{raw_ref}' spans {cell_count:,} cells (max {cls._MAX_EXPLICIT_FORMAT_CELLS:,} per rule). "
+                "Narrow the range to populated rows/columns, or use column_widths/row_heights for whole-sheet sizing."
+            )
+
     @classmethod
     def _resolve_format_bounds(cls, ws, cell_range: str) -> Tuple[int, int, int, int, str]:
         """Resolve 'A1', 'A1:G10', row range '1:1', or column range 'B:G' to 1-based bounds."""
@@ -1868,6 +1890,7 @@ class ExcelFormatterMixin:
                 max_col = max(pop_cols) if pop_cols else min(max(ws.max_column or 1, 1), 50)
             else:
                 max_col = max(ws.max_column or 1, 1)
+            cls._assert_format_cell_cap(1, r1, max_col, r2, cell_range)
             return 1, r1, max_col, r2, f"A{r1}:{get_column_letter(max_col)}{r2}"
         if re.match(r"^[A-Z]{1,3}:[A-Z]{1,3}$", raw):
             c1_s, c2_s = raw.split(":", 1)
@@ -1887,12 +1910,18 @@ class ExcelFormatterMixin:
                 max_row = max(pop_rows) if pop_rows else min(max(ws.max_row or 1, 1), 100)
             else:
                 max_row = max(ws.max_row or 1, 1)
+            cls._assert_format_cell_cap(c1, 1, c2, max_row, cell_range)
             return c1, 1, c2, max_row, f"{get_column_letter(c1)}1:{get_column_letter(c2)}{max_row}"
 
         clean_ref = validate_range_ref(raw)
         if ":" in clean_ref:
             min_col, min_row, max_col, max_row = range_boundaries(clean_ref)
-            return min_col, min_row, max_col, max_row, clean_ref
+            if min_col > max_col:
+                min_col, max_col = max_col, min_col
+            if min_row > max_row:
+                min_row, max_row = max_row, min_row
+            cls._assert_format_cell_cap(min_col, min_row, max_col, max_row, cell_range)
+            return min_col, min_row, max_col, max_row, f"{get_column_letter(min_col)}{min_row}:{get_column_letter(max_col)}{max_row}"
         col_l, row_i = coordinate_from_string(clean_ref)
         col_i = column_index_from_string(col_l)
         return col_i, row_i, col_i, row_i, clean_ref

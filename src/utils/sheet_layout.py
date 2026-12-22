@@ -122,6 +122,10 @@ NON_CURRENCY_SCALE_KEYWORDS: Tuple[str, ...] = (
     "payback", "life", "horizon", "multiple", "index", "year", "factor",
     "shares", "headcount", "employees", "units", "count", "beta",
 )
+_NON_CURRENCY_SCALE_RE = re.compile(
+    r"(?<!-)\b(?:" + "|".join(re.escape(k) for k in NON_CURRENCY_SCALE_KEYWORDS) + r")\b(?!-)",
+    re.IGNORECASE,
+)
 
 GRAND_TOTAL_KEYWORDS: Tuple[str, ...] = (
     "total assets", "total liabilities", "total equity", "total liabilities & equity",
@@ -562,18 +566,28 @@ def _find_connected_components(ws) -> List[Tuple[int, int, int, int]]:
     return rects
 
 
+def _sparse_val(ws, sparse_cells: Optional[dict], row: int, col: int) -> Any:
+    """Read (row, col) value without allocating empty openpyxl.Cell objects into ws._cells."""
+    if isinstance(sparse_cells, dict):
+        cobj = sparse_cells.get((row, col))
+        return cobj.value if cobj is not None else None
+    return ws.cell(row=row, column=col).value
+
+
 def _peel_top_banners(
-    ws, rect: Tuple[int, int, int, int]
+    ws, rect: Tuple[int, int, int, int], sparse_cells: Optional[dict] = None
 ) -> List[Tuple[int, int, int, int]]:
     """If a multi-column block has 1..4 top single-column text rows (no blank spacer), peel them off."""
     r1, r2, c1, c2 = rect
     if c2 <= c1 or r2 <= r1:
         return [rect]
+    if sparse_cells is None:
+        sparse_cells = getattr(ws, "_cells", None)
 
     peeled_end = r1 - 1
     for r in range(r1, min(r1 + 4, r2)):
-        row_non_empty_cols = [c for c in range(c1, c2 + 1) if ws.cell(row=r, column=c).value is not None]
-        if len(row_non_empty_cols) == 1 and row_non_empty_cols[0] == c1 and _is_text(ws.cell(row=r, column=c1).value):
+        row_non_empty_cols = [c for c in range(c1, c2 + 1) if _sparse_val(ws, sparse_cells, r, c) is not None]
+        if len(row_non_empty_cols) == 1 and row_non_empty_cols[0] == c1 and _is_text(_sparse_val(ws, sparse_cells, r, c1)):
             peeled_end = r
         else:
             break
@@ -581,7 +595,7 @@ def _peel_top_banners(
     # Only peel if the remaining block below actually has >= 2 populated columns in its first row
     if peeled_end >= r1:
         next_r = peeled_end + 1
-        next_cols = [c for c in range(c1, c2 + 1) if ws.cell(row=next_r, column=c).value is not None]
+        next_cols = [c for c in range(c1, c2 + 1) if _sparse_val(ws, sparse_cells, next_r, c) is not None]
         if len(next_cols) >= 2:
             # Don't peel a 1-row banner on Row 1 if it's a compact 2-column sheet title (like ["Assumptions", None] on A1:B13)
             # unless there are >=2 title rows (Rows 1..4 institutional block) OR a section banner below Row 1.
@@ -591,19 +605,27 @@ def _peel_top_banners(
     return [rect]
 
 
-def _classify_block(ws, rect: Tuple[int, int, int, int], sheet_title: str) -> TableBlock:
-    """Semantically classify a single 2D rectangular block on a worksheet."""
+def _classify_block(
+    ws,
+    rect: Tuple[int, int, int, int],
+    sheet_title: str,
+    dv_cells: Optional[Set[Tuple[int, int]]] = None,
+    sparse_cells: Optional[dict] = None,
+) -> TableBlock:
+    """Semantically classify a single 2D rectangular block on a worksheet without mutating ws._cells."""
     r1, r2, c1, c2 = rect
     height = r2 - r1 + 1
     width = c2 - c1 + 1
     title_low = (sheet_title or "").lower()
+    if sparse_cells is None:
+        sparse_cells = getattr(ws, "_cells", None)
 
     # 1. Single-column text blocks: TITLE_BLOCK (top of sheet) or SECTION_BANNER
     if width == 1:
         all_text = all(
-            _is_text(ws.cell(row=r, column=c1).value)
+            _is_text(_sparse_val(ws, sparse_cells, r, c1))
             for r in range(r1, r2 + 1)
-            if ws.cell(row=r, column=c1).value is not None
+            if _sparse_val(ws, sparse_cells, r, c1) is not None
         )
         if all_text:
             kind = "TITLE_BLOCK" if (r1 <= 5 and height <= 5) else "SECTION_BANNER"
@@ -619,14 +641,14 @@ def _classify_block(ws, rect: Tuple[int, int, int, int], sheet_title: str) -> Ta
     # 2. Detect 2-way MATRIX_TABLE (Sensitivity table on ANY sheet name, ANY row/col)
     if width >= 3 and height >= 3:
         top_nums = [
-            ws.cell(row=r1, column=c).value
+            v
             for c in range(c1 + 1, c2 + 1)
-            if ws.cell(row=r1, column=c).value is not None
+            if (v := _sparse_val(ws, sparse_cells, r1, c)) is not None
         ]
         left_nums = [
-            ws.cell(row=r, column=c1).value
+            v
             for r in range(r1 + 1, r2 + 1)
-            if ws.cell(row=r, column=c1).value is not None
+            if (v := _sparse_val(ws, sparse_cells, r, c1)) is not None
         ]
         if (
             len(top_nums) >= 2
@@ -637,10 +659,10 @@ def _classify_block(ws, rect: Tuple[int, int, int, int], sheet_title: str) -> Ta
             and _is_monotonic_numeric_axis([float(v) for v in left_nums])
         ):
             body_cells = [
-                ws.cell(row=r, column=c).value
+                v
                 for r in range(r1 + 1, r2 + 1)
                 for c in range(c1 + 1, c2 + 1)
-                if ws.cell(row=r, column=c).value is not None
+                if (v := _sparse_val(ws, sparse_cells, r, c)) is not None
             ]
             fml_ratio = (
                 sum(1 for v in body_cells if _is_formula(v)) / len(body_cells)
@@ -664,8 +686,8 @@ def _classify_block(ws, rect: Tuple[int, int, int, int], sheet_title: str) -> Ta
     code_col: Optional[int] = None
     label_col = c1
     if width >= 3 and height >= 3:
-        c1_body = [ws.cell(row=r, column=c1).value for r in range(r1 + 1, r2 + 1) if ws.cell(row=r, column=c1).value is not None]
-        c2_body = [ws.cell(row=r, column=c1 + 1).value for r in range(r1 + 1, r2 + 1) if ws.cell(row=r, column=c1 + 1).value is not None]
+        c1_body = [v for r in range(r1 + 1, r2 + 1) if (v := _sparse_val(ws, sparse_cells, r, c1)) is not None]
+        c2_body = [v for r in range(r1 + 1, r2 + 1) if (v := _sparse_val(ws, sparse_cells, r, c1 + 1)) is not None]
         if (
             len(c1_body) >= 2
             and len(c2_body) >= 2
@@ -677,8 +699,9 @@ def _classify_block(ws, rect: Tuple[int, int, int, int], sheet_title: str) -> Ta
 
     # 4. Detect header_rows (0, 1, or 2 stacked header rows at top of block)
     header_rows: List[int] = []
-    dv_cells = collect_data_validation_cells(ws)
-    r1_vals_cached = [ws.cell(row=r1, column=c).value for c in range(c1, c2 + 1)]
+    if dv_cells is None:
+        dv_cells = collect_data_validation_cells(ws)
+    r1_vals_cached = [_sparse_val(ws, sparse_cells, r1, c) for c in range(c1, c2 + 1)]
     r1_non_empty_count = sum(1 for v in r1_vals_cached if v is not None)
     r1_is_kv_header = (
         r1_non_empty_count >= 2
@@ -700,14 +723,14 @@ def _classify_block(ws, rect: Tuple[int, int, int, int], sheet_title: str) -> Ta
             if any((r, c) in dv_cells for c in range(c1, c2 + 1)):
                 break
 
-            vals = [ws.cell(row=r, column=c).value for c in range(c1, c2 + 1)]
+            vals = [_sparse_val(ws, sparse_cells, r, c) for c in range(c1, c2 + 1)]
             non_empty = [v for v in vals if v is not None]
             if not non_empty:
                 break
             if any(_is_formula(v) for v in non_empty):
                 break
 
-            val_cols = [ws.cell(row=r, column=c).value for c in range(label_col + 1, c2 + 1)]
+            val_cols = [_sparse_val(ws, sparse_cells, r, c) for c in range(label_col + 1, c2 + 1)]
             val_non_empty = [v for v in val_cols if v is not None]
             num_val_cols = [float(v) for v in val_non_empty if _is_number(v)]
 
@@ -716,14 +739,20 @@ def _classify_block(ws, rect: Tuple[int, int, int, int], sheet_title: str) -> Ta
                 header_rows.append(r)
                 continue
 
+            # Case H0b: Blank-Col-1 unit sub-header row directly under an existing header (e.g., [None, "($M)"])
+            if (
+                r > r1
+                and r1 in header_rows
+                and (vals[0] is None or not str(vals[0]).strip())
+                and len(val_non_empty) >= 1
+                and all(_is_text(v) for v in val_non_empty)
+            ):
+                header_rows.append(r)
+                continue
+
             # Case H1: All-text header row (skip key-value data rows like ["Accounting Basis", "US GAAP"] or ["Active Scenario", "Base"])
             if len(non_empty) >= 2 and all(_is_text(v) for v in non_empty):
                 if r > r1 and r1 in header_rows and r1_is_kv_header:
-                    # Row r1 is already a complete key-value / Assumptions header (e.g. "Parameter | Value | Notes" or
-                    # "Summary Metric | Value ($)"); Row r1+1 is body data unless Col 1 is blank (unit sub-header).
-                    if vals[0] is None or not str(vals[0]).strip():
-                        header_rows.append(r)
-                        continue
                     break
                 if width == 2:
                     col2_low = str(vals[1]).strip().lower()
@@ -740,11 +769,7 @@ def _classify_block(ws, rect: Tuple[int, int, int, int], sheet_title: str) -> Ta
                             # Headerless key-value table (Row 1 is text data like Accounting Basis -> US GAAP)
                             break
                     else:
-                        # r > r1 after a 2-cell header row: only allow blank-label unit sub-headers
-                        if not col1_low and (col2_low.startswith("(") or col2_low.startswith("$")):
-                            header_rows.append(r)
-                        else:
-                            break
+                        break
                 else:
                     header_rows.append(r)
                 continue
@@ -763,7 +788,7 @@ def _classify_block(ws, rect: Tuple[int, int, int, int], sheet_title: str) -> Ta
     num_input_count = 0
     for r in range(body_start_r, r2 + 1):
         for c in range(label_col + 1, c2 + 1):
-            v = ws.cell(row=r, column=c).value
+            v = _sparse_val(ws, sparse_cells, r, c)
             if _is_formula(v):
                 formula_count += 1
             elif _is_number(v):
@@ -779,10 +804,10 @@ def _classify_block(ws, rect: Tuple[int, int, int, int], sheet_title: str) -> Ta
     total_rows: Set[int] = set()
 
     for r in range(body_start_r, r2 + 1):
-        lbl_raw = ws.cell(row=r, column=label_col).value
+        lbl_raw = _sparse_val(ws, sparse_cells, r, label_col)
         lbl = str(lbl_raw).strip() if lbl_raw is not None else ""
         lbl_low = lbl.lower()
-        row_vals = [ws.cell(row=r, column=c).value for c in range(label_col + 1, c2 + 1)]
+        row_vals = [_sparse_val(ws, sparse_cells, r, c) for c in range(label_col + 1, c2 + 1)]
         row_non_empty = [v for v in row_vals if v is not None]
 
         # Mid-table section sub-header (e.g. "CURRENT ASSETS" with blank value columns)
@@ -846,16 +871,18 @@ def analyze_worksheet_layout(ws) -> SheetLayout:
     if not raw_rects:
         return layout
 
+    sparse_cells = getattr(ws, "_cells", None)
+    dv_cells = collect_data_validation_cells(ws)
+
     refined_rects: List[Tuple[int, int, int, int]] = []
     for rect in raw_rects:
-        refined_rects.extend(_peel_top_banners(ws, rect))
+        refined_rects.extend(_peel_top_banners(ws, rect, sparse_cells=sparse_cells))
 
     for rect in refined_rects:
-        blk = _classify_block(ws, rect, ws.title)
+        blk = _classify_block(ws, rect, ws.title, dv_cells=dv_cells, sparse_cells=sparse_cells)
         layout.blocks.append(blk)
 
     # Identify top-most TITLE_BLOCK and parse any declared currency / magnitude in it
-    sparse_cells = getattr(ws, "_cells", None)
     for blk in layout.blocks:
         if blk.kind == "TITLE_BLOCK" and layout.title_block is None:
             layout.title_block = blk
@@ -885,9 +912,9 @@ def analyze_worksheet_layout(ws) -> SheetLayout:
     for blk in layout.blocks:
         if blk.kind == "DATA_TABLE" and blk.header_rows:
             h0 = blk.header_rows[0]
-            non_empty_cols = [c for c in range(blk.min_col, blk.max_col + 1) if ws.cell(row=h0, column=c).value is not None]
+            non_empty_cols = [c for c in range(blk.min_col, blk.max_col + 1) if _sparse_val(ws, sparse_cells, h0, c) is not None]
             if len(non_empty_cols) == 1 and non_empty_cols[0] == blk.min_col:
-                parsed = parse_magnitude_from_text(str(ws.cell(row=h0, column=blk.min_col).value or ""))
+                parsed = parse_magnitude_from_text(str(_sparse_val(ws, sparse_cells, h0, blk.min_col) or ""))
                 if parsed and layout.declared_magnitude is None:
                     layout.declared_currency, layout.declared_magnitude = parsed
 
@@ -942,7 +969,7 @@ def resolve_workbook_magnitude(
                     continue
                 if r in hdr_set or r in blk.subheader_rows:
                     continue
-                if any(kw in lbl for kw in NON_CURRENCY_SCALE_KEYWORDS) or any(kw in lbl for kw in PCT_KEYWORDS):
+                if _NON_CURRENCY_SCALE_RE.search(lbl) or is_pct_label(lbl):
                     continue
                 for c in range(blk.value_start_col, blk.max_col + 1):
                     v_obj = sparse_cells.get((r, c)) if isinstance(sparse_cells, dict) else ws.cell(row=r, column=c)

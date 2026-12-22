@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import posixpath
 import re
+import threading
 import uuid
 import xml.etree.ElementTree as ET
 import zipfile
@@ -37,7 +38,17 @@ _VML_NS_MAP = {
     "o": "urn:schemas-microsoft-com:office:office",
     "x": "urn:schemas-microsoft-com:office:excel",
 }
+for _vml_prefix, _vml_uri in _VML_NS_MAP.items():
+    ET.register_namespace(_vml_prefix, _vml_uri)
 _VML_AUTO_PREFIX_RE = re.compile(rb"<\s*ns\d+:|xmlns:ns\d+\s*=")
+_ET_NS_LOCK = threading.Lock()
+
+
+def _serialize_xml_default_ns(root: ET.Element, default_ns: str) -> bytes:
+    """Thread-safe ElementTree XML serialization with a clean default xmlns (no ns0: prefixes)."""
+    with _ET_NS_LOCK:
+        ET.register_namespace("", default_ns)
+        return ET.tostring(root, encoding="utf-8", xml_declaration=True)
 
 _TC_FALLBACK_RE = re.compile(
     r"^\s*\[Threaded comment\].*?Comment:\s*\n\s*(.*?)(?:\n\s*Reply:|\Z)",
@@ -351,7 +362,6 @@ def sync_openpyxl_fallback_comments(
 
 
 def _build_person_xml(persons: Dict[str, Dict[str, str]]) -> bytes:
-    ET.register_namespace("", _TC_NS)
     root = ET.Element(f"{{{_TC_NS}}}personList")
     for pid, attrs in persons.items():
         clean_attrs = {k: str(v) for k, v in attrs.items() if v is not None}
@@ -360,11 +370,10 @@ def _build_person_xml(persons: Dict[str, Dict[str, str]]) -> bytes:
         clean_attrs.setdefault("userId", clean_attrs["displayName"])
         clean_attrs.setdefault("providerId", "None")
         ET.SubElement(root, f"{{{_TC_NS}}}person", clean_attrs)
-    return ET.tostring(root, encoding="utf-8", xml_declaration=True)
+    return _serialize_xml_default_ns(root, _TC_NS)
 
 
 def _build_threaded_comment_xml(records: List[Dict[str, Any]]) -> bytes:
-    ET.register_namespace("", _TC_NS)
     root = ET.Element(f"{{{_TC_NS}}}ThreadedComments")
     for rec in records:
         attrs: Dict[str, str] = {
@@ -380,7 +389,7 @@ def _build_threaded_comment_xml(records: List[Dict[str, Any]]) -> bytes:
         tc_el = ET.SubElement(root, f"{{{_TC_NS}}}threadedComment", attrs)
         txt_el = ET.SubElement(tc_el, f"{{{_TC_NS}}}text")
         txt_el.text = str(rec.get("text") or "")
-    return ET.tostring(root, encoding="utf-8", xml_declaration=True)
+    return _serialize_xml_default_ns(root, _TC_NS)
 
 
 def _next_rid(rels_root: ET.Element) -> str:
@@ -420,8 +429,6 @@ def finalize_saved_comments_and_vml(
 
             # 1. Normalize openpyxl ns0/ns1/ns2 prefixes in xl/drawings/*.vml -> v:/o:/x:
             vml_fixed = 0
-            for prefix, uri in _VML_NS_MAP.items():
-                ET.register_namespace(prefix, uri)
             for name in namelist:
                 if not name.lower().endswith(".vml"):
                     continue
@@ -458,7 +465,6 @@ def finalize_saved_comments_and_vml(
                 additions["xl/persons/person.xml"] = _build_person_xml(persons_out)
 
                 # Wire person.xml into xl/_rels/workbook.xml.rels
-                ET.register_namespace("", _PKG_REL_NS)
                 wb_rels_path = "xl/_rels/workbook.xml.rels"
                 wb_rels_root = ET.fromstring(zin.read(wb_rels_path))
                 has_person_rel = any(
@@ -474,9 +480,7 @@ def finalize_saved_comments_and_vml(
                             "Target": "persons/person.xml",
                         },
                     )
-                replacements[wb_rels_path] = ET.tostring(
-                    wb_rels_root, encoding="utf-8", xml_declaration=True
-                )
+                replacements[wb_rels_path] = _serialize_xml_default_ns(wb_rels_root, _PKG_REL_NS)
 
                 # Update [Content_Types].xml
                 ct_root = ET.fromstring(zin.read("[Content_Types].xml"))
@@ -529,18 +533,14 @@ def finalize_saved_comments_and_vml(
                             "Target": f"../threadedComments/threadedComment{tc_idx}.xml",
                         },
                     )
-                    ET.register_namespace("", _PKG_REL_NS)
-                    rels_bytes = ET.tostring(sh_rels_root, encoding="utf-8", xml_declaration=True)
+                    rels_bytes = _serialize_xml_default_ns(sh_rels_root, _PKG_REL_NS)
                     if sh_rels_path in names_set:
                         replacements[sh_rels_path] = rels_bytes
                     else:
                         additions[sh_rels_path] = rels_bytes
                     tc_restored += 1
 
-                ET.register_namespace("", _CT_NS)
-                replacements["[Content_Types].xml"] = ET.tostring(
-                    ct_root, encoding="utf-8", xml_declaration=True
-                )
+                replacements["[Content_Types].xml"] = _serialize_xml_default_ns(ct_root, _CT_NS)
 
             if not replacements and not additions:
                 return {"vml_normalized": 0, "threaded_sheets_restored": 0}

@@ -21,10 +21,11 @@ from frontier.snapshot_cache import SheetSnapshot, WorkbookSnapshot
 _REF_TOKEN_RE = re.compile(
     r'"(?:""|[^"])*"|'
     r"(?<![A-Za-z0-9_.])"
-    r"(?P<sheet>(?:'(?:[^']|'')+'|[A-Za-z_][A-Za-z0-9_. ]*)!)?"
-    r"(?P<c1>\$?[A-Z]{1,3}\$?[1-9]\d*)"
-    r"(?::(?P<c2>\$?[A-Z]{1,3}\$?[1-9]\d*))?"
-    r"(?![A-Za-z0-9_.\(\[])"
+    r"(?P<sheet>(?:'(?:[^']|'')+'|[A-Za-z_][A-Za-z0-9_.]*)!)?"
+    r"(?P<c1>\$?[A-Za-z]{1,3}\$?[1-9]\d*)"
+    r"(?::(?P<c2>\$?[A-Za-z]{1,3}\$?[1-9]\d*))?"
+    r"(?![A-Za-z0-9_.\(\[])",
+    re.IGNORECASE,
 )
 
 

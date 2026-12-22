@@ -1654,6 +1654,170 @@ async def test_lossless_threaded_comments_notes_preservation_and_crud(tmp_path):
                 assert b"tc={" not in zc.read(cn)
 
 
+@pytest.mark.asyncio
+async def test_audit_v342_excel_controllers_comments_and_layout(tmp_path, monkeypatch):
+    """Regression suite for v3.4.2 audit fixes across Excel controllers, OOXML comments, and sheet_layout."""
+    import asyncio
+    import zipfile
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill
+    from utils.sheet_layout import analyze_worksheet_layout, resolve_workbook_magnitude
+
+    excel = ExcelController()
+
+    # 1. Concurrent save_workbook with threaded comments produces clean default-namespace XML (zero <ns0: races)
+    async def _create_and_save_threaded(idx: int):
+        cr = await excel.create_workbook(title=f"Conc_{idx}", sheet_names=["Main"])
+        wid_i = cr["workbook_id"]
+        out_i = tmp_path / f"conc_{idx}.xlsx"
+        try:
+            await excel.batch_format_workbook(
+                wid_i,
+                operations=[{
+                    "sheet_name": "Main",
+                    "comments": [{"cell": "A1", "text": f"Thread {idx}", "author": "CPA", "type": "threaded"}],
+                }],
+            )
+            await excel.save_workbook(wid_i, str(out_i))
+        finally:
+            await excel.close_workbook(wid_i)
+        return out_i
+
+    saved_conc = await asyncio.gather(*(_create_and_save_threaded(i) for i in range(4)))
+    for p_conc in saved_conc:
+        with zipfile.ZipFile(p_conc, "r") as zf:
+            ct = zf.read("[Content_Types].xml").decode("utf-8")
+            tc = zf.read("xl/threadedComments/threadedComment1.xml").decode("utf-8")
+            assert "<ns0:" not in ct and "<Types xmlns=" in ct
+            assert "<ns0:" not in tc and "<ThreadedComments xmlns=" in tc
+
+    # 2. save_workbook(format='csv', file_path=None) derives sibling .csv, never overwrites .xlsx;
+    #    extensionless symlink blocked after suffix append; $A$0 does not crash or allocate ghost cells;
+    #    cross-sheet range Summary!B2 = =SUM(Assumptions!A1:B2) is NOT flagged #CIRCULAR!
+    wb_main = await excel.create_workbook(title="SaveChecks", sheet_names=["Assumptions", "Summary"])
+    wid = wb_main["workbook_id"]
+    xlsx_path = tmp_path / "Model.xlsx"
+    try:
+        # add_worksheet rejects case-insensitive duplicates and forbidden characters
+        with pytest.raises(ValueError, match="already exists"):
+            await excel.add_worksheet(wid, "assumptions")
+        with pytest.raises(ValueError, match="cannot contain"):
+            await excel.add_worksheet(wid, "Bad/Name")
+
+        # writer.py: prose with space before '(' is NOT auto-prefixed with '=', add_formula strips leading space,
+        # and fill_formula sanitizes escaped quotes before Translator
+        await excel.batch_write_ranges(
+            wid,
+            operations=[
+                {"sheet_name": "Assumptions", "start_cell": "A1", "data": [[10, 20], [30, 40]]},
+                {
+                    "sheet_name": "Summary",
+                    "start_cell": "A1",
+                    "data": [
+                        ["Prose", "Sum (see Assumptions!A1)"],
+                        ["CrossSheet", "=SUM(Assumptions!A1:B2)"],
+                        ["BadRowZero", "=SUM($A$0:A1)"],
+                    ],
+                },
+                {
+                    "sheet_name": "Summary",
+                    "fill_formulas": [
+                        {"range": "C2:D2", "formula": '=IF(B2>0, \\"OK\\", \\"NO\\")'},
+                    ],
+                },
+            ],
+        )
+        await excel.add_formula(wid, "Summary", "E2", "  =B2*2")
+        ws_sum = excel.active_workbooks[wid]["workbook_object"]["Summary"]
+        assert ws_sum["B1"].value == "Sum (see Assumptions!A1)"
+        assert ws_sum["C2"].value == '=IF(B2>0, "OK", "NO")'
+        assert ws_sum["D2"].value == '=IF(C2>0, "OK", "NO")'
+        assert ws_sum["E2"].value == "=B2*2"
+
+        # read_range(include_comments=True) preserves comments on empty cells inside requested range
+        await excel.batch_format_workbook(
+            wid,
+            operations=[{"sheet_name": "Summary", "comments": {"B4": "Empty cell note"}}],
+        )
+        rr = await excel.read_range(wid, "Summary", "A1:C5", include_comments=True)
+        assert "B4" in (rr.get("comments") or {})
+        assert rr["comments"]["B4"]["text"] == "Empty cell note"
+
+        # replace_colors matches 8-char ARGB 'FF1F4E79'
+        ws_sum["A1"].fill = PatternFill("solid", start_color="1F4E79", end_color="1F4E79")
+        ws_sum["A1"].font = Font(color="1F4E79")
+        rc_res = await excel.batch_format_workbook(
+            wid,
+            operations=[{
+                "sheet_name": "Summary",
+                "replace_colors": [{"from_fill": "FF1F4E79", "to_fill": "#D9EAF7", "from_font": "FF1F4E79", "to_font": "#004E89"}],
+            }],
+        )
+        assert rc_res["total_colors_replaced"] == 2
+
+        # >100,000-cell explicit format range raises actionable ValueError
+        with pytest.raises(ValueError, match="100,000"):
+            await excel.batch_format_workbook(
+                wid,
+                operations=[{"sheet_name": "Summary", "range": "A1:Z5000", "bold": True}],
+            )
+
+        # Save .xlsx and verify no false #CIRCULAR! on cross-sheet range and no crash on $A$0
+        sv = await excel.save_workbook(wid, str(xlsx_path))
+        assert sv["status"] == "success"
+        warns_txt = " | ".join(sv.get("sanity_warnings") or [])
+        assert "#CIRCULAR!" not in warns_txt
+        aud = await excel.audit_workbook_formulas(workbook_id=wid)
+        assert not any(e.get("error") == "#CIRCULAR!" for e in aud.get("error_cells", []))
+
+        # Sibling .csv export with file_path=None writes Model.csv and leaves Model.xlsx intact
+        xlsx_bytes = xlsx_path.read_bytes()
+        csv_res = await excel.save_workbook(wid, file_path=None, format="csv", sheet_name="Summary")
+        assert csv_res["status"] == "success"
+        assert (tmp_path / "Model.csv").exists()
+        assert xlsx_path.read_bytes() == xlsx_bytes
+
+        # Extensionless symlink target pointing into a blocked dir is caught after .xlsx suffix append
+        blocked_dir = tmp_path / "blocked_zone"
+        blocked_dir.mkdir()
+        real_outside = blocked_dir / "real_target.xlsx"
+        real_outside.write_bytes(b"secret")
+        sym_base = tmp_path / "sneaky"
+        sym_xlsx = tmp_path / "sneaky.xlsx"
+        sym_xlsx.symlink_to(real_outside)
+        monkeypatch.setenv("M365_MCP_BLOCKED_DIRS", str(blocked_dir))
+        try:
+            with pytest.raises(PermissionError, match="blocked"):
+                await excel.save_workbook(wid, str(sym_base))
+            assert real_outside.read_bytes() == b"secret"
+        finally:
+            monkeypatch.delenv("M365_MCP_BLOCKED_DIRS", raising=False)
+    finally:
+        await excel.close_workbook(wid)
+
+    # 3. sheet_layout: resolve_workbook_magnitude false positives, 2-col blank-label unit sub-header, and read-only _cells
+    wb_lay = Workbook()
+    ws_l = wb_lay.active
+    ws_l.title = "DCF"
+    ws_l["A1"] = "Line Item"
+    ws_l["B1"] = "FY25"
+    ws_l["B2"] = "$M"  # 2-col blank-Col-A unit sub-header
+    ws_l["A3"] = "Terminal Value (Gordon Growth)"
+    ws_l["B3"] = 500_000_000
+    ws_l["A4"] = "Corporate Overhead"
+    ws_l["B4"] = 25_000_000
+    ws_l["A5"] = "5-Year Total Revenue"
+    ws_l["B5"] = 2_000_000_000
+
+    cells_before = set(ws_l._cells.keys())
+    mag_spec = resolve_workbook_magnitude(wb_lay)
+    assert mag_spec.scale_name == "millions", f"Expected millions from large values, got {mag_spec}"
+    lay = analyze_worksheet_layout(ws_l)
+    assert set(ws_l._cells.keys()) == cells_before, "analyze_worksheet_layout must never mutate ws._cells"
+    assert lay.data_blocks() and 2 in lay.data_blocks()[0].header_rows
+
+
+
 
 
 

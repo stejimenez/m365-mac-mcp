@@ -22,6 +22,32 @@ _RS = "\x1e"  # Record separator (rows / items)
 _GS = "\x1d"  # Group separator (sections)
 _FS = "\x1c"  # File separator (multi-range blocks)
 
+# Shared AppleScript snippet: recalculate Excel while preserving saved=true on clean workbooks with volatile formulas
+_AS_EXCEL_CALC_PRESERVE_SAVED = """
+                set cleanWbs to {}
+                try
+                    repeat with wIdx from 1 to (count of workbooks)
+                        try
+                            set wChk to workbook wIdx
+                            if (saved of wChk) is true then
+                                set end of cleanWbs to (name of wChk) as text
+                            end if
+                        end try
+                    end repeat
+                end try
+                try
+                    calculate
+                end try
+                repeat with wClean in cleanWbs
+                    try
+                        set wObj to workbook (wClean as text)
+                        if (saved of wObj) is false then
+                            set saved of wObj to true
+                        end if
+                    end try
+                end repeat
+"""
+
 _OFFICE_APPS = {
     "word": "Microsoft Word",
     "excel": "Microsoft Excel",
@@ -240,14 +266,35 @@ class AppleScriptBaseMixin:
             script = """
             on run argv
                 set us to character id 31
-                set wRun to (application "Microsoft Word" is running) as text
-                set eRun to (application "Microsoft Excel" is running) as text
-                set pRun to (application "Microsoft PowerPoint" is running) as text
-                return wRun & us & eRun & us & pRun
+                set outFlags to {}
+                repeat with appName in argv
+                    set flagStr to "false"
+                    if (appName as text) is not "" then
+                        try
+                            set flagStr to (application (appName as text) is running) as text
+                        on error
+                            set flagStr to "false"
+                        end try
+                    end if
+                    set end of outFlags to flagStr
+                end repeat
+                set prevDelims to AppleScript's text item delimiters
+                set AppleScript's text item delimiters to us
+                set joined to outFlags as text
+                set AppleScript's text item delimiters to prevDelims
+                return joined
             end run
             """
             try:
-                raw = await self.execute_applescript(script, timeout=10.0)
+                raw = await self.execute_applescript(
+                    script,
+                    args=[
+                        self.word_app if word_info["installed"] else "",
+                        self.excel_app if excel_info["installed"] else "",
+                        self.powerpoint_app if ppt_info["installed"] else "",
+                    ],
+                    timeout=10.0,
+                )
                 parts = raw.strip().split(_US)
                 w_run, e_run, p_run = (parts + ["false", "false", "false"])[:3]
             except Exception:
@@ -265,6 +312,21 @@ class AppleScriptBaseMixin:
             "excel": excel_info,
             "powerpoint": ppt_info,
         }
+
+    @staticmethod
+    def _verify_live_inplace_write_path(posix_path: str, label: str) -> str:
+        """Validate a live Office document/workbook full path against write fences, safely handling cloud URLs."""
+        from utils.validators import assert_safe_write_path, is_write_restricted_to_project_dir
+
+        if posix_path.lower().startswith(("http://", "https://")):
+            if is_write_restricted_to_project_dir():
+                raise PermissionError(
+                    f"Refusing to save cloud-hosted file '{label}' ({posix_path}) in-place while "
+                    "M365_MCP_RESTRICT_WRITE_TO_PROJECT_DIR is enabled. Save to an explicit path inside "
+                    "the active Project Working Folder or disable M365_MCP_RESTRICT_WRITE_TO_PROJECT_DIR."
+                )
+            return posix_path
+        return str(assert_safe_write_path(Path(posix_path)))
 
     async def _open_via_launchservices(
         self,

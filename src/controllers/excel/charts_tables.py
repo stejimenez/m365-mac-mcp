@@ -453,29 +453,31 @@ class ExcelChartsTablesMixin:
         """List all data validation rules defined on a worksheet."""
         entry = self._get_entry(workbook_id)
         workbook_id = entry["metadata"]["workbook_id"]
-        ws = self._get_sheet(entry, sheet_name)
 
-        rules = []
-        for idx, dv in enumerate(ws.data_validations.dataValidation):
-            rules.append({
-                "index": idx,
-                "type": dv.type,
-                "operator": dv.operator,
-                "formula1": dv.formula1,
-                "formula2": dv.formula2,
-                "ranges": str(dv.sqref),
-                "allow_blank": bool(dv.allow_blank),
-                "prompt_title": dv.promptTitle,
-                "prompt": dv.prompt,
-                "error_title": dv.errorTitle,
-                "error": dv.error,
-                "error_style": dv.errorStyle,
-            })
+        async with self._get_wb_lock(workbook_id):
+            ws = self._get_sheet(entry, sheet_name)
+            sheet_title = ws.title
+            rules = []
+            for idx, dv in enumerate(ws.data_validations.dataValidation):
+                rules.append({
+                    "index": idx,
+                    "type": dv.type,
+                    "operator": dv.operator,
+                    "formula1": dv.formula1,
+                    "formula2": dv.formula2,
+                    "ranges": str(dv.sqref),
+                    "allow_blank": bool(dv.allow_blank),
+                    "prompt_title": dv.promptTitle,
+                    "prompt": dv.prompt,
+                    "error_title": dv.errorTitle,
+                    "error": dv.error,
+                    "error_style": dv.errorStyle,
+                })
 
         return sanitize_for_json({
             "status": "success",
             "workbook_id": workbook_id,
-            "sheet_name": ws.title,
+            "sheet_name": sheet_title,
             "count": len(rules),
             "validations": rules,
         })

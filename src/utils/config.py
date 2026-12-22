@@ -31,7 +31,7 @@ def get_max_office_uncompressed_bytes() -> int:
 def assert_safe_zip_size(path: Path, max_bytes: Optional[int] = None) -> None:
     """Fast (<1ms) ZIP central-directory check blocking zip-bomb Office files before XML/DOM parsing."""
     ext = path.suffix.lower()
-    if ext not in (".xlsx", ".xlsm", ".xltx", ".xltm", ".docx", ".dotx", ".pptx", ".potx"):
+    if ext not in (".xlsx", ".xlsm", ".xlsb", ".xltx", ".xltm", ".docx", ".dotx", ".pptx", ".potx"):
         return
     limit = max_bytes if max_bytes is not None else get_max_office_uncompressed_bytes()
     limit_mb = round(limit / (1024 * 1024), 1)

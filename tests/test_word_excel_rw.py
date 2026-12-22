@@ -23,7 +23,6 @@ from controllers.excel_controller import ExcelController
 from controllers.word_controller import WordController
 from integrations.applescript_bridge import AppleScriptBridge, AppleScriptTimeoutError
 from utils.logger import setup_logger
-from utils.validators import sanitize_for_json
 
 
 def _assert_strict_json(obj) -> None:
@@ -1985,6 +1984,7 @@ def test_all_finance_skills_valid_schema_size_and_compliance():
             ),
         ],
         text=True,
+        timeout=30,
     )
     excel_compact_tools = set(json.loads(compact_out))
 
@@ -5623,7 +5623,7 @@ async def test_excel_live_recalc_and_save_auto_close_live_and_display_whitespace
         env.pop("M365_MCP_MODE", None)
         env.pop("M365_MCP_PROFILE", None)
         env.update(env_over)
-        proc = subprocess.run([sys.executable, "-c", probe], env=env, capture_output=True, text=True, check=True)
+        proc = subprocess.run([sys.executable, "-c", probe], env=env, capture_output=True, text=True, check=True, timeout=30)
         info = json.loads(proc.stdout.strip())
         assert info["has_recalc"] is expected_has, f"{env_over} -> {info}"
         assert info["bad_schemas"] == [], f"Schema violation in {env_over}: {info['bad_schemas']}"
@@ -6061,6 +6061,233 @@ async def test_focus_collision_guard_and_window_isolation_excel_and_word(monkeyp
     finally:
         if wid in excel_ctrl.active_workbooks:
             await excel_ctrl.close_workbook(wid)
+
+
+@pytest.mark.asyncio
+async def test_audit_v342_word_ppt_and_applescript_regressions(tmp_path, monkeypatch):
+    """Regression suite for v3.4.2 audit fixes across Word, PowerPoint, and AppleScript bridges."""
+    from docx import Document as _Docx
+    from docx.enum.text import WD_ALIGN_PARAGRAPH
+    from controllers.word_controller import WordController
+    from controllers.powerpoint_controller import PowerPointController
+    from integrations.applescript_bridge import AppleScriptBridge
+
+    # 1. Word save_document(format='pdf', file_path=None) auto-derives sibling .pdf & validates format before mkdir
+    src_docx = tmp_path / "Memo.docx"
+    d_seed = _Docx()
+    p = d_seed.add_paragraph("")
+    p.add_run("Alpha old ")
+    p.add_run("o")
+    p.add_run("ld Beta")
+    d_seed.save(str(src_docx))
+    orig_docx_bytes = src_docx.read_bytes()
+
+    wc = WordController()
+    op_w = await wc.open_document(str(src_docx))
+    did = op_w["document_id"]
+    try:
+        # Invalid format rejected BEFORE creating nonexistent parent directory
+        bad_dir = tmp_path / "should_not_exist_dir"
+        with pytest.raises(ValueError, match="Unsupported format"):
+            await wc.save_document(did, str(bad_dir / "Memo.bogus"), format="bogus")
+        assert not bad_dir.exists()
+
+        # replace_text handles BOTH single-run and cross-run occurrences in the same paragraph
+        rep_res = await wc.replace_text(did, "old", "new")
+        assert rep_res["replacements"] == 2
+        doc_obj = wc.active_documents[did]["docx_object"]
+        assert doc_obj.paragraphs[0].text == "Alpha new new Beta"
+
+        # _apply_table_styling applies column_alignments to Row 0 when header_formatting=None
+        await wc.add_table(
+            did,
+            data=[["ColA", "ColB"], ["1", "2"]],
+            column_alignments=["left", "right"],
+        )
+        tbl = doc_obj.tables[0]
+        assert tbl.rows[0].cells[1].paragraphs[0].alignment == WD_ALIGN_PARAGRAPH.RIGHT
+
+        # format='pdf' with file_path=None auto-derives sibling Memo.pdf (never overwrites Memo.docx)
+        saved_targets = []
+
+        async def fake_open_w(file_path, read_only=False, activate=False):
+            return {"status": "success", "document_name": Path(file_path).name, "already_open": False, "saved": True}
+
+        async def fake_save_w(document_name=None, file_path=None, file_format="docx"):
+            saved_targets.append(Path(file_path))
+            Path(file_path).write_bytes(b"%PDF-1.4 sibling")
+            return {"status": "success", "file_path": str(file_path)}
+
+        async def fake_close_w(document_name=None, save_changes="no"):
+            return {"status": "success"}
+
+        monkeypatch.setattr(wc.applescript, "open_word_file", fake_open_w)
+        monkeypatch.setattr(wc.applescript, "save_word_document", fake_save_w)
+        monkeypatch.setattr(wc.applescript, "close_word_document", fake_close_w)
+
+        pdf_res = await wc.save_document(did, file_path=None, format="pdf")
+        assert pdf_res["status"] == "success"
+        assert saved_targets == [tmp_path / "Memo.pdf"]
+        assert (tmp_path / "Memo.pdf").exists()
+        assert src_docx.read_bytes() == orig_docx_bytes
+    finally:
+        await wc.close_document(did, save_before_close=False)
+
+    # 2. PowerPointController: batch_add_slides validation, add_slide(position=0) re-indexing, text formatting, .pdf suffix rejection
+    pc = PowerPointController()
+    p_meta = await pc.create_presentation(title="Deck")
+    pid = p_meta["presentation_id"]
+    try:
+        s_init_res = await pc.add_slide(pid, layout="Title Slide")
+        s_init = s_init_res["slide_id"]
+        init_idx = pc.active_presentations[pid]["slides"][s_init]["metadata"]["index"]
+        init_count = pc.active_presentations[pid]["metadata"]["slide_count"]
+        with pytest.raises(ValueError, match="must be a dict"):
+            await pc.batch_add_slides(pid, slides=[{"title": "OK"}, "bad_entry"])
+        # Atomic rejection before mutation -> slide_count unchanged
+        assert pc.active_presentations[pid]["metadata"]["slide_count"] == init_count
+
+        s_first = await pc.add_slide(pid, layout="Title Only", position=0)
+        assert s_first["index"] == 0
+        # Original slide index shifted right by +1
+        assert pc.active_presentations[pid]["slides"][s_init]["metadata"]["index"] == init_idx + 1
+
+        await pc.add_text(
+            s_first["slide_id"],
+            "Centered Title",
+            formatting={"font_size": "18", "alignment": "CENTER"},
+        )
+        with pytest.raises(ValueError, match=r"\.pptx"):
+            await pc.save_presentation(pid, str(tmp_path / "Deck.pdf"), format="pptx")
+    finally:
+        pc.active_presentations.pop(pid, None)
+
+    # 3. AppleScript bridges: 1x1 error cell, single-sheet formula quote sanitization, batch_write aliases/reversed bounds,
+    #    Word insert_at_selection guard, OneDrive URL write policy, open_excel_file TimeoutError propagation,
+    #    save/close routing through _execute_live_excel_write, and get_office_version_info app isolation
+    bridge = AppleScriptBridge()
+    us = "\x1f"
+
+    # 3a. 1x1 live Excel error cell (#DIV/0!) returns [["#DIV/0!"]] in both single & batch readers
+    gs, fs = "\x1d", "\x1c"
+
+    async def fake_exec_err_cell(script: str, args=None, timeout=None) -> str:
+        if "outBlocks" in script:
+            return f"Book.xlsx{fs}Sheet1{us}A1{gs}{gs}{gs}#DIV/0!"
+        return f"Book.xlsx{us}Sheet1{gs}{gs}{gs}#DIV/0!"
+
+    monkeypatch.setattr(bridge, "execute_applescript", fake_exec_err_cell)
+    rd_1x1 = await bridge.read_live_excel_range("A1", sheet_name="Sheet1", workbook_name="Book.xlsx")
+    assert rd_1x1["values"] == [["#DIV/0!"]]
+    brd_1x1 = await bridge.batch_read_live_excel_ranges(
+        [{"sheet_name": "Sheet1", "range": "A1"}], workbook_name="Book.xlsx"
+    )
+    assert brd_1x1["results"][0]["values"] == [["#DIV/0!"]]
+
+    # 3b. Single-sheet (no '!') formula quote sanitization & batch_write_live_excel_cells aliases/reversed bounds
+    captured_writes = []
+
+    async def fake_exec_live_write(script: str, args=None, timeout=None, **_kw) -> str:
+        captured_writes.append((script, list(args or [])))
+        if "dirtySheets" in script:
+            return f"Book.xlsx{us}Sheet1{us}3"
+        if "rowCount" in script:
+            return f"Book.xlsx{us}Sheet1{us}1{us}1"
+        return f"Book.xlsx{us}Sheet1{us}B2{us}ok"
+
+    monkeypatch.setattr(bridge, "_execute_live_excel_write", fake_exec_live_write)
+    await bridge.write_live_excel_cell("B2", "=IF(A1>0, 'Go', 'Stop')", sheet_name="Sheet1", workbook_name="Book.xlsx")
+    assert '=IF(A1>0, "Go", "Stop")' in captured_writes[-1][1]
+
+    await bridge.write_live_excel_range("B2", [["=IF(A1>0, 'Yes', 'No')"]], sheet_name="Sheet1", workbook_name="Book.xlsx")
+    assert any('=IF(A1>0, "Yes", "No")' in a for a in captured_writes[-1][1])
+
+    await bridge.batch_write_live_excel_cells(
+        [
+            {"cell_range": "C3:B2", "value": "=IF(A1>0, 'Hi', 'Bye')"},
+            {"cell_range": "D5:D5", "value": "=SUM(B2:C2)"},
+        ],
+        sheet_name="Sheet1",
+        workbook_name="Book.xlsx",
+    )
+    last_batch_args = captured_writes[-1][1]
+    assert any("B2:C3" in a for a in last_batch_args), f"Expected normalized B2:C3, got {last_batch_args}"
+    assert any('=IF(A1>0, "Hi", "Bye")' in a for a in last_batch_args)
+    assert any("D5" in a and "=SUM(B2:C2)" in a for a in last_batch_args)
+
+    # 3c. save_excel_workbook & close_excel_workbook route through _execute_live_excel_write
+    routed_ops = []
+
+    async def fake_routed_write(script: str, args=None, timeout=None, **kw) -> str:
+        routed_ops.append((script, list(args or []), kw))
+        return f"Book.xlsx{us}saved"
+
+    monkeypatch.setattr(bridge, "_execute_live_excel_write", fake_routed_write)
+    monkeypatch.setattr(
+        bridge,
+        "execute_applescript",
+        lambda *a, **kw: __import__("asyncio").sleep(
+            0, result=f"Book.xlsx{us}https://contoso.sharepoint.com{us}https://contoso.sharepoint.com/Book.xlsx"
+        ),
+    )
+    monkeypatch.delenv("M365_MCP_RESTRICT_WRITE_TO_PROJECT_DIR", raising=False)
+    await bridge.save_excel_workbook(workbook_name="Book.xlsx")
+    assert routed_ops and routed_ops[-1][2].get("restore_calculation") is False
+    await bridge.close_excel_workbook(workbook_name="Book.xlsx", save_changes="no")
+    assert len(routed_ops) == 2
+
+    # 3d. OneDrive/SharePoint https://... in-place save blocked when M365_MCP_RESTRICT_WRITE_TO_PROJECT_DIR=true
+    monkeypatch.setenv("M365_MCP_RESTRICT_WRITE_TO_PROJECT_DIR", "true")
+    with pytest.raises(PermissionError, match="M365_MCP_RESTRICT_WRITE_TO_PROJECT_DIR"):
+        await bridge.save_excel_workbook(workbook_name="Book.xlsx")
+    monkeypatch.delenv("M365_MCP_RESTRICT_WRITE_TO_PROJECT_DIR", raising=False)
+
+    # 3e. Word insert_at_selection checks active document guard in AppleScript
+    word_scripts = []
+
+    async def fake_word_exec(script: str, args=None, timeout=None) -> str:
+        word_scripts.append((script, list(args or [])))
+        return f"Target.docx{us}10"
+
+    monkeypatch.setattr(bridge, "execute_applescript", fake_word_exec)
+    await bridge.write_live_word_text("Hello", document_name="Target.docx", mode="insert_at_selection")
+    assert "(name of active document) is not (name of targetDoc)" in word_scripts[-1][0]
+
+    # 3f. open_excel_file re-raises TimeoutError from post-open calculate instead of swallowing it
+    dummy_xl = tmp_path / "TimeoutCalc.xlsx"
+    dummy_xl.write_bytes(b"PK")
+
+    async def fake_find_already(_p):
+        return {"name": "TimeoutCalc.xlsx", "full_name": str(dummy_xl), "saved": True, "active_sheet": "Sheet1"}
+
+    async def fake_calc_timeout(script: str, args=None, timeout=None) -> str:
+        raise TimeoutError("Excel modal blocked calculate")
+
+    monkeypatch.setattr(bridge, "find_open_excel_workbook_by_path", fake_find_already)
+    monkeypatch.setattr(bridge, "execute_applescript", fake_calc_timeout)
+    with pytest.raises(TimeoutError, match="Excel modal"):
+        await bridge.open_excel_file(str(dummy_xl))
+
+    # 3g. get_office_version_info isolates missing apps (never queries uninstalled app names)
+    ver_calls = []
+
+    async def fake_ver_exec(script: str, args=None, timeout=None) -> str:
+        ver_calls.append(list(args or []))
+        return f"false{us}true{us}false"
+
+    def fake_bundle_info(app_name: str):
+        if app_name == "Microsoft Excel":
+            return {"installed": True, "version": "16.90"}
+        return {"installed": False, "version": None}
+
+    monkeypatch.setattr(bridge, "get_app_bundle_info", fake_bundle_info)
+    monkeypatch.setattr(bridge, "execute_applescript", fake_ver_exec)
+    v_info = await bridge.get_office_version_info()
+    assert ver_calls == [["", "Microsoft Excel", ""]]
+    assert v_info["excel"]["installed"] is True and v_info["excel"]["running"] is True
+    assert v_info["word"]["installed"] is False and v_info["word"]["running"] is False
+    assert v_info["powerpoint"]["installed"] is False and v_info["powerpoint"]["running"] is False
+
 
 
 

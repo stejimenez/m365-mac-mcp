@@ -24,8 +24,13 @@ from openpyxl.utils import column_index_from_string, get_column_letter
 from openpyxl.utils.cell import coordinate_from_string
 
 from controllers.excel.reader import ExcelReaderMixin
-from frontier.dependency_graph import build_dependency_graph, trace_cell_dependencies
+from frontier.dependency_graph import (
+    _row_label,
+    build_dependency_graph,
+    trace_cell_dependencies,
+)
 from frontier.snapshot_cache import FrontierSnapshotCache, SheetSnapshot, WorkbookSnapshot
+from integrations.applescript.base import FocusCollisionError
 from utils.config import DEFAULT_CONFIG
 from utils.logger import setup_logger
 from utils.validators import match_sheet_name, sanitize_for_json
@@ -35,9 +40,59 @@ logger = setup_logger(__name__)
 _MAX_FRONTIER_REGEX_LEN = 256
 _FRONTIER_SEARCH_TIMEOUT_SEC = 15.0
 _FRONTIER_AUDIT_TIMEOUT_SEC = 30.0
-_NESTED_QUANTIFIER_RE = re.compile(
-    r"\((?:[^()\\]|\\.)*[+*](?:[^()\\]|\\.)*\)\s*(?:[+*]|\{\d+,?\d*\})"
-)
+_LIVE_FALLBACK_MAX_BAND_CELLS = 3000
+
+
+def _is_unsafe_regex(pattern: str) -> bool:
+    """Linear-time ReDoS check: reject nested quantified groups (e.g. ((a+))+) and quantified alternations (a|aa)+."""
+    stack: List[List[bool]] = []
+    in_char_class = False
+    i = 0
+    n = len(pattern)
+    while i < n:
+        ch = pattern[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if in_char_class:
+            if ch == "]":
+                in_char_class = False
+            i += 1
+            continue
+        if ch == "[":
+            in_char_class = True
+            i += 1
+            continue
+        if ch == "(":
+            stack.append([False, False])
+            i += 1
+            continue
+        if ch == "|" and stack:
+            stack[-1][1] = True
+            i += 1
+            continue
+        if ch == ")" and stack:
+            has_q, has_alt = stack.pop()
+            j = i + 1
+            while j < n and pattern[j].isspace():
+                j += 1
+            is_quantified = j < n and (
+                pattern[j] in ("+", "*")
+                or (pattern[j] == "{" and bool(re.match(r"\{\d+,?\d*\}", pattern[j:])))
+            )
+            if is_quantified and (has_q or has_alt):
+                return True
+            if stack and (has_q or is_quantified):
+                stack[-1][0] = True
+            if stack and has_alt:
+                stack[-1][1] = True
+            i += 1
+            continue
+        if ch in ("+", "*") or (ch == "{" and bool(re.match(r"\{\d+,?\d*\}", pattern[i:]))):
+            if stack:
+                stack[-1][0] = True
+        i += 1
+    return False
 
 _EXCEL_ERROR_TOKENS = {
     "#REF!",
@@ -188,16 +243,6 @@ def _col_header_label(sh: SheetSnapshot, col: int) -> Optional[str]:
     return None
 
 
-def _row_label_text(sh: SheetSnapshot, row: int, col: int) -> Optional[str]:
-    for lc in (1, 2, 3):
-        if lc >= col:
-            break
-        v = sh.values.get((row, lc))
-        if isinstance(v, str) and v.strip():
-            return v.strip()[:80]
-    return None
-
-
 class FrontierExcelAnalyzer:
     """Isolated Frontier Mode analyzer backed by FrontierSnapshotCache."""
 
@@ -216,7 +261,11 @@ class FrontierExcelAnalyzer:
         snap, cache_hit = await self.cache.get_snapshot(
             self.excel, file_path=file_path, workbook_id=workbook_id
         )
-        graph = build_dependency_graph(snap) if include_dependency_graph else None
+        graph = (
+            await asyncio.to_thread(build_dependency_graph, snap)
+            if include_dependency_graph
+            else None
+        )
 
         sheets_summary: List[Dict[str, Any]] = []
         total_formulas = 0
@@ -429,7 +478,7 @@ class FrontierExcelAnalyzer:
         bounds_map: Dict[str, Tuple[int, int, int, int]],
         sheets_out: List[Dict[str, Any]],
     ) -> None:
-        """Evaluate uncached formulas via read-only live Excel without touching disk."""
+        """Evaluate uncached formulas via read-only live Excel without touching disk (auto-chunking >3,000-cell sheets)."""
         opened_by_us = False
         wb_name: Optional[str] = None
         try:
@@ -443,30 +492,67 @@ class FrontierExcelAnalyzer:
                 wb_name = open_res.get("workbook_name")
                 opened_by_us = True
 
+            # Chunk any wide range exceeding 3,000 cells into <=3,000-cell row bands so full 160x60 windows evaluate completely
+            chunked_ranges: List[Dict[str, Any]] = []
+            band_starts: List[Tuple[str, int, int]] = []
+            for spec in live_ranges:
+                sname = spec["sheet_name"]
+                if sname not in bounds_map:
+                    continue
+                r_min, r_end, c_min, c_end = bounds_map[sname]
+                width = max(1, c_end - c_min + 1)
+                band_rows = max(1, _LIVE_FALLBACK_MAX_BAND_CELLS // width)
+                cur_r = r_min
+                while cur_r <= r_end:
+                    hi_r = min(r_end, cur_r + band_rows - 1)
+                    chunked_ranges.append(
+                        {
+                            "sheet_name": sname,
+                            "range_ref": f"{get_column_letter(c_min)}{cur_r}:{get_column_letter(c_end)}{hi_r}",
+                        }
+                    )
+                    band_starts.append((sname, cur_r, c_min))
+                    cur_r = hi_r + 1
+
             batch_res = await self.applescript.batch_read_live_excel_ranges(
-                ranges=live_ranges,
+                ranges=chunked_ranges,
                 workbook_name=wb_name,
                 include_formulas=False,
                 include_display_values=False,
             )
             by_sheet = {entry["sheet_name"]: entry for entry in sheets_out}
-            for item in batch_res.get("results", []):
+            truncated_sheets: set[str] = set()
+            evaluated_sheets: set[str] = set()
+            for idx, item in enumerate(batch_res.get("results", [])):
                 sname = item.get("sheet_name")
-                if sname not in by_sheet or sname not in bounds_map:
+                if idx < len(band_starts) and band_starts[idx][0] == sname:
+                    _, band_r_min, band_c_min = band_starts[idx]
+                elif sname in bounds_map:
+                    band_r_min, _, band_c_min, _ = bounds_map[sname]
+                else:
                     continue
-                r_min, _, c_min, _ = bounds_map[sname]
+                if sname not in by_sheet:
+                    continue
                 target_entry = by_sheet[sname]
                 rows_dict = target_entry["rows"]
                 for r_off, row_vals in enumerate(item.get("values") or []):
-                    r_num = r_min + r_off
+                    r_num = band_r_min + r_off
                     for c_off, val in enumerate(row_vals):
                         if val is None or val == "":
                             continue
-                        col_let = get_column_letter(c_min + c_off)
+                        col_let = get_column_letter(band_c_min + c_off)
                         rows_dict.setdefault(str(r_num), {})[col_let] = val
+                evaluated_sheets.add(sname)
+                if item.get("truncated"):
+                    truncated_sheets.add(sname)
+            for sname in evaluated_sheets:
+                target_entry = by_sheet[sname]
                 target_entry["live_evaluated"] = True
-                target_entry.pop("uncached_formula_count", None)
-                target_entry.pop("uncached_sample", None)
+                if sname in truncated_sheets:
+                    target_entry["live_fallback_truncated"] = True
+                else:
+                    target_entry.pop("uncached_formula_count", None)
+                    target_entry.pop("uncached_sample", None)
             out["live_fallback_used"] = True
         except TimeoutError as exc:
             out["awaiting_user_action"] = True
@@ -475,6 +561,25 @@ class FrontierExcelAnalyzer:
                 "HARD STOP IMMEDIATELY: Microsoft Excel timed out during read-only live fallback "
                 "(likely waiting on a macOS 'Grant Access' or modal dialog). Do NOT retry blindly or "
                 "invent uncached numbers; ask the user to approve/dismiss the Excel dialog and reply 'continue'."
+            )
+        except FocusCollisionError as exc:
+            out["awaiting_user_action"] = True
+            out["live_fallback_error"] = str(exc)
+            out["app_name"] = exc.app_name
+            out["active_document"] = exc.active_document
+            out["target_document"] = exc.target_document
+            out["hint"] = (
+                f"HARD STOP IMMEDIATELY: {exc.app_name} is currently frontmost on '{exc.active_document}'. "
+                f"Opening '{exc.target_document}' for live formula fallback would steal keyboard input. "
+                f"Ask the user to switch out of {exc.app_name} and reply 'continue'."
+            )
+        except PermissionError as exc:
+            out["awaiting_user_action"] = True
+            out["live_fallback_error"] = str(exc)
+            out["hint"] = (
+                "HARD STOP IMMEDIATELY: macOS denied permission for live Microsoft Excel fallback "
+                "(Automation -1743 or Files & Folders access). Do NOT invent uncached numbers; "
+                "ask the user to grant permission in System Settings > Privacy & Security and reply 'continue'."
             )
         except Exception as exc:
             out["live_fallback_warning"] = f"Live Excel fallback unavailable: {exc}"
@@ -516,9 +621,9 @@ class FrontierExcelAnalyzer:
                 raise ValueError(
                     f"Regex query exceeds {_MAX_FRONTIER_REGEX_LEN} characters; simplify the pattern or pass regex=False."
                 )
-            if _NESTED_QUANTIFIER_RE.search(query):
+            if _is_unsafe_regex(query):
                 raise ValueError(
-                    "Unsafe nested-quantifier regex rejected to prevent catastrophic backtracking; simplify the pattern or pass regex=False."
+                    "Unsafe nested-quantifier or quantified-alternation regex rejected to prevent catastrophic backtracking; simplify the pattern or pass regex=False."
                 )
             try:
                 pattern = re.compile(query, re.IGNORECASE)
@@ -559,7 +664,7 @@ class FrontierExcelAnalyzer:
                                 "sheet": sh.name,
                                 "cell": f"{get_column_letter(c)}{r}",
                             }
-                            rlbl = _row_label_text(sh, r, c)
+                            rlbl = _row_label(sh, r, c)
                             if rlbl:
                                 item["row_label"] = rlbl
                             chdr = _col_header_label(sh, c)
@@ -615,7 +720,8 @@ class FrontierExcelAnalyzer:
         snap, cache_hit = await self.cache.get_snapshot(
             self.excel, file_path=file_path, workbook_id=workbook_id
         )
-        res = trace_cell_dependencies(
+        res = await asyncio.to_thread(
+            trace_cell_dependencies,
             snapshot=snap,
             sheet_name=sheet_name,
             cell=cell,
@@ -706,7 +812,7 @@ class FrontierExcelAnalyzer:
                                     {
                                         "sheet": sh.name,
                                         "cell": f"{get_column_letter(c)}{r}",
-                                        "row_label": _row_label_text(sh, r, c),
+                                        "row_label": _row_label(sh, r, c),
                                         "formula": fml,
                                         "signature": sig,
                                         "dominant_signature": dominant_sig,
@@ -717,7 +823,7 @@ class FrontierExcelAnalyzer:
                 if include_hardcode_checks:
                     for r, num_entries in sorted(row_numerics.items()):
                         fml_in_row = len(row_formulas.get(r, []))
-                        rlbl = (_row_label_text(sh, r, max(c for c, _ in num_entries)) or "").lower()
+                        rlbl = (_row_label(sh, r, max(c for c, _ in num_entries)) or "").lower()
                         is_calc_row = any(kw in rlbl for kw in _CALC_ROW_KEYWORDS)
                         if fml_in_row >= 2 or (is_calc_row and fml_in_row >= 1):
                             for c, val in num_entries:
@@ -728,7 +834,7 @@ class FrontierExcelAnalyzer:
                                     {
                                         "sheet": sh.name,
                                         "cell": f"{get_column_letter(c)}{r}",
-                                        "row_label": _row_label_text(sh, r, c),
+                                        "row_label": _row_label(sh, r, c),
                                         "value": val,
                                         "reason": (
                                             f"Hardcoded numeric literal in row with {fml_in_row} formulas"
@@ -852,11 +958,23 @@ class FrontierExcelAnalyzer:
                 return a.isoformat() == b.isoformat()
             return a == b
 
+        abort_event = threading.Event()
+
         def _run_diff_sync() -> Dict[str, Any]:
+            missing_diff_sheets: List[str] = []
             if sheet_names:
                 requested = {str(s).strip().lower() for s in sheet_names if str(s).strip()}
                 base_order = [s for s in base_snap.sheet_order if s.strip().lower() in requested]
                 curr_order = [s for s in curr_snap.sheet_order if s.strip().lower() in requested]
+                found_low = {s.strip().lower() for s in base_order} | {s.strip().lower() for s in curr_order}
+                missing_diff_sheets = [
+                    str(s) for s in sheet_names if str(s).strip() and str(s).strip().lower() not in found_low
+                ]
+                if not base_order and not curr_order:
+                    raise ValueError(
+                        f"None of the requested sheet_names {list(sheet_names)} exist in either workbook. "
+                        f"Baseline sheets: {base_snap.sheet_order}; Current sheets: {curr_snap.sheet_order}"
+                    )
             else:
                 base_order = list(base_snap.sheet_order)
                 curr_order = list(curr_snap.sheet_order)
@@ -877,6 +995,8 @@ class FrontierExcelAnalyzer:
             total_new_errors = 0
 
             for sname in common_sheets:
+                if abort_event.is_set():
+                    break
                 b_sh = base_snap.sheets[sname]
                 c_sh = curr_snap.sheets[sname]
 
@@ -900,6 +1020,8 @@ class FrontierExcelAnalyzer:
                 new_errors: List[Dict[str, Any]] = []
 
                 for coord in all_coords:
+                    if abort_event.is_set():
+                        break
                     r, c = coord
                     b_fml = b_sh.formulas.get(coord)
                     c_fml = c_sh.formulas.get(coord)
@@ -913,8 +1035,8 @@ class FrontierExcelAnalyzer:
                                 direct_edits.append(
                                     {
                                         "cell": f"{get_column_letter(c)}{r}",
-                                        "row_label": _row_label_text(c_sh, r, c)
-                                        or _row_label_text(b_sh, r, c),
+                                        "row_label": _row_label(c_sh, r, c)
+                                        or _row_label(b_sh, r, c),
                                         "col_header": _col_header_label(c_sh, c)
                                         or _col_header_label(b_sh, c),
                                         "edit_type": "formula_changed",
@@ -932,8 +1054,8 @@ class FrontierExcelAnalyzer:
                             direct_edits.append(
                                 {
                                     "cell": f"{get_column_letter(c)}{r}",
-                                    "row_label": _row_label_text(c_sh, r, c)
-                                    or _row_label_text(b_sh, r, c),
+                                    "row_label": _row_label(c_sh, r, c)
+                                    or _row_label(b_sh, r, c),
                                     "col_header": _col_header_label(c_sh, c)
                                     or _col_header_label(b_sh, c),
                                     "edit_type": (
@@ -952,8 +1074,8 @@ class FrontierExcelAnalyzer:
                             direct_edits.append(
                                 {
                                     "cell": f"{get_column_letter(c)}{r}",
-                                    "row_label": _row_label_text(c_sh, r, c)
-                                    or _row_label_text(b_sh, r, c),
+                                    "row_label": _row_label(c_sh, r, c)
+                                    or _row_label(b_sh, r, c),
                                     "col_header": _col_header_label(c_sh, c)
                                     or _col_header_label(b_sh, c),
                                     "edit_type": (
@@ -981,8 +1103,8 @@ class FrontierExcelAnalyzer:
                                 direct_edits.append(
                                     {
                                         "cell": f"{get_column_letter(c)}{r}",
-                                        "row_label": _row_label_text(c_sh, r, c)
-                                        or _row_label_text(b_sh, r, c),
+                                        "row_label": _row_label(c_sh, r, c)
+                                        or _row_label(b_sh, r, c),
                                         "col_header": _col_header_label(c_sh, c)
                                         or _col_header_label(b_sh, c),
                                         "edit_type": edit_kind,
@@ -998,7 +1120,7 @@ class FrontierExcelAnalyzer:
                             new_errors.append(
                                 {
                                     "cell": f"{get_column_letter(c)}{r}",
-                                    "row_label": _row_label_text(c_sh, r, c),
+                                    "row_label": _row_label(c_sh, r, c),
                                     "col_header": _col_header_label(c_sh, c),
                                     "old_value": b_val,
                                     "error": c_val,
@@ -1059,7 +1181,7 @@ class FrontierExcelAnalyzer:
                 and total_new_errors == 0
             )
 
-            return {
+            diff_out: Dict[str, Any] = {
                 "status": "success",
                 "mode": "frontier",
                 "identical": identical,
@@ -1096,9 +1218,20 @@ class FrontierExcelAnalyzer:
                 "recommended_sheets_to_audit": recommended_sheets_to_audit,
                 "downstream_impacted_sheets": downstream_impacted,
             }
+            if missing_diff_sheets:
+                diff_out["missing_sheets"] = missing_diff_sheets
+            return diff_out
 
-        out = await asyncio.wait_for(
-            asyncio.to_thread(_run_diff_sync),
-            timeout=_FRONTIER_AUDIT_TIMEOUT_SEC,
-        )
+        try:
+            out = await asyncio.wait_for(
+                asyncio.to_thread(_run_diff_sync),
+                timeout=_FRONTIER_AUDIT_TIMEOUT_SEC,
+            )
+        except asyncio.TimeoutError as exc:
+            abort_event.set()
+            raise ValueError(
+                f"Frontier diff timed out after {_FRONTIER_AUDIT_TIMEOUT_SEC:g}s; pass sheet_names to compare a subset of sheets."
+            ) from exc
+        finally:
+            abort_event.set()
         return sanitize_for_json(out)

@@ -143,7 +143,8 @@ class PowerPointController(HandleLockMixin):
                 allowed_extensions=(".pptx", ".potx"),
             )
             if resolved_template is not None:
-                prs = Presentation(open_office_template(resolved_template))
+                tpl_src = await asyncio.to_thread(open_office_template, resolved_template)
+                prs = await asyncio.to_thread(Presentation, tpl_src)
             else:
                 prs = Presentation()
                 # Modern 16:9 widescreen default instead of python-pptx legacy 4:3
@@ -231,6 +232,13 @@ class PowerPointController(HandleLockMixin):
                     sld_id_lst.remove(new_el)
                     sld_id_lst.insert(target_pos, new_el)
                     slide_index = target_pos
+                    # Keep shifted slide indices synchronized across metadata and per-slide store
+                    for existing_s in self.active_presentations[presentation_id]["slides"].values():
+                        if existing_s["metadata"]["index"] >= target_pos:
+                            existing_s["metadata"]["index"] += 1
+                    for meta_s in self.active_presentations[presentation_id]["metadata"].get("slides", []):
+                        if meta_s["index"] >= target_pos:
+                            meta_s["index"] += 1
 
                 slide_data = {
                     "slide_id": slide_id,
@@ -247,11 +255,15 @@ class PowerPointController(HandleLockMixin):
                 self.active_presentations[presentation_id]["dirty"] = True
 
                 self.active_presentations[presentation_id]["metadata"]["slide_count"] = len(prs.slides)
-                self.active_presentations[presentation_id]["metadata"].setdefault("slides", []).append({
-                    "slide_id": slide_id,
-                    "index": slide_index,
-                    "layout": layout,
-                })
+                slides_meta_list = self.active_presentations[presentation_id]["metadata"].setdefault("slides", [])
+                slides_meta_list.insert(
+                    slide_index,
+                    {
+                        "slide_id": slide_id,
+                        "index": slide_index,
+                        "layout": layout,
+                    },
+                )
 
             logger.info(f"Added slide to presentation {presentation_id}")
             return slide_data
@@ -270,6 +282,8 @@ class PowerPointController(HandleLockMixin):
             presentation_id = self._resolve_presentation_id(presentation_id)
             if not slides or not isinstance(slides, list):
                 raise ValueError("slides must be a non-empty list of slide specification dicts.")
+            if not all(isinstance(s, dict) for s in slides):
+                raise ValueError("Each slide entry in slides must be a dict.")
 
             async with self._get_handle_lock(presentation_id):
                 return await self._batch_add_slides_locked(presentation_id, slides)
@@ -282,15 +296,13 @@ class PowerPointController(HandleLockMixin):
         presentation_id: str,
         slides: List[Dict[str, Any]],
     ) -> Dict[str, Any]:
-        if True:
-            entry = self.active_presentations[presentation_id]
-            prs = entry["pptx_object"]
-            now_ts = time.time()
-            added_summaries: List[Dict[str, Any]] = []
+        entry = self.active_presentations[presentation_id]
+        prs = entry["pptx_object"]
+        now_ts = time.time()
+        added_summaries: List[Dict[str, Any]] = []
 
+        try:
             for spec in slides:
-                if not isinstance(spec, dict):
-                    raise ValueError("Each slide entry in slides must be a dict.")
                 layout_name = str(spec.get("layout") or "Title and Content")
                 layout_index = self._resolve_layout_index(prs, layout_name)
                 slide_obj = prs.slides.add_slide(prs.slide_layouts[layout_index])
@@ -302,7 +314,7 @@ class PowerPointController(HandleLockMixin):
                 if title_text is not None and title_shape is not None:
                     title_shape.text_frame.text = str(title_text)
                     if spec.get("title_formatting"):
-                        await self._apply_text_formatting(title_shape.text_frame, spec["title_formatting"])
+                        self._apply_text_formatting(title_shape.text_frame, spec["title_formatting"])
 
                 body_text: Optional[str] = None
                 if spec.get("bullets") is not None:
@@ -333,7 +345,7 @@ class PowerPointController(HandleLockMixin):
                         tf = tb.text_frame
                         tf.text = body_text
                     if spec.get("content_formatting"):
-                        await self._apply_text_formatting(tf, spec["content_formatting"])
+                        self._apply_text_formatting(tf, spec["content_formatting"])
 
                 if spec.get("notes"):
                     slide_obj.notes_slide.notes_text_frame.text = str(spec["notes"])
@@ -351,17 +363,19 @@ class PowerPointController(HandleLockMixin):
                     summary["title"] = str(title_text)
                 entry["metadata"].setdefault("slides", []).append(summary)
                 added_summaries.append(summary)
-
-            entry["dirty"] = True
+        finally:
+            if added_summaries:
+                entry["dirty"] = True
             entry["metadata"]["slide_count"] = len(prs.slides)
-            logger.info(f"Batch-added {len(added_summaries)} slides to presentation {presentation_id}")
-            return {
-                "status": "success",
-                "presentation_id": presentation_id,
-                "slides_added": len(added_summaries),
-                "total_slides": len(prs.slides),
-                "slides": added_summaries,
-            }
+
+        logger.info(f"Batch-added {len(added_summaries)} slides to presentation {presentation_id}")
+        return {
+            "status": "success",
+            "presentation_id": presentation_id,
+            "slides_added": len(added_summaries),
+            "total_slides": len(prs.slides),
+            "slides": added_summaries,
+        }
     
     async def add_text(
         self,
@@ -409,7 +423,7 @@ class PowerPointController(HandleLockMixin):
                     text_frame.text = text
 
                 if formatting and text_frame:
-                    await self._apply_text_formatting(text_frame, formatting)
+                    self._apply_text_formatting(text_frame, formatting)
 
                 self.active_presentations[presentation_id]["dirty"] = True
             logger.info(f"Added text to slide {slide_id}")
@@ -447,7 +461,7 @@ class PowerPointController(HandleLockMixin):
             height = Inches(size.get("height", 3))
 
             async with self._get_handle_lock(presentation_id):
-                slide_obj.shapes.add_picture(str(image_path), left, top, width, height)
+                await asyncio.to_thread(slide_obj.shapes.add_picture, str(image_path), left, top, width, height)
                 self.active_presentations[presentation_id]["dirty"] = True
             
             logger.info(f"Added image to slide {slide_id}")
@@ -513,9 +527,15 @@ class PowerPointController(HandleLockMixin):
                 save_path = assert_safe_write_path(Path(existing_fp))
 
             if not save_path.suffix:
-                save_path = save_path.with_suffix(".pptx")
+                save_path = assert_safe_write_path(save_path.with_suffix(".pptx"), raw_input=file_path)
+            elif save_path.suffix.lower() != ".pptx":
+                raise ValueError(
+                    f"Unsupported presentation file extension '{save_path.suffix}': save_presentation writes OOXML '.pptx' files only."
+                )
             save_path.parent.mkdir(parents=True, exist_ok=True)
             async with self._get_handle_lock(presentation_id):
+                if presentation_id not in self.active_presentations:
+                    raise ValueError(f"Presentation '{presentation_id}' was closed before save could complete.")
                 await asyncio.to_thread(atomic_save_via_temp, prs.save, save_path)
                 entry["metadata"]["file_path"] = str(save_path)
                 entry["metadata"]["is_temporary"] = False
@@ -533,17 +553,12 @@ class PowerPointController(HandleLockMixin):
             logger.error(f"Failed to save presentation: {e}")
             raise
     
-    async def _apply_text_formatting(
+    def _apply_text_formatting(
         self,
         text_frame,
         formatting: Dict[str, Any]
     ) -> None:
-        """Apply text formatting to a text frame.
-        
-        Args:
-            text_frame: PowerPoint text frame object
-            formatting: Formatting options
-        """
+        """Apply text formatting to a text frame."""
         try:
             align_map = {
                 "left": PP_ALIGN.LEFT,
@@ -560,20 +575,30 @@ class PowerPointController(HandleLockMixin):
                 if len(hex_color) == 6 and re.fullmatch(r"[0-9A-Fa-f]{6}", hex_color):
                     rgb_color = RGBColor(*(int(hex_color[i:i+2], 16) for i in (0, 2, 4)))
 
+            font_size_pt = None
+            if "font_size" in formatting and formatting["font_size"] is not None:
+                try:
+                    font_size_pt = Pt(float(formatting["font_size"]))
+                except (TypeError, ValueError):
+                    logger.warning(f"Ignoring invalid PowerPoint font_size: {formatting['font_size']!r}")
+            align_val = None
+            if "alignment" in formatting and formatting["alignment"] is not None:
+                align_val = align_map.get(str(formatting["alignment"]).strip().lower())
+
             for paragraph in text_frame.paragraphs:
-                if "font_size" in formatting:
-                    paragraph.font.size = Pt(formatting["font_size"])
-                if "font_name" in formatting:
-                    paragraph.font.name = formatting["font_name"]
+                if font_size_pt is not None:
+                    paragraph.font.size = font_size_pt
+                if "font_name" in formatting and formatting["font_name"]:
+                    paragraph.font.name = str(formatting["font_name"])
                 if "bold" in formatting:
-                    paragraph.font.bold = formatting["bold"]
+                    paragraph.font.bold = bool(formatting["bold"])
                 if "italic" in formatting:
-                    paragraph.font.italic = formatting["italic"]
+                    paragraph.font.italic = bool(formatting["italic"])
                 if rgb_color is not None:
                     paragraph.font.color.rgb = rgb_color
-                if "alignment" in formatting and formatting["alignment"] in align_map:
-                    paragraph.alignment = align_map[formatting["alignment"]]
-            
+                if align_val is not None:
+                    paragraph.alignment = align_val
+
         except Exception as e:
             logger.warning(f"Failed to apply some text formatting: {e}")
     

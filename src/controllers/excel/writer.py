@@ -87,7 +87,7 @@ class ExcelWriterMixin:
     _MISSING_EQ_FORMULA_RE = re.compile(
         r"^(?:IF|IFERROR|SUM|SUMIF|SUMIFS|SUMPRODUCT|NPV|IRR|MIRR|XNPV|XIRR|"
         r"AVERAGE|MIN|MAX|COUNT|COUNTIF|COUNTIFS|INDEX|MATCH|VLOOKUP|XLOOKUP|"
-        r"CHOOSE|OFFSET|PV|FV|PMT|RATE)\s*\(.*\)$",
+        r"CHOOSE|OFFSET|PV|FV|PMT|RATE)\(.*\)$",
         re.IGNORECASE,
     )
     _CELL_OR_SHEET_REF_RE = re.compile(
@@ -289,20 +289,23 @@ class ExcelWriterMixin:
             ws = self._get_sheet(entry, sheet_name)
             wb = entry["workbook_object"]
 
-            # Atomic pre-write formula guard scan
+            # Atomic pre-write formula guard scan (reads ws._cells sparsely without allocating blank cells)
             guard_mode = self.get_formula_guard_mode()
             if not allow_formula_overwrite and guard_mode != "off":
                 blocked: List[Dict[str, Any]] = []
+                cells_dict = getattr(ws, "_cells", None)
                 for row_idx, row_data in enumerate(data):
                     for col_idx, raw_val in enumerate(row_data):
-                        existing = ws.cell(row=start_row + row_idx, column=start_col + col_idx).value
+                        r_pos, c_pos = start_row + row_idx, start_col + col_idx
+                        cobj = cells_dict.get((r_pos, c_pos)) if isinstance(cells_dict, dict) else ws.cell(row=r_pos, column=c_pos)
+                        existing = cobj.value if cobj is not None else None
                         if isinstance(existing, str) and existing.startswith("="):
                             clean_val, _ = self._coerce_excel_write_value(raw_val)
                             new_is_fml = isinstance(clean_val, str) and clean_val.startswith("=")
                             if guard_mode == "strict" or not new_is_fml:
                                 blocked.append({
                                     "sheet": ws.title,
-                                    "cell": f"{get_column_letter(start_col + col_idx)}{start_row + row_idx}",
+                                    "cell": f"{get_column_letter(c_pos)}{r_pos}",
                                     "existing_formula": existing,
                                     "proposed_value": clean_val,
                                 })
@@ -563,6 +566,7 @@ class ExcelWriterMixin:
                 r2 = r1
 
             origin = f"{get_column_letter(c1)}{r1}"
+            fml_str = sanitize_excel_formula_quotes(fml_str)
             translator = Translator(fml_str, origin=origin)
             matrix: List[List[Any]] = []
             for r in range(r1, r2 + 1):
@@ -665,28 +669,36 @@ class ExcelWriterMixin:
         # Multi-sheet sheet_name guard: reject after alias normalization and before any mutations
         self._validate_batch_sheet_names(operations, default_sheet, list(wb.sheetnames))
 
-        # Atomic pre-write formula guard scan across ALL operations before mutating any cell
+        # Pre-resolve and validate ALL operations atomically before mutating any cell (avoids partial writes & double Translator runs)
+        prepared_ops: List[Tuple[Dict[str, Any], Any, str, int, int, List[List[Any]]]] = []
+        for op in operations:
+            op_sheet = self._extract_batch_sheet_name(op, default_sheet_name=default_sheet)
+            start_cell = self._extract_batch_start_cell(op)
+            data = self._resolve_batch_op_data(op)
+            ws = self._get_sheet(entry, op_sheet)
+            clean_start = validate_cell_ref(start_cell)
+            col_letter, start_row = coordinate_from_string(clean_start)
+            start_col = column_index_from_string(col_letter)
+            prepared_ops.append((op, ws, clean_start, start_row, start_col, data))
+
+        # Atomic pre-write formula guard scan across ALL operations (sparse ws._cells lookup)
         guard_mode = self.get_formula_guard_mode()
         if not allow_formula_overwrite and guard_mode != "off":
             blocked: List[Dict[str, Any]] = []
-            for op in operations:
-                op_sheet = self._extract_batch_sheet_name(op, default_sheet_name=default_sheet)
-                start_cell = self._extract_batch_start_cell(op)
-                data = self._resolve_batch_op_data(op)
-                ws = self._get_sheet(entry, op_sheet)
-                clean_start = validate_cell_ref(start_cell)
-                col_letter, start_row = coordinate_from_string(clean_start)
-                start_col = column_index_from_string(col_letter)
+            for _op, ws, _clean_start, start_row, start_col, data in prepared_ops:
+                cells_dict = getattr(ws, "_cells", None)
                 for row_idx, row_data in enumerate(data):
                     for col_idx, raw_val in enumerate(row_data):
-                        existing = ws.cell(row=start_row + row_idx, column=start_col + col_idx).value
+                        r_pos, c_pos = start_row + row_idx, start_col + col_idx
+                        cobj = cells_dict.get((r_pos, c_pos)) if isinstance(cells_dict, dict) else ws.cell(row=r_pos, column=c_pos)
+                        existing = cobj.value if cobj is not None else None
                         if isinstance(existing, str) and existing.startswith("="):
                             clean_val, _ = self._coerce_excel_write_value(raw_val)
                             new_is_fml = isinstance(clean_val, str) and clean_val.startswith("=")
                             if guard_mode == "strict" or not new_is_fml:
                                 blocked.append({
                                     "sheet": ws.title,
-                                    "cell": f"{get_column_letter(start_col + col_idx)}{start_row + row_idx}",
+                                    "cell": f"{get_column_letter(c_pos)}{r_pos}",
                                     "existing_formula": existing,
                                     "proposed_value": clean_val,
                                 })
@@ -698,16 +710,10 @@ class ExcelWriterMixin:
         range_warnings: List[str] = []
         formulas_updated = 0
 
-        for op in operations:
-            op_sheet = self._extract_batch_sheet_name(op, default_sheet_name=default_sheet)
-            start_cell = self._extract_batch_start_cell(op)
-            data = self._resolve_batch_op_data(op)
+        for op, ws, clean_start, start_row, start_col, data in prepared_ops:
             formatting = op.get("formatting")
             header_formatting = op.get("header_formatting")
             number_format = op.get("number_format")
-
-            ws = self._get_sheet(entry, op_sheet)
-            clean_start = validate_cell_ref(start_cell)
             col_letter, start_row = coordinate_from_string(clean_start)
             start_col = column_index_from_string(col_letter)
             max_cols = 0
@@ -849,7 +855,8 @@ class ExcelWriterMixin:
         async with self._get_wb_lock(workbook_id):
             ws = self._get_sheet(entry, sheet_name)
             wb = entry["workbook_object"]
-            normalized = formula if formula.startswith("=") else f"={formula}"
+            clean_fml = formula.strip()
+            normalized = clean_fml if clean_fml.startswith("=") else f"={clean_fml}"
             normalized = self._normalize_formula_sheet_refs(wb, normalized)
             formula_warnings = self._inspect_formula_sheet_refs(wb, normalized, cell_ref=clean_cell)
 

@@ -9,6 +9,33 @@ This project follows [Semantic Versioning (`MAJOR.MINOR.PATCH`)](https://semver.
 
 ---
 
+## [v3.4.2] - 2026-12-22
+
+### Fixed & Hardened
+- **Save Path, Export, Write-Fence & Cloud URL Hardening (`io_lifecycle.py`, `word_controller.py`, `powerpoint_controller.py`, `base.py`, `excel_core.py`, `word_bridge.py`):**
+  - Auto-derives sibling target extensions when `file_path` is omitted on non-native exports (`Memo.docx` -> `Memo.pdf`, `Model.xlsx` -> `Model.csv` or `Model.pdf`) so source files are never overwritten, validates export formats and VBA support before creating directories, and re-runs `assert_safe_write_path` after any suffix append.
+  - Added shared `_verify_live_inplace_write_path()` for OneDrive and SharePoint `https://...` files (allowed normally; blocked with `PermissionError` when `M365_MCP_RESTRICT_WRITE_TO_PROJECT_DIR=true`).
+  - Re-verifies active workbook/document/presentation handles inside per-handle locks and rejects non-`.pptx` extensions in `save_presentation`.
+- **Excel Controllers, OOXML Comments & Layout Hardening (`comments_ooxml.py`, `io_lifecycle.py`, `reader.py`, `writer.py`, `formatter.py`, `charts_tables.py`, `sheet_layout.py`):**
+  - Added thread-safe `_ET_NS_LOCK` around XML default-namespace serialization in `comments_ooxml.py` to prevent concurrent `<ns0:` corruption during parallel saves.
+  - Fixed false `#CIRCULAR!` warnings on cross-sheet ranges, `$A$0` crashes, dense evaluated-value OOM in `audit_workbook_formulas`, and ghost-cell mutation in `sheet_layout.py` (`_sparse_val()`).
+  - Enforced a `100,000`-cell cap on explicit formatting/clear ranges, deferred `sheet_order` until all ops validate, offloaded `batch_format_workbook` to `asyncio.to_thread`, fixed 8-char ARGB matching in `replace_colors`, and preserved comments on empty cells inside `read_range(include_comments=True)`.
+  - Tightened missing-`=` formula repair against prose strings, sanitized quotes before formula translation in `fill_formula`, and fixed word-boundary matching in `resolve_workbook_magnitude` plus 2-column blank-label unit sub-header detection.
+- **Frontier Mode Security, Wide-Sheet Chunking & Event-Loop Offloading (`config.py`, `snapshot_cache.py`, `dependency_graph.py`, `analyzer.py`):**
+  - Extended `assert_safe_zip_size` zip-bomb checks to `.xlsb` workbooks, replaced the ReDoS regex check with a linear-time parenthesis-depth validator, and enabled case-insensitive formula reference parsing in `dependency_graph.py`.
+  - Auto-chunked wide `>3,000`-cell sheets into `<=3,000`-cell row bands inside `excel_frontier_read_sheets(..., live_fallback=True)` and surfaced `awaiting_user_action: true` + `HARD STOP` on `FocusCollisionError` and `PermissionError`.
+  - Offloaded `map_workbook` graph builds and `trace_dependencies` to `asyncio.to_thread`, rejected missing/typoed `sheet_names` in `diff_workbooks`, and mapped diff timeouts cleanly to `ValueError`.
+- **AppleScript Bridge Reliability & Deduplication (`base.py`, `excel_core.py`, `excel_io.py`, `word_bridge.py`):**
+  - Fixed 1x1 live Excel error cells (`#DIV/0!`, `#REF!`) returning empty grids in `read_live_excel_range` and `batch_read_live_excel_ranges`, sanitized single-sheet live formula quotes unconditionally, normalized reversed range bounds and `cell_range` aliases in `batch_write_live_excel_cells`, and routed live save/close/circle-invalid/custom-view/table-style mutations through `_execute_live_excel_write`.
+  - Re-raised `TimeoutError`/`PermissionError` in `open_excel_file`, isolated uninstalled apps in `get_office_version_info()`, guarded `read_live_word_document` and `write_live_word_text(mode="insert_at_selection")` against background-document active-selection mismatches, and deduplicated shared AppleScript calculation snippets and A1 range helpers.
+- **Word, PowerPoint & Antigravity Plugin Suite Hardening (`word_controller.py`, `powerpoint_controller.py`, `antigravity/install.py`, `init_workspace.py`, `antigravity/plugins/*/app/`):**
+  - Fixed mixed single-run + cross-run `replace_text` and Row 0 `column_alignments` in `WordController`; fixed `add_slide(position=...)` index syncing, atomic `batch_add_slides` validation, and `asyncio.to_thread` offloading in `PowerPointController`.
+  - Hardened both Antigravity Settings MCP Apps (`_validate_bool_str`, strict `_validate_int_range`, symlink refusal on `read_settings`/`save_settings`/backups, `is_error=True` structured error handling on corrupt JSON) with an automated cross-plugin parity lock test, plus symlink/non-directory guards in `install.py` and `init_workspace.py`.
+- **Unified `v3.4.2` Release & Regression Coverage:**
+  - Synced all code, plugin manifests, Settings Apps, `init_workspace.py`, System Prompt headers, and documentation to `v3.4.2`, expanding automated coverage to **113 passing tests** across all 5 suites with `0` MCP static audit P0/P1 findings.
+
+---
+
 ## [v3.4.1] - 2026-12-22
 
 ### Fixed & Hardened

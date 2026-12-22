@@ -7,7 +7,6 @@ are routed to sys.stderr.
 """
 
 import logging
-import os
 import sys
 from pathlib import Path
 from typing import Optional

@@ -97,13 +97,20 @@ def build_server(
         meta=_OPEN_TOOL_META,
     )
     def open_word_ppt_mcp_settings() -> CallToolResult:
-        state = settings_core.read_settings(
-            home_dir=home_dir, config_path=config_path, projects_dir=projects_dir
-        )
-        return CallToolResult(
-            content=[TextContent(type="text", text=_format_summary(state))],
-            structured_content=state,
-        )
+        try:
+            state = settings_core.read_settings(
+                home_dir=home_dir, config_path=config_path, projects_dir=projects_dir
+            )
+            return CallToolResult(
+                content=[TextContent(type="text", text=_format_summary(state))],
+                structured_content=state,
+            )
+        except Exception as exc:
+            return CallToolResult(
+                content=[TextContent(type="text", text=f"Failed to read Word and PPT MCP Settings: {exc}")],
+                structured_content={"ok": False, "error": str(exc)},
+                is_error=True,
+            )
 
     @mcp.tool(
         name="get_word_ppt_mcp_settings",
@@ -118,13 +125,20 @@ def build_server(
         meta=_APP_ONLY_META,
     )
     def get_word_ppt_mcp_settings() -> CallToolResult:
-        state = settings_core.read_settings(
-            home_dir=home_dir, config_path=config_path, projects_dir=projects_dir
-        )
-        return CallToolResult(
-            content=[TextContent(type="text", text="Reloaded Word and PPT MCP Settings.")],
-            structured_content=state,
-        )
+        try:
+            state = settings_core.read_settings(
+                home_dir=home_dir, config_path=config_path, projects_dir=projects_dir
+            )
+            return CallToolResult(
+                content=[TextContent(type="text", text="Reloaded Word and PPT MCP Settings.")],
+                structured_content=state,
+            )
+        except Exception as exc:
+            return CallToolResult(
+                content=[TextContent(type="text", text=f"Failed to reload Word and PPT MCP Settings: {exc}")],
+                structured_content={"ok": False, "error": str(exc)},
+                is_error=True,
+            )
 
     @mcp.tool(
         name="save_word_ppt_mcp_settings",

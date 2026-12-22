@@ -23,7 +23,6 @@ from utils.logger import setup_logger
 from utils.sheet_layout import (
     FRAGILE_COLUMN_OFFSET_RE,
     NON_CURRENCY_SCALE_KEYWORDS,
-    PCT_KEYWORDS,
     analyze_worksheet_layout,
     build_magnitude_spec,
     is_pct_label,
@@ -441,12 +440,17 @@ class ExcelIOMixin:
     ) -> Dict[str, Any]:
         entry = self._get_entry(workbook_id)
         workbook_id = entry["metadata"]["workbook_id"]
+        clean_name = (sheet_name or "").strip()
+        if not clean_name or len(clean_name) > 31 or re.search(r"[:\\/?*\[\]]", clean_name):
+            raise ValueError(
+                f"Invalid Excel worksheet name '{sheet_name}' (must be 1-31 chars and cannot contain : \\ / ? * [ ])"
+            )
         async with self._get_wb_lock(workbook_id):
             wb = entry["workbook_object"]
-            if sheet_name in wb.sheetnames:
-                raise ValueError(f"Worksheet '{sheet_name}' already exists")
+            if any(s.lower() == clean_name.lower() for s in wb.sheetnames):
+                raise ValueError(f"Worksheet '{clean_name}' already exists")
 
-            ws = wb.create_sheet(sheet_name, position) if position is not None else wb.create_sheet(sheet_name)
+            ws = wb.create_sheet(clean_name, position) if position is not None else wb.create_sheet(clean_name)
             self._sync_metadata(entry)
             await self._save_working_copy(entry, sheet_names=ws.title)
             idx = wb.worksheets.index(ws)
@@ -686,13 +690,12 @@ class ExcelIOMixin:
                             )
                             # Strip quoted string literals before structural formula checks
                             s_no_str = re.sub(r'"[^"]*"', '""', s)
-                            # Self-referencing circular formula check (e.g. D17 = "=D17+E16")
+                            # Self-referencing circular formula check (strip cross-sheet refs first so e.g. Summary!B2 = SUM(Assumptions!A1:B2) is not flagged)
                             col_let = get_column_letter(c)
-                            self_pat = rf"(?<![A-Za-z0-9_!'$])\$?{col_let}\$?{r}(?![A-Za-z0-9_])"
-                            if re.search(self_pat, s_no_str, re.IGNORECASE):
+                            if self._has_same_sheet_self_reference(s_no_str, col_let, r):
                                 circular_refs.append(f"{ws.title}!{cell.coordinate} ({s})")
                             # Invalid 1-argument NPV(...) check (causes Excel Parameter error -50 on open)
-                            if re.search(r"(?<![A-Za-z0-9_])NPV\s*\(\s*[^,()]+\s*\)", s_no_str, re.IGNORECASE):
+                            if self._has_invalid_1arg_npv(s_no_str):
                                 invalid_formulas.append(
                                     f"{ws.title}!{cell.coordinate} ({s} — NPV() requires >=2 arguments: NPV(rate, values))"
                                 )
@@ -703,8 +706,7 @@ class ExcelIOMixin:
                                 )
                             # Exponentiation against a non-numeric text header cell (e.g. ^C$6 where C6='Year 1' -> #VALUE!)
                             for exp_m in re.finditer(r"\^\s*\$?([A-Za-z]{1,3})\$?([1-9]\d*)(?![A-Za-z0-9_!])", s_no_str):
-                                tgt_coord = f"{exp_m.group(1).upper()}{exp_m.group(2)}"
-                                tgt_val = ws[tgt_coord].value
+                                tgt_val = self._read_sparse_cell_value(ws, exp_m.group(1), exp_m.group(2))
                                 if isinstance(tgt_val, str) and not tgt_val.startswith("="):
                                     invalid_formulas.append(
                                         f"{ws.title}!{cell.coordinate} (exponent ^{exp_m.group(1)}{exp_m.group(2)} references text '{tgt_val}' -> #VALUE!; use numeric header 0..N or shift-safe COLUMNS($C$6:C$6))"
@@ -714,7 +716,7 @@ class ExcelIOMixin:
                             # Blank first-arg discount rate in NPV(X$Y, ...) (classic sensitivity table column shift)
                             for npv_m in re.finditer(r"(?<![A-Za-z0-9_])NPV\s*\(\s*\$?([A-Za-z]{1,3})\$?([1-9]\d*)\s*,", s_no_str, re.IGNORECASE):
                                 rate_coord = f"{npv_m.group(1).upper()}{npv_m.group(2)}"
-                                if ws[rate_coord].value is None:
+                                if self._read_sparse_cell_value(ws, npv_m.group(1), npv_m.group(2)) is None:
                                     invalid_formulas.append(
                                         f"{ws.title}!{cell.coordinate} (NPV rate {rate_coord} is blank — check column alignment)"
                                     )
@@ -724,8 +726,8 @@ class ExcelIOMixin:
                                 if assump_ws is not None:
                                     for bare_m in re.finditer(r"(?<![A-Za-z0-9_!'])\$([A-Za-z]{1,3})\$(\d+)(?![A-Za-z0-9_:])", s_no_str):
                                         b_coord = f"{bare_m.group(1).upper()}{bare_m.group(2)}"
-                                        same_v = ws[b_coord].value
-                                        assump_v = assump_ws[b_coord].value
+                                        same_v = self._read_sparse_cell_value(ws, bare_m.group(1), bare_m.group(2))
+                                        assump_v = self._read_sparse_cell_value(assump_ws, bare_m.group(1), bare_m.group(2))
                                         if (same_v is None or same_v == 0) and isinstance(assump_v, (int, float)) and not isinstance(assump_v, bool) and assump_v != 0:
                                             invalid_formulas.append(
                                                 f"{ws.title}!{cell.coordinate} (bare '${bare_m.group(1)}${bare_m.group(2)}' is {same_v} on '{ws.title}' while Assumptions!{b_coord}={assump_v} — missing 'Assumptions!' prefix?)"
@@ -733,7 +735,8 @@ class ExcelIOMixin:
                             # Layout-agnostic cash-flow outflow sign-inversion warning (works on ANY row/col)
                             lcol = blk.label_col if blk is not None else 1
                             if c > lcol:
-                                rlbl = str(ws.cell(row=r, column=lcol).value or "").strip()
+                                lcell = cells_dict.get((r, lcol)) if isinstance(cells_dict, dict) else ws.cell(row=r, column=lcol)
+                                rlbl = str((lcell.value if lcell is not None else "") or "").strip()
                                 if rlbl.startswith("-") and re.match(
                                     r"^=\s*(?:'[^']+'!|[A-Za-z_][A-Za-z0-9_]*!)?\$?[A-Za-z]{1,3}\$?\d+$",
                                     s,
@@ -907,6 +910,8 @@ class ExcelIOMixin:
         workbook_id = entry["metadata"]["workbook_id"]
         wb = entry["workbook_object"]
         fmt = format.lower().lstrip(".")
+        if fmt not in ("xlsx", "xlsm", "csv", "pdf"):
+            raise ValueError(f"Unsupported format: '{format}'. Supported: xlsx, xlsm, csv, pdf.")
 
         if file_path:
             save_path = resolve_file_path(file_path, must_exist=False, for_write=True)
@@ -916,10 +921,13 @@ class ExcelIOMixin:
                     "Workbook has no saved path yet; provide file_path to save."
                 )
             save_path = assert_safe_write_path(Path(entry["working_path"]))
+            if fmt in ("csv", "pdf") and save_path.suffix.lower() != f".{fmt}":
+                save_path = assert_safe_write_path(save_path.with_suffix(f".{fmt}"))
 
         if not save_path.suffix:
-            save_path = save_path.with_suffix(f".{fmt}")
-        save_path.parent.mkdir(parents=True, exist_ok=True)
+            save_path = assert_safe_write_path(
+                save_path.with_suffix(f".{fmt}"), raw_input=file_path
+            )
 
         if fmt in ("xlsx", "xlsm"):
             target_ext = save_path.suffix.lower()
@@ -934,6 +942,9 @@ class ExcelIOMixin:
                     "Workbook contains VBA macros (.xlsm); save with format='xlsm' and a '.xlsm' filename "
                     "so Excel can open it and preserve macros."
                 )
+        save_path.parent.mkdir(parents=True, exist_ok=True)
+
+        if fmt in ("xlsx", "xlsm"):
             from utils.config import DEFAULT_CONFIG
 
             live_sync_mode = self.get_live_sync_mode() if DEFAULT_CONFIG.get("enable_applescript", True) else "off"
@@ -969,7 +980,11 @@ class ExcelIOMixin:
                         await self.applescript.close_excel_workbook(
                             workbook_name=wb_live_name, save_changes="no"
                         )
+                    except (TimeoutError, PermissionError):
+                        raise
                     except Exception as exc:
+                        if type(exc).__name__ == "FocusCollisionError":
+                            raise
                         live_sync_warning = (
                             f"Excel has '{wb_live_name}' open but could not auto-close it "
                             f"(close & reopen Excel to see updates): {exc}"
@@ -978,6 +993,8 @@ class ExcelIOMixin:
                         open_live_wb = None
 
             async with self._get_wb_lock(workbook_id):
+                if workbook_id not in self.active_workbooks:
+                    raise ValueError(f"Workbook '{workbook_id}' was closed before save could complete.")
                 if scope_norm == "none":
                     lint_targets: Optional[set[str]] = set()
                 elif scope_norm == "all" or entry.get("is_new_workbook"):
