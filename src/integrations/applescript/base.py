@@ -30,7 +30,37 @@ _OFFICE_APPS = {
 
 
 class AppleScriptTimeoutError(TimeoutError):
-    """Raised when an AppleScript call exceeds its timeout (e.g., modal dialog)."""
+    """Raised when an AppleScript call exceeds its timeout (e.g., modal dialog or large batch)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        partial_write_possible: bool = False,
+        ui_state_restored: Optional[bool] = None,
+        batch_progress: Optional[Dict[str, Any]] = None,
+    ):
+        super().__init__(message)
+        self.partial_write_possible = partial_write_possible
+        self.ui_state_restored = ui_state_restored
+        self.batch_progress = batch_progress
+
+
+class FocusCollisionError(RuntimeError):
+    """Raised when opening/creating a different Office file would steal keyboard focus from the user's active frontmost document."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        app_name: str,
+        active_document: str,
+        target_document: str,
+    ):
+        super().__init__(message)
+        self.app_name = app_name
+        self.active_document = active_document
+        self.target_document = target_document
 
 
 class AppleScriptBaseMixin:

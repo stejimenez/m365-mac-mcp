@@ -45,6 +45,7 @@ except ImportError:
 from controllers.excel_controller import ExcelController
 from controllers.powerpoint_controller import PowerPointController
 from controllers.word_controller import WordController
+from integrations.applescript.base import FocusCollisionError
 from integrations.applescript_bridge import AppleScriptBridge
 from utils.config import Config
 from utils.handle_store import HandleLockMixin
@@ -582,23 +583,61 @@ def _error_response(action: str, exc: Exception) -> Dict[str, Any]:
             "permission revoked in System Settings > Privacy & Security > Files & Folders, or file is read-only). "
             "Do NOT retry or save alternate copies silently; tell the user which path was blocked and ask for an allowed folder."
         )
-    elif isinstance(exc, TimeoutError):
+    elif isinstance(exc, FocusCollisionError):
         awaiting_user_action = True
         hint = (
-            "Microsoft Office is likely waiting on a macOS 'Grant Access', Password, Enable Macros, or Repair modal dialog. "
-            "HARD STOP IMMEDIATELY: do NOT assume the operation succeeded, do NOT retry, do NOT save alternate copies, "
-            "do NOT fall back to file-level read_range for uncached formulas, do NOT calculate mentally, and do NOT run downstream steps. "
-            "Tell the user which file/action is waiting on Office and ask them to approve/dismiss the dialog and reply 'continue' when back."
+            f"HARD STOP IMMEDIATELY: {exc.app_name} is currently the user's active frontmost app on "
+            f"'{exc.active_document}'. Opening or creating '{exc.target_document}' now would pull a new window on top "
+            f"and steal keyboard input. Do NOT retry automatically; ask the user to switch out of {exc.app_name} "
+            f"(or finish typing in '{exc.active_document}') and reply 'continue'."
         )
+    elif isinstance(exc, TimeoutError):
+        awaiting_user_action = True
+        is_live_excel_write = bool(getattr(exc, "partial_write_possible", False)) or action in (
+            "excel_live_batch_write_cells",
+            "excel_live_write_range",
+            "excel_live_write_cell",
+        )
+        if is_live_excel_write:
+            ui_restored = getattr(exc, "ui_state_restored", None)
+            restore_note = (
+                "Excel UI/calculation state was automatically restored."
+                if ui_restored is True
+                else "Excel UI state restore did not complete (Excel may be waiting on a modal dialog)."
+                if ui_restored is False
+                else ""
+            )
+            hint = (
+                "Live Microsoft Excel write timed out (either a large batch exceeded the AppleScript timeout "
+                "or Excel is waiting on a modal dialog). Partial edits may have landed in the live workbook. "
+                f"{restore_note} "
+                "HARD STOP IMMEDIATELY: do NOT assume the write succeeded or rolled back atomically, "
+                "do NOT silently retry, and do NOT save alternate copies. "
+                "Ask the user to check Microsoft Excel (confirm no dialog is open) and reply 'continue'; "
+                "on resume, call excel_live_batch_read_ranges to inspect live state before re-applying remaining edits."
+            ).strip()
+        else:
+            hint = (
+                "Microsoft Office is likely waiting on a macOS 'Grant Access', Password, Enable Macros, or Repair modal dialog. "
+                "HARD STOP IMMEDIATELY: do NOT assume the operation succeeded, do NOT retry, do NOT save alternate copies, "
+                "do NOT fall back to file-level read_range for uncached formulas, do NOT calculate mentally, and do NOT run downstream steps. "
+                "Tell the user which file/action is waiting on Office and ask them to approve/dismiss the dialog and reply 'continue' when back."
+            )
     elif "unsaved manual changes" in msg.lower():
         awaiting_user_action = True
         is_word_err = "microsoft word" in msg.lower() or action.startswith("word") or "document" in action
         app_label = "Microsoft Word" if is_word_err else "Microsoft Excel"
         live_prefix = "word_live" if is_word_err else "excel_live"
+        close_note = (
+            " Once the user explicitly approves saving and proceeding, you may call "
+            "excel_live_close(save_changes='yes') atomically before open_workbook."
+            if not is_word_err
+            else ""
+        )
         hint = (
             f"HARD STOP IMMEDIATELY: the user has unsaved manual edits open in {app_label}. "
             f"Do NOT call {live_prefix}_save, do NOT call {live_prefix}_close(save_changes='no'), and do NOT save alternate copies elsewhere. "
-            f"Ask the user to save (Cmd+S) or discard their changes in {app_label} and reply 'continue'."
+            f"Ask the user to save (Cmd+S) or confirm whether to save/discard their changes in {app_label} and reply 'continue'.{close_note}"
         )
     elif action == "excel_live_open" and ("-50" in msg or "parameter error" in msg.lower()):
         hint = (
@@ -643,6 +682,18 @@ def _error_response(action: str, exc: Exception) -> Dict[str, Any]:
     }
     if awaiting_user_action:
         payload["awaiting_user_action"] = True
+    if isinstance(exc, FocusCollisionError):
+        payload["app_name"] = exc.app_name
+        payload["active_document"] = exc.active_document
+        payload["target_document"] = exc.target_document
+    if getattr(exc, "partial_write_possible", False):
+        payload["partial_write_possible"] = True
+    ui_restored = getattr(exc, "ui_state_restored", None)
+    if ui_restored is not None:
+        payload["excel_ui_restored"] = bool(ui_restored)
+    batch_progress = getattr(exc, "batch_progress", None)
+    if batch_progress is not None:
+        payload["batch_progress"] = batch_progress
     if hint:
         payload["hint"] = hint
     return sanitize_for_json(payload)
@@ -1278,7 +1329,7 @@ async def open_workbook(
     file_path: str,
     auto_close_live: bool = False,
 ) -> Dict[str, Any]:
-    """Open an existing Excel (.xlsx, .xlsm with macro preservation) or CSV (.csv) file. Pass auto_close_live=True to close an already-saved live Excel window for the same file before opening (refuses if live Excel has unsaved edits)."""
+    """Open an existing Excel (.xlsx, .xlsm with macro preservation) or CSV (.csv) file. Pass auto_close_live=True to close an already-saved live Excel window for the same file before opening (refuses if live Excel has unsaved edits; after explicit user approval to save, call excel_live_close(save_changes='yes') atomically first)."""
     try:
         return await excel.open_workbook(
             file_path=file_path,
@@ -1390,8 +1441,9 @@ async def read_range(
     include_formulas: Optional[bool] = None,
     max_rows: int = 150,
     max_cols: int = 30,
+    include_comments: bool = False,
 ) -> Dict[str, Any]:
-    """Read a cell range (or used range) as a JSON-safe 2D matrix (default cap 150x30 to protect context). Accepts cell_range, range_ref, or range; workbook_id auto-resolves if 1 workbook is active."""
+    """Read a cell range (or used range) as a JSON-safe 2D matrix (default cap 150x30 to protect context). Accepts cell_range, range_ref, or range; pass include_comments=True for sparse cell notes/threaded comments; workbook_id auto-resolves if 1 workbook is active."""
     try:
         effective_range = (
             cell_range
@@ -1406,6 +1458,7 @@ async def read_range(
             evaluate_formulas=effective_eval,
             max_rows=max_rows,
             max_cols=max_cols,
+            include_comments=include_comments,
         )
     except Exception as exc:
         return _error_response("read_range", exc)
@@ -1438,9 +1491,10 @@ async def inspect_workbook(
     include_formulas: bool = True,
     include_evaluated: bool = True,
     include_styles: bool = False,
+    include_comments: bool = False,
     sections: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
-    """Inspect all (or selected via sheet_names) sheets in ONE call. Pass sections (subset of ['sheet_meta','styles','images','merges','tables','values','formulas']) for compact targeted audits without spilling large value grids; pass include_styles=True for native style profiles."""
+    """Inspect all (or selected via sheet_names) sheets in ONE call. Pass sections (subset of ['sheet_meta','styles','images','merges','tables','values','formulas','comments']) for compact targeted audits without spilling large value grids; pass include_styles=True for native style profiles or include_comments=True for clean Notes & Threaded Comments."""
     try:
         return await excel.inspect_workbook(
             workbook_id=workbook_id,
@@ -1451,6 +1505,7 @@ async def inspect_workbook(
             include_formulas=include_formulas,
             include_evaluated=include_evaluated,
             include_styles=include_styles,
+            include_comments=include_comments,
             sections=sections,
         )
     except Exception as exc:
@@ -1663,7 +1718,7 @@ async def batch_format_workbook(
     operations: Optional[List[Dict[str, Any]]] = None,
     verbose: Optional[bool] = None,
 ) -> Dict[str, Any]:
-    """Batch-format worksheets in one call (workbook_id auto-resolves if 1 active). Supports workbook-level sheet_order/active_sheet and replace_colors (palette swap across styled cells, no sheet_name needed), multi-range 'ranges': [...] rules, slice keys in column_widths ('L:AY') and row_heights ('12:19'), list clone_images_from, fonts, fills, borders/box_border, alignment/wrap_text/shrink_to_fit/indent/text_rotation, clear_formatting, number_formats, freeze_panes, show_gridlines, tab_color, auto_filter, zoom, page_setup, conditional_formatting, merge_cells/unmerge_cells, hidden_rows/columns, row_groups/column_groups (with replace_groups/replace_row_groups/replace_column_groups), copy_style_from, and auto_color_financial_model. Pass verbose=False for a compact summary (auto-compacts >10-sheet runs unless verbose=True)."""
+    """Batch-format worksheets and manage cell comments/notes in one call (workbook_id auto-resolves if 1 active). Supports workbook-level sheet_order/active_sheet and replace_colors, multi-range 'ranges': [...] rules, slice keys in column_widths ('L:AY') and row_heights ('12:19'), comments/notes (add/update/reply/resolve/delete; default type='note' or 'threaded'), list clone_images_from, fonts, fills, borders/box_border, alignment/wrap_text/shrink_to_fit/indent/text_rotation, clear_formatting, number_formats, freeze_panes, show_gridlines, tab_color, auto_filter, zoom, page_setup, conditional_formatting, merge_cells/unmerge_cells, hidden_rows/columns, row_groups/column_groups, copy_style_from (with target_range tiling), and auto_color_financial_model. Pass verbose=False for a compact summary."""
     try:
         return await excel.batch_format_workbook(
             workbook_id=workbook_id, operations=operations, verbose=verbose

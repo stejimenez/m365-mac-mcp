@@ -7,6 +7,7 @@ from typing import (
     Dict,
     List,
     Optional,
+    Tuple,
 )
 
 from utils.logger import setup_logger
@@ -19,7 +20,7 @@ from utils.validators import (
 )
 
 logger = setup_logger(__name__)
-from integrations.applescript.base import _GS, _RS, _US
+from integrations.applescript.base import FocusCollisionError, _GS, _RS, _US
 
 class AppleScriptWordMixin:
     """Live Microsoft Word AppleScript automation."""
@@ -235,32 +236,55 @@ class AppleScriptWordMixin:
                 })
         return sanitize_for_json(docs)
 
-    async def _preflight_word_background_state(self, prev_front: str = "") -> str:
-        """Single osascript pre-flight: capture frontmost app and hide idle Word if not frontmost with 0 user docs."""
+    async def _preflight_word_frontmost_state(self, prev_front: str = "") -> Tuple[str, str]:
+        """Single osascript pre-flight: capture (prev_front_app, prev_front_doc) and hide idle Word if not frontmost."""
         try:
             script = """
             on run argv
-                set prevDoc to item 1 of argv
+                set prevDocArg to item 1 of argv
+                set us to character id 31
                 set prevApp to ""
+                set wdRunning to false
                 tell application "System Events"
                     try
                         set prevApp to (name of first application process whose frontmost is true) as text
                     end try
-                    if prevApp is not "Microsoft Word" and prevDoc is "" then
+                    try
+                        set wdRunning to exists process "Microsoft Word"
+                    end try
+                end tell
+                set prevDoc to prevDocArg
+                if wdRunning and prevDoc is "" then
+                    tell application "Microsoft Word"
                         try
-                            if exists process "Microsoft Word" then
-                                set visible of process "Microsoft Word" to false
+                            if (count of documents) > 0 then
+                                set prevDoc to (name of active document) as text
                             end if
                         end try
-                    end if
-                end tell
-                return prevApp
+                    end tell
+                end if
+                if wdRunning and prevApp is not "Microsoft Word" and prevDoc is "" then
+                    tell application "System Events"
+                        try
+                            set visible of process "Microsoft Word" to false
+                        end try
+                    end tell
+                end if
+                return prevApp & us & prevDoc
             end run
             """
-            raw = await self.execute_applescript(script, args=[prev_front], timeout=4.0)
-            return raw.strip() if isinstance(raw, str) else ""
+            raw = await self.execute_applescript(script, args=[prev_front or ""], timeout=4.0)
+            if isinstance(raw, str) and _US in raw:
+                p_app, p_doc = raw.split(_US, 1)
+                return p_app.strip(), p_doc.strip()
+            return (raw.strip() if isinstance(raw, str) else ""), prev_front or ""
         except Exception:
-            return ""
+            return "", prev_front or ""
+
+    async def _preflight_word_background_state(self, prev_front: str = "") -> str:
+        """Single osascript pre-flight: capture frontmost app and hide idle Word if not frontmost with 0 user docs."""
+        prev_app, _ = await self._preflight_word_frontmost_state(prev_front)
+        return prev_app
 
     def _matches_open_word_doc(self, doc_name: str, doc_full: str, target_resolved: Path) -> bool:
         """Match an open Word document by full path (including macOS HFS paths) before basename fallback."""
@@ -373,14 +397,26 @@ class AppleScriptWordMixin:
         except Exception as exc:
             logger.debug(f"Pre-open live Word lookup skipped for '{target_str}': {exc}")
 
+        # 1B. Frontmost-different-document collision guard (prevents stealing user keystrokes in no_focus & strict)
+        prev_front_app = ""
+        if bg_mode != "off":
+            prev_front_app, prev_front = await self._preflight_word_frontmost_state(prev_front)
+            if (
+                prev_front_app == self.word_app
+                and prev_front
+                and prev_front.strip().lower() != resolved.name.lower()
+            ):
+                raise FocusCollisionError(
+                    f"Microsoft Word is currently frontmost on a different document ('{prev_front}'). "
+                    f"Opening '{resolved.name}' now would pull a new window on top and steal your typing.",
+                    app_name=self.word_app,
+                    active_document=prev_front,
+                    target_document=resolved.name,
+                )
+
         # 2. Strictly scoped to active client/Bionic Project Working Folder ONLY (waives Grant Access inside project)
         if not read_only and is_within_trusted_project_dir(resolved):
             try:
-                prev_front_app = (
-                    await self._preflight_word_background_state(prev_front)
-                    if bg_mode != "off"
-                    else ""
-                )
                 await self._open_via_launchservices(self.word_app, resolved, activate=effective_activate)
                 start_t = asyncio.get_running_loop().time()
                 deadline = start_t + 8.0
@@ -589,6 +625,16 @@ class AppleScriptWordMixin:
         """Create a new blank document in live Microsoft Word."""
         bg_mode = get_background_mode()
         effective_activate = bool(activate) and bg_mode == "off"
+        if bg_mode != "off":
+            prev_front_app, prev_front_doc = await self._preflight_word_frontmost_state()
+            if prev_front_app == self.word_app and prev_front_doc:
+                raise FocusCollisionError(
+                    f"Microsoft Word is currently frontmost on '{prev_front_doc}'. "
+                    "Creating a new live document window now would pull it on top and steal your typing.",
+                    app_name=self.word_app,
+                    active_document=prev_front_doc,
+                    target_document=title or "(new document)",
+                )
         script = """
         on run argv
             set initialTitle to item 1 of argv

@@ -21,7 +21,7 @@ from utils.validators import (
 )
 
 logger = setup_logger(__name__)
-from integrations.applescript.base import _GS, _RS, _US
+from integrations.applescript.base import FocusCollisionError, _GS, _RS, _US
 
 class AppleScriptExcelCoreMixin:
     """Live Microsoft Excel workbook, worksheet, view-state, and table-style automation."""
@@ -220,9 +220,28 @@ class AppleScriptExcelCoreMixin:
                     set shouldActivate to (item 2 of argv) is "true"
                     tell application "Microsoft Excel"
                         if shouldActivate then activate
+                        set cleanWbs to {}
+                        try
+                            repeat with wIdx from 1 to (count of workbooks)
+                                try
+                                    set wChk to workbook wIdx
+                                    if (saved of wChk) is true then
+                                        set end of cleanWbs to (name of wChk) as text
+                                    end if
+                                end try
+                            end repeat
+                        end try
                         try
                             calculate
                         end try
+                        repeat with wClean in cleanWbs
+                            try
+                                set wObj to workbook (wClean as text)
+                                if (saved of wObj) is false then
+                                    set saved of wObj to true
+                                end if
+                            end try
+                        end repeat
                         return name of active sheet of workbook wbTarget
                     end tell
                 end run
@@ -251,19 +270,32 @@ class AppleScriptExcelCoreMixin:
         except Exception as exc:
             logger.debug(f"Pre-open live Excel lookup skipped for '{target_str}': {exc}")
 
+        # 1B. Frontmost-different-workbook collision guard (prevents stealing user keystrokes in no_focus & strict)
+        prev_front_app, prev_front = ("", "")
+        if bg_mode != "off":
+            prev_front_app, prev_front = await self._preflight_excel_background_state()
+            if (
+                prev_front_app == self.excel_app
+                and prev_front
+                and prev_front.strip().lower() != resolved.name.lower()
+            ):
+                raise FocusCollisionError(
+                    f"Microsoft Excel is currently frontmost on a different workbook ('{prev_front}'). "
+                    f"Opening '{resolved.name}' now would pull a new window on top and steal your typing.",
+                    app_name=self.excel_app,
+                    active_document=prev_front,
+                    target_document=resolved.name,
+                )
+
         # 2. Strictly scoped to active client/Bionic Project Working Folder ONLY (waives Grant Access inside project)
         if not read_only and is_within_trusted_project_dir(resolved):
             try:
-                if bg_mode != "off":
-                    prev_front_app, prev_front = await self._preflight_excel_background_state()
-                else:
-                    prev_front_app, prev_front = "", ""
                 await self._open_via_launchservices(self.excel_app, resolved, activate=effective_activate)
                 start_t = asyncio.get_running_loop().time()
                 deadline = start_t + 10.0
                 while asyncio.get_running_loop().time() < deadline:
                     elapsed = asyncio.get_running_loop().time() - start_t
-                    await asyncio.sleep(0.05 if elapsed < 2.0 else 0.2)
+                    await asyncio.sleep(0.02 if elapsed < 1.0 else (0.05 if elapsed < 2.5 else 0.2))
                     found = await self.find_open_excel_workbook_by_path(target_str)
                     if found is not None:
                         wb_name = str(found.get("name") or resolved.name)
@@ -275,9 +307,6 @@ class AppleScriptExcelCoreMixin:
                             set prevFrontApp to item 4 of argv
                             set wasFrontmost to (prevFrontApp is "Microsoft Excel")
                             tell application "Microsoft Excel"
-                                try
-                                    calculate
-                                end try
                                 if bgMode is "strict" then
                                     try
                                         set wTarget to window 1 of workbook wbTarget
@@ -308,6 +337,28 @@ class AppleScriptExcelCoreMixin:
                                         end try
                                     end try
                                 end if
+                                set cleanWbs to {}
+                                try
+                                    repeat with wIdx from 1 to (count of workbooks)
+                                        try
+                                            set wChk to workbook wIdx
+                                            if (saved of wChk) is true then
+                                                set end of cleanWbs to (name of wChk) as text
+                                            end if
+                                        end try
+                                    end repeat
+                                end try
+                                try
+                                    calculate
+                                end try
+                                repeat with wClean in cleanWbs
+                                    try
+                                        set wObj to workbook (wClean as text)
+                                        if (saved of wObj) is false then
+                                            set saved of wObj to true
+                                        end if
+                                    end try
+                                end repeat
                                 set activeSh to name of active sheet of workbook wbTarget
                             end tell
                             if bgMode is not "off" and (not wasFrontmost) then
@@ -398,11 +449,7 @@ class AppleScriptExcelCoreMixin:
                     end if
                     if shouldActivate then activate
                     set wb to open workbook workbook file name (targetFile as text) read only isReadOnly
-                    try
-                        calculate
-                    end try
                     set wbName to name of wb
-                    set activeSh to name of active sheet of wb
                     if bgMode is "strict" then
                         try
                             set wTarget to window 1 of wb
@@ -433,6 +480,29 @@ class AppleScriptExcelCoreMixin:
                             end try
                         end try
                     end if
+                    set cleanWbs to {}
+                    try
+                        repeat with wIdx from 1 to (count of workbooks)
+                            try
+                                set wChk to workbook wIdx
+                                if (saved of wChk) is true then
+                                    set end of cleanWbs to (name of wChk) as text
+                                end if
+                            end try
+                        end repeat
+                    end try
+                    try
+                        calculate
+                    end try
+                    repeat with wClean in cleanWbs
+                        try
+                            set wObj to workbook (wClean as text)
+                            if (saved of wObj) is false then
+                                set saved of wObj to true
+                            end if
+                        end try
+                    end repeat
+                    set activeSh to name of active sheet of wb
                     try
                         set screen updating to prevScreen
                     end try
@@ -466,10 +536,13 @@ class AppleScriptExcelCoreMixin:
             return wbName & (character id 31) & activeSh
         end run
         """
-        raw = await self.execute_applescript(
+        raw = await self._execute_live_excel_write(
             script,
             args=[target_str, "true" if read_only else "false", "true" if effective_activate else "false", bg_mode],
             timeout=open_timeout,
+            restore_calculation=False,
+            partial_write_possible=False,
+            restore_timeout=2.0,
         )
         parts = raw.split(_US)
         return {
@@ -486,6 +559,16 @@ class AppleScriptExcelCoreMixin:
         """Create a new blank workbook in live Microsoft Excel."""
         bg_mode = get_background_mode()
         effective_activate = bool(activate) and bg_mode == "off"
+        if bg_mode != "off":
+            prev_front_app, prev_front_wb = await self._preflight_excel_background_state()
+            if prev_front_app == self.excel_app and prev_front_wb:
+                raise FocusCollisionError(
+                    f"Microsoft Excel is currently frontmost on '{prev_front_wb}'. "
+                    "Creating a new live workbook window now would pull it on top and steal your typing.",
+                    app_name=self.excel_app,
+                    active_document=prev_front_wb,
+                    target_document="(new workbook)",
+                )
         script = """
         on run argv
             set shouldActivate to (item 1 of argv) is "true"
@@ -659,6 +742,12 @@ class AppleScriptExcelCoreMixin:
                 if (count of workbooks) is 0 then
                     error "No open Excel workbooks"
                 end if
+                set prevFrontWb to ""
+                if bgMode is not "off" and wasFrontmost then
+                    try
+                        set prevFrontWb to (name of active workbook) as text
+                    end try
+                end if
                 if wbTarget is "" then
                     set wb to active workbook
                 else
@@ -689,10 +778,19 @@ class AppleScriptExcelCoreMixin:
                             set wTarget to window 1 of wb
                             if (not prevVis) or bgMode is "strict" then
                                 set visible of wTarget to false
-                            else if prevCol or (not wasFrontmost) then
+                            else if prevCol or (not wasFrontmost) or (prevFrontWb is not "" and prevFrontWb is not wbNameOut) then
                                 set collapsed of wTarget to true
                             end if
                         end try
+                        if wasFrontmost and prevFrontWb is not "" and prevFrontWb is not wbNameOut then
+                            try
+                                activate object (window 1 of workbook prevFrontWb)
+                            on error
+                                try
+                                    activate object workbook prevFrontWb
+                                end try
+                            end try
+                        end if
                     end if
                     try
                         set screen updating to prevScreen
@@ -716,10 +814,13 @@ class AppleScriptExcelCoreMixin:
             return wbNameOut & (character id 31) & newName
         end run
         """
-        raw = await self.execute_applescript(
+        raw = await self._execute_live_excel_write(
             script,
             args=[workbook_name or "", sheet_name, bg_mode],
             timeout=15.0,
+            restore_calculation=False,
+            partial_write_possible=False,
+            restore_timeout=2.0,
         )
         parts = raw.split(_US)
         return {
@@ -838,6 +939,12 @@ class AppleScriptExcelCoreMixin:
                     set wb to workbook wbTarget
                 end if
                 set wbNameOut to (name of wb) as text
+                set prevFrontWb to ""
+                if bgMode is not "off" and wasFrontmost then
+                    try
+                        set prevFrontWb to (name of active workbook) as text
+                    end try
+                end if
                 set prevCol to false
                 set prevVis to true
                 set prevScreen to true
@@ -858,9 +965,11 @@ class AppleScriptExcelCoreMixin:
                     try
                         set display alerts to false
                     end try
-                    try
-                        set screen updating to false
-                    end try
+                    if bgMode is not "off" then
+                        try
+                            set screen updating to false
+                        end try
+                    end if
 
                     if (count of orderList) > 0 then
                         set firstName to item 1 of orderList
@@ -905,10 +1014,19 @@ class AppleScriptExcelCoreMixin:
                             set wTarget to window 1 of wb
                             if (not prevVis) or bgMode is "strict" then
                                 set visible of wTarget to false
-                            else if prevCol or (not wasFrontmost) then
+                            else if prevCol or (not wasFrontmost) or (prevFrontWb is not "" and prevFrontWb is not wbNameOut) then
                                 set collapsed of wTarget to true
                             end if
                         end try
+                        if wasFrontmost and prevFrontWb is not "" and prevFrontWb is not wbNameOut then
+                            try
+                                activate object (window 1 of workbook prevFrontWb)
+                            on error
+                                try
+                                    activate object workbook prevFrontWb
+                                end try
+                            end try
+                        end if
                     end if
                     try
                         set screen updating to prevScreen
@@ -944,10 +1062,13 @@ class AppleScriptExcelCoreMixin:
             return wbNameOut & rs & activeOut & rs & (movedCount as text) & rs & joinedFinal
         end run
         """
-        raw = await self.execute_applescript(
+        raw = await self._execute_live_excel_write(
             script,
             args=[target_wb, order_payload, resolved_active, bg_mode],
             timeout=30.0,
+            restore_calculation=False,
+            partial_write_possible=False,
+            restore_timeout=2.0,
         )
         parts = raw.split(_RS)
         final_sheets = [s for s in parts[3].split(_US) if s] if len(parts) > 3 else []
@@ -994,9 +1115,11 @@ class AppleScriptExcelCoreMixin:
                     error "No open Excel workbooks"
                 end if
                 set prevFrontWb to ""
-                try
-                    set prevFrontWb to (name of active workbook) as text
-                end try
+                if bgMode is not "off" and wasFrontmost then
+                    try
+                        set prevFrontWb to (name of active workbook) as text
+                    end try
+                end if
                 if wbTarget is "" then
                     set wb to active workbook
                 else
@@ -1034,13 +1157,17 @@ class AppleScriptExcelCoreMixin:
                             set wTarget to window 1 of wb
                             if (not prevVis) or bgMode is "strict" then
                                 set visible of wTarget to false
-                            else if prevCol or (not wasFrontmost) then
+                            else if prevCol or (not wasFrontmost) or (prevFrontWb is not "" and prevFrontWb is not wbNameOut) then
                                 set collapsed of wTarget to true
                             end if
                         end try
                         if wasFrontmost and prevFrontWb is not "" and prevFrontWb is not wbNameOut then
                             try
                                 activate object (window 1 of workbook prevFrontWb)
+                            on error
+                                try
+                                    activate object workbook prevFrontWb
+                                end try
                             end try
                         end if
                     end if
@@ -1066,10 +1193,13 @@ class AppleScriptExcelCoreMixin:
             return wbNameOut & (character id 31) & activeSh
         end run
         """
-        raw = await self.execute_applescript(
+        raw = await self._execute_live_excel_write(
             script,
             args=[workbook_name or "", sheet_name, bg_mode],
             timeout=15.0,
+            restore_calculation=False,
+            partial_write_possible=False,
+            restore_timeout=2.0,
         )
         parts = raw.split(_US)
         return {
@@ -1282,9 +1412,15 @@ class AppleScriptExcelCoreMixin:
                     end try
                 end tell
             end if
-            set keepIsolated to (bgMode is not "off") and ((not wasFrontmost) or wasCollapsed or (not wasVisible))
             tell application "Microsoft Excel"
                 if (count of workbooks) is 0 then return "false"
+                set prevFrontWb to ""
+                if bgMode is not "off" and wasFrontmost then
+                    try
+                        set prevFrontWb to (name of active workbook) as text
+                    end try
+                end if
+                set keepIsolated to (bgMode is not "off") and ((not wasFrontmost) or wasCollapsed or (not wasVisible) or (prevFrontWb is not "" and prevFrontWb is not wbTarget))
                 set wb to workbook wbTarget
                 set prevAlerts to display alerts
                 set display alerts to false
@@ -1352,6 +1488,15 @@ class AppleScriptExcelCoreMixin:
                             select (range selAddr of active sheet of wb)
                         end try
                     end if
+                    if keepIsolated and wasFrontmost and prevFrontWb is not "" and prevFrontWb is not wbTarget then
+                        try
+                            activate object (window 1 of workbook prevFrontWb)
+                        on error
+                            try
+                                activate object workbook prevFrontWb
+                            end try
+                        end try
+                    end if
                     try
                         set screen updating to prevScreen
                     end try
@@ -1378,7 +1523,7 @@ class AppleScriptExcelCoreMixin:
         end run
         """
         try:
-            res = await self.execute_applescript(
+            res = await self._execute_live_excel_write(
                 script,
                 args=[
                     workbook_name,
@@ -1393,6 +1538,9 @@ class AppleScriptExcelCoreMixin:
                     was_visible,
                 ],
                 timeout=10.0,
+                restore_calculation=False,
+                partial_write_possible=False,
+                restore_timeout=2.0,
             )
             return res.lower() == "true"
         except Exception as exc:
@@ -1546,6 +1694,19 @@ class AppleScriptExcelCoreMixin:
                             end if
                         end try
                     end if
+                    set wbSavedOut to "true"
+                    if hfsPath is "" then
+                        try
+                            if (saved of wb) is false then
+                                set saved of wb to true
+                            end if
+                            set wbSavedOut to (saved of wb) as text
+                        end try
+                    else
+                        try
+                            set wbSavedOut to (saved of wb) as text
+                        end try
+                    end if
                     set display alerts to prevAlerts
                 on error errMsg number errNum
                     set display alerts to prevAlerts
@@ -1561,10 +1722,10 @@ class AppleScriptExcelCoreMixin:
                     end try
                 end tell
             end if
-            return savedName
+            return savedName & (character id 31) & wbSavedOut
         end run
         """
-        saved_name = await self.execute_applescript(
+        raw_saved = await self.execute_applescript(
             script,
             args=[
                 workbook_name or "",
@@ -1575,11 +1736,15 @@ class AppleScriptExcelCoreMixin:
             ],
             timeout=30.0,
         )
+        s_parts = raw_saved.split(_US)
+        saved_name = s_parts[0] if s_parts else ""
+        wb_saved_flag = (s_parts[1].strip().lower() == "true") if len(s_parts) > 1 else True
         return {
             "status": "success",
             "workbook_name": saved_name,
             "file_path": resolved_path or inplace_verified_path or "(saved in place)",
             "format": fmt_key,
+            "saved": wb_saved_flag,
             "method": "applescript",
         }
 

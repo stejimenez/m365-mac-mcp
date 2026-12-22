@@ -22,6 +22,10 @@ from typing import Any, Dict, List, Optional, Tuple
 from openpyxl import load_workbook
 from openpyxl.utils import get_column_letter
 
+from controllers.excel.comments_ooxml import (
+    collect_sheet_comments,
+    extract_workbook_comments_from_zip,
+)
 from utils.config import assert_safe_zip_size
 from utils.logger import setup_logger
 from utils.validators import resolve_file_path
@@ -113,6 +117,7 @@ class SheetSnapshot:
     number_formats: Dict[Tuple[int, int], str] = field(default_factory=dict)
     uncached_formulas: List[str] = field(default_factory=list)
     tables: List[Dict[str, str]] = field(default_factory=list)
+    comments: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     structure_hash: str = ""
     value_hash: str = ""
 
@@ -231,6 +236,11 @@ class FrontierSnapshotCache:
                     vals[(r, c)] = raw
 
             tables = [{"name": t.name, "ref": t.ref} for t in ws.tables.values()]
+            sh_comments = collect_sheet_comments(
+                ws,
+                (getattr(wb, "_m365_threaded_comments", None) or {}).get(ws.title),
+                getattr(wb, "_m365_comment_persons", None),
+            )
             sheets[ws.title] = SheetSnapshot(
                 name=ws.title,
                 hidden=(getattr(ws, "sheet_state", "visible") != "visible"),
@@ -241,6 +251,7 @@ class FrontierSnapshotCache:
                 number_formats=nfmts,
                 uncached_formulas=uncached,
                 tables=tables,
+                comments=sh_comments,
             )
 
         ext_links = len(getattr(wb, "_external_links", []) or [])
@@ -322,6 +333,7 @@ class FrontierSnapshotCache:
             )
 
         wb_fml = load_workbook(str(resolved), data_only=False, read_only=True)
+        _, _, disk_comments = extract_workbook_comments_from_zip(resolved)
         try:
             sheets = {}
             for ws in wb_fml.worksheets:
@@ -366,6 +378,7 @@ class FrontierSnapshotCache:
                     formulas=s_fmls,
                     number_formats=s_nfmts,
                     uncached_formulas=uncached,
+                    comments=disk_comments.get(ws.title, {}),
                 )
 
             engine_label = "calamine+openpyxl" if val_engine == "calamine" else "openpyxl"

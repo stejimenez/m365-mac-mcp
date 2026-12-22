@@ -21,6 +21,7 @@ from datetime import date, datetime
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 from openpyxl.utils import column_index_from_string, get_column_letter
+from openpyxl.utils.cell import coordinate_from_string
 
 from controllers.excel.reader import ExcelReaderMixin
 from frontier.dependency_graph import build_dependency_graph, trace_cell_dependencies
@@ -247,6 +248,8 @@ class FrontierExcelAnalyzer:
                 item["uncached_formula_count"] = unc_cnt
             if sh.tables:
                 item["tables"] = sh.tables
+            if sh.comments:
+                item["comment_count"] = len(sh.comments)
             hdr = _detect_header_preview(sh)
             if hdr:
                 item["header_preview"] = hdr
@@ -294,6 +297,7 @@ class FrontierExcelAnalyzer:
         col_range: Optional[Union[str, Sequence[Union[int, str]]]] = None,
         include_formulas: bool = True,
         include_number_formats: bool = False,
+        include_comments: bool = False,
         live_fallback: bool = False,
     ) -> Dict[str, Any]:
         """Read 1 to 5 sheets up to 160x60 as coordinate-keyed sparse rows + sparse formula maps."""
@@ -364,6 +368,20 @@ class FrontierExcelAnalyzer:
                 sheet_entry["formulas"] = sparse_formulas
             if include_number_formats and sparse_nfmts:
                 sheet_entry["number_formats"] = sparse_nfmts
+            if include_comments and sh.comments:
+                win_comments: Dict[str, Any] = {}
+                r_hi = r_max_req if row_range is not None else max(r_end, r_min)
+                c_hi = c_max_req if col_range is not None else max(c_end, c_min)
+                for c_ref, c_info in sh.comments.items():
+                    try:
+                        c_let, r_num = coordinate_from_string(c_ref)
+                        c_idx = column_index_from_string(c_let)
+                        if r_min <= r_num <= r_hi and c_min <= c_idx <= c_hi:
+                            win_comments[c_ref] = c_info
+                    except Exception:
+                        continue
+                if win_comments:
+                    sheet_entry["comments"] = win_comments
             if uncached_in_window:
                 sheet_entry["uncached_formula_count"] = len(uncached_in_window)
                 sheet_entry["uncached_sample"] = uncached_in_window[:10]

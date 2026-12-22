@@ -20,6 +20,7 @@ from openpyxl.utils import column_index_from_string, get_column_letter, range_bo
 from openpyxl.utils.cell import coordinate_from_string
 from openpyxl.utils.units import pixels_to_EMU
 
+from controllers.excel.comments_ooxml import apply_comment_operations
 from controllers.excel.constants import _NAMED_CELL_STYLE_PRESETS
 from utils.logger import setup_logger
 from utils.sheet_layout import (
@@ -708,6 +709,7 @@ class ExcelFormatterMixin:
             "copy_style_from", "tab_color", "auto_filter",
             "zoom", "zoom_scale", "page_setup", "conditional_formatting",
             "replace_colors",
+            "comments", "notes",
             "sheet_order", "active_sheet",
             "styles", "rules", "cell_styles", "formats", "range_styles",
             "style_rules", "cell_formats", "formatting_rules", "number_formats",
@@ -736,7 +738,7 @@ class ExcelFormatterMixin:
             "row_groups", "outline_rows", "column_groups", "col_groups",
             "outline_columns", "outline_cols",
             "copy_style_from", "auto_filter", "conditional_formatting",
-            "number_formats",
+            "number_formats", "comments", "notes",
         ) + style_list_keys
 
         # Pre-normalize universal aliases (e.g. {"operation": "auto_color_financial_model", "sheet_name": None})
@@ -894,31 +896,80 @@ class ExcelFormatterMixin:
             styles_copied_cells = 0
             raw_copy_style = op.get("copy_style_from")
             if raw_copy_style is not None:
+                known_cs_keys = {
+                    "source_sheet", "sheet_name", "sheet",
+                    "source_range", "range",
+                    "target_range", "dest_range", "destination",
+                    "target_cell", "target",
+                    "copy_widths", "copy_heights",
+                }
                 cs_specs = raw_copy_style if isinstance(raw_copy_style, list) else [raw_copy_style]
                 for cspec in cs_specs:
                     if not isinstance(cspec, dict):
                         raise ValueError(
-                            "copy_style_from must be a dict like {'source_sheet': 'Income Statement', 'source_range': 'A1:AY10', 'target_cell': 'A1'}"
+                            "copy_style_from must be a dict like {'source_sheet': 'Income Statement', 'source_range': 'A1:AY10', 'target_range': 'A12:AY21'}"
                         )
-                    src_name = cspec.get("source_sheet") or cspec.get("sheet_name") or cspec.get("sheet")
+                    unknown_cs = sorted(set(cspec.keys()) - known_cs_keys)
+                    if unknown_cs:
+                        warn_msg = (
+                            f"Sheet '{ws.title}' copy_style_from ignored unrecognized keys {unknown_cs}; "
+                            "supported keys: source_sheet, source_range, target_range, target_cell, copy_widths, copy_heights."
+                        )
+                        if warn_msg not in op_warnings:
+                            op_warnings.append(warn_msg)
+                    src_name = cspec.get("source_sheet") or cspec.get("sheet_name") or cspec.get("sheet") or ws.title
                     src_rng = cspec.get("source_range") or cspec.get("range")
-                    if not src_name or not src_rng:
-                        raise ValueError("copy_style_from requires 'source_sheet' and 'source_range'")
+                    if not src_rng:
+                        raise ValueError("copy_style_from requires 'source_range' (and optional 'source_sheet')")
                     src_ws = self._get_sheet(entry, str(src_name))
                     s_c1, s_r1, s_c2, s_r2 = range_boundaries(validate_range_ref(str(src_rng)))
-                    tgt_anchor = str(cspec.get("target_cell") or cspec.get("target") or f"{get_column_letter(s_c1)}{s_r1}")
-                    t_col_l, t_r1 = coordinate_from_string(validate_cell_ref(tgt_anchor))
-                    t_c1 = column_index_from_string(t_col_l)
+                    src_rows = s_r2 - s_r1 + 1
+                    src_cols = s_c2 - s_c1 + 1
+
+                    raw_tgt_spec = (
+                        cspec.get("target_range")
+                        or cspec.get("dest_range")
+                        or cspec.get("destination")
+                        or cspec.get("target_cell")
+                        or cspec.get("target")
+                    )
+                    if raw_tgt_spec is not None and str(raw_tgt_spec).strip():
+                        tgt_str = str(raw_tgt_spec).strip()
+                        if ":" in tgt_str:
+                            t_c1, t_r1, t_c2, t_r2 = range_boundaries(validate_range_ref(tgt_str))
+                            tgt_rows = t_r2 - t_r1 + 1
+                            tgt_cols = t_c2 - t_c1 + 1
+                        else:
+                            t_col_l, t_r1 = coordinate_from_string(validate_cell_ref(tgt_str))
+                            t_c1 = column_index_from_string(t_col_l)
+                            tgt_rows, tgt_cols = src_rows, src_cols
+                    else:
+                        t_c1, t_r1, tgt_rows, tgt_cols = s_c1, s_r1, src_rows, src_cols
+
+                    if (
+                        src_ws.title == ws.title
+                        and t_c1 == s_c1
+                        and t_r1 == s_r1
+                        and tgt_rows == src_rows
+                        and tgt_cols == src_cols
+                    ):
+                        warn_msg = (
+                            f"Sheet '{ws.title}' copy_style_from resolved to the same range '{src_rng}' on the same sheet (no-op); "
+                            "pass 'target_range' or 'target_cell' to copy styles to a different row/range."
+                        )
+                        if warn_msg not in op_warnings:
+                            op_warnings.append(warn_msg)
+
                     copy_widths = bool(cspec.get("copy_widths", False))
                     copy_heights = bool(cspec.get("copy_heights", False))
 
-                    for dr in range(s_r2 - s_r1 + 1):
-                        sr = s_r1 + dr
+                    for dr in range(tgt_rows):
+                        sr = s_r1 + (dr % src_rows)
                         tr = t_r1 + dr
                         if copy_heights and sr in src_ws.row_dimensions and src_ws.row_dimensions[sr].height is not None:
                             ws.row_dimensions[tr].height = src_ws.row_dimensions[sr].height
-                        for dc in range(s_c2 - s_c1 + 1):
-                            sc = s_c1 + dc
+                        for dc in range(tgt_cols):
+                            sc = s_c1 + (dc % src_cols)
                             tc = t_c1 + dc
                             s_cell = src_ws.cell(row=sr, column=sc)
                             t_cell = ws.cell(row=tr, column=tc)
@@ -930,8 +981,8 @@ class ExcelFormatterMixin:
                                 t_cell.number_format = s_cell.number_format
                                 styles_copied_cells += 1
                     if copy_widths:
-                        for dc in range(s_c2 - s_c1 + 1):
-                            sc_idx = s_c1 + dc
+                        for dc in range(tgt_cols):
+                            sc_idx = s_c1 + (dc % src_cols)
                             sc_let = get_column_letter(sc_idx)
                             tc_let = get_column_letter(t_c1 + dc)
                             src_w = None
@@ -1511,6 +1562,26 @@ class ExcelFormatterMixin:
                 ws.conditional_formatting.add(cf_range, rule_obj)
                 cf_applied += 1
 
+            comments_updated = 0
+            comments_deleted = 0
+            raw_comments = op.get("comments") if op.get("comments") is not None else op.get("notes")
+            if raw_comments is not None:
+                tc_map = getattr(wb_obj, "_m365_threaded_comments", None)
+                if not isinstance(tc_map, dict):
+                    tc_map = {}
+                    setattr(wb_obj, "_m365_threaded_comments", tc_map)
+                persons_map = getattr(wb_obj, "_m365_comment_persons", None)
+                if not isinstance(persons_map, dict):
+                    persons_map = {}
+                    setattr(wb_obj, "_m365_comment_persons", persons_map)
+                c_upd, c_del, c_warns = apply_comment_operations(ws, raw_comments, tc_map, persons_map)
+                comments_updated += c_upd
+                comments_deleted += c_del
+                cells_formatted += c_upd + c_del
+                for cw in c_warns:
+                    if cw not in op_warnings:
+                        op_warnings.append(cw)
+
             total_cells += cells_formatted
             sh_summary: Dict[str, Any] = {
                 "sheet_name": ws.title,
@@ -1519,6 +1590,10 @@ class ExcelFormatterMixin:
                 "column_widths_set": len(applied_widths),
                 "freeze_panes": ws.freeze_panes,
             }
+            if comments_updated:
+                sh_summary["comments_updated"] = comments_updated
+            if comments_deleted:
+                sh_summary["comments_deleted"] = comments_deleted
             if styles_copied_cells:
                 sh_summary["styles_copied_cells"] = styles_copied_cells
             if merges_applied:
@@ -1725,7 +1800,7 @@ class ExcelFormatterMixin:
             if col_spec < 1 or col_spec > 16384:
                 raise ValueError(f"Column index must be between 1 and 16384, got {col_spec}")
             return [get_column_letter(col_spec)]
-        spec = str(col_spec).strip().upper().replace("$", "")
+        spec = str(col_spec).strip().strip("\"'").strip().upper().replace("$", "")
         if not spec:
             raise ValueError("Column specification cannot be empty")
         if spec.isdigit():
@@ -1735,7 +1810,7 @@ class ExcelFormatterMixin:
             return [get_column_letter(idx)]
         if ":" in spec:
             parts = spec.split(":", 1)
-            start_s, end_s = parts[0].strip(), parts[1].strip()
+            start_s, end_s = parts[0].strip().strip("\"'").strip(), parts[1].strip().strip("\"'").strip()
             if not (start_s.isalpha() and end_s.isalpha()):
                 raise ValueError(f"Invalid column range: '{col_spec}' (expected e.g. 'B:G')")
             start_idx = column_index_from_string(start_s)
@@ -1759,10 +1834,11 @@ class ExcelFormatterMixin:
             if row_spec < 1 or row_spec > 1048576:
                 raise ValueError(f"Row index must be between 1 and 1048576, got {row_spec}")
             return [row_spec]
-        spec = str(row_spec).strip()
+        spec = str(row_spec).strip().strip("\"'").strip().replace("$", "")
         if ":" in spec:
             start_s, end_s = spec.split(":", 1)
-            start_r, end_r = int(start_s.strip()), int(end_s.strip())
+            start_r = int(start_s.strip().strip("\"'").strip())
+            end_r = int(end_s.strip().strip("\"'").strip())
             if start_r < 1 or end_r < 1 or start_r > 1048576 or end_r > 1048576:
                 raise ValueError(f"Row indices must be between 1 and 1048576: '{row_spec}'")
             if end_r < start_r:

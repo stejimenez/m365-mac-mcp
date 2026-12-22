@@ -16,6 +16,10 @@ from openpyxl.formula.translate import Translator
 from openpyxl.utils import column_index_from_string, get_column_letter, range_boundaries
 from openpyxl.utils.cell import coordinate_from_string
 
+from controllers.excel.comments_ooxml import (
+    collect_sheet_comments,
+    extract_workbook_comments_from_zip,
+)
 from utils.config import assert_safe_zip_size
 from utils.logger import setup_logger
 from utils.sheet_layout import analyze_worksheet_layout
@@ -117,6 +121,7 @@ class ExcelReaderMixin:
         evaluate_formulas: bool = False,
         max_rows: int = 150,
         max_cols: int = 30,
+        include_comments: bool = False,
     ) -> Dict[str, Any]:
         """Read a cell range (or used range) as a JSON-safe 2D matrix."""
         entry = self._get_entry(workbook_id)
@@ -239,6 +244,23 @@ class ExcelReaderMixin:
                 "File-level reads cannot calculate formulas—do NOT retry read_range with other ranges "
                 "or estimate values mentally. Save the workbook and read live via excel_live_open + excel_live_batch_read_ranges."
             )
+        if include_comments:
+            wb_obj = entry["workbook_object"]
+            tc_recs = (getattr(wb_obj, "_m365_threaded_comments", None) or {}).get(ws.title)
+            persons_map = getattr(wb_obj, "_m365_comment_persons", None)
+            all_sh_comments = collect_sheet_comments(ws, tc_recs, persons_map)
+            if all_sh_comments:
+                in_bounds: Dict[str, Any] = {}
+                for c_ref, c_info in all_sh_comments.items():
+                    try:
+                        c_let, r_num = coordinate_from_string(c_ref)
+                        c_idx = column_index_from_string(c_let)
+                        if min_row <= r_num <= max_row and min_col <= c_idx <= max_col:
+                            in_bounds[c_ref] = c_info
+                    except Exception:
+                        continue
+                if in_bounds:
+                    payload["comments"] = in_bounds
         return sanitize_for_json(payload)
 
     @staticmethod
@@ -514,9 +536,10 @@ class ExcelReaderMixin:
         include_formulas: bool = True,
         include_evaluated: bool = True,
         include_styles: bool = False,
+        include_comments: bool = False,
         sections: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
-        """Inspect all (or selected) worksheets (structure, headers, sparse formulas, cached values, tables, or selective sections) in ONE read-only call."""
+        """Inspect all (or selected) worksheets (structure, headers, sparse formulas, cached values, tables, comments, or selective sections) in ONE read-only call."""
         if not workbook_id and not file_path:
             raise ValueError("Provide either workbook_id or file_path to inspect_workbook")
 
@@ -536,6 +559,10 @@ class ExcelReaderMixin:
             "detected_tables": "tables",
             "values": "values",
             "formulas": "formulas",
+            "comments": "comments",
+            "comment": "comments",
+            "notes": "comments",
+            "note": "comments",
         }
         active_sections: Optional[set[str]] = None
         if sections is not None:
@@ -553,7 +580,7 @@ class ExcelReaderMixin:
             if unknown_secs or not parsed_secs:
                 raise ValueError(
                     f"Invalid sections {unknown_secs or raw_secs}. "
-                    "Allowed sections: sheet_meta, styles, images, merges, tables, values, formulas."
+                    "Allowed sections: sheet_meta, styles, images, merges, tables, values, formulas, comments."
                 )
             active_sections = parsed_secs
 
@@ -562,6 +589,7 @@ class ExcelReaderMixin:
         want_images = active_sections is None or ("images" in active_sections)
         want_merges = active_sections is None or ("merges" in active_sections)
         want_styles = include_styles or (active_sections is not None and "styles" in active_sections)
+        want_comments = include_comments or (active_sections is not None and "comments" in active_sections)
         want_values = active_sections is None or ("values" in active_sections)
         want_formulas = (
             include_formulas if active_sections is None else ("formulas" in active_sections)
@@ -583,6 +611,9 @@ class ExcelReaderMixin:
 
         def _scan() -> Dict[str, Any]:
             wb_eval = None
+            disk_clean_comments: Optional[Dict[str, Dict[str, Dict[str, Any]]]] = None
+            if owned_wb is not None and disk_path is not None and disk_path.exists():
+                _, _, disk_clean_comments = extract_workbook_comments_from_zip(disk_path)
             if (
                 want_values
                 and include_evaluated
@@ -746,6 +777,19 @@ class ExcelReaderMixin:
                             sheet_info["merged_ranges_sample"] = merged_list[:20]
                     if want_styles:
                         sheet_info["style_profile"] = self._extract_sheet_style_profile(ws)
+                    if disk_clean_comments is not None:
+                        sh_comments = disk_clean_comments.get(ws.title) or {}
+                    else:
+                        sh_comments = collect_sheet_comments(
+                            ws,
+                            (getattr(wb, "_m365_threaded_comments", None) or {}).get(ws.title),
+                            getattr(wb, "_m365_comment_persons", None),
+                        )
+                    if sh_comments:
+                        if want_meta or want_comments:
+                            sheet_info["comment_count"] = len(sh_comments)
+                        if want_comments:
+                            sheet_info["comments"] = sh_comments
                     if (want_values or want_formulas) and (truncated_rows or truncated_cols):
                         sheet_info["truncated"] = True
                     if want_values:

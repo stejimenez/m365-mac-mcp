@@ -596,6 +596,56 @@ async def test_frontier_in_memory_snapshot_serializes_with_workbook_lock():
         await excel.close_workbook(wid)
 
 
+@pytest.mark.asyncio
+async def test_frontier_map_comment_count_and_read_sheets_include_comments(tmp_path):
+    """Frontier map surfaces comment_count per sheet and read_sheets(include_comments=True) returns clean Notes & Threaded Comments without boilerplate."""
+    from frontier.analyzer import FrontierExcelAnalyzer
+
+    excel = ExcelController()
+    wb_path = tmp_path / "frontier_comments.xlsx"
+    created = await excel.create_workbook(title="FrontierComments", sheet_names=["Assumptions", "Output"])
+    wid = created["workbook_id"]
+    try:
+        await excel.batch_write_ranges(
+            workbook_id=wid,
+            operations=[
+                {"sheet_name": "Assumptions", "start_cell": "A1", "data": [["Driver", "Val"], ["WACC", 0.14], ["Growth", 0.03]]},
+                {"sheet_name": "Output", "start_cell": "A1", "data": [["NPV", "=Assumptions!B2*100"]]},
+            ],
+        )
+        await excel.batch_format_workbook(
+            workbook_id=wid,
+            operations=[
+                {
+                    "sheet_name": "Assumptions",
+                    "comments": [
+                        {"cell": "B2", "text": "Source: Damodaran Jan 2026", "author": "Analyst"},
+                        {"cell": "B3", "text": "Long-term US CPI anchor", "author": "Partner", "type": "threaded"},
+                    ],
+                }
+            ],
+        )
+        await excel.save_workbook(wid, str(wb_path))
+    finally:
+        await excel.close_workbook(wid)
+
+    analyzer = FrontierExcelAnalyzer(excel, None)
+    mp = await analyzer.map_workbook(file_path=str(wb_path))
+    sh_map = {s["sheet_name"]: s for s in mp["sheets"]}
+    assert sh_map["Assumptions"]["comment_count"] == 2
+    assert "comment_count" not in sh_map["Output"]
+
+    rd_no = await analyzer.read_sheets(sheet_names=["Assumptions"], file_path=str(wb_path), include_comments=False)
+    assert "comments" not in rd_no["sheets"][0]
+
+    rd_yes = await analyzer.read_sheets(sheet_names=["Assumptions"], file_path=str(wb_path), include_comments=True)
+    cm = rd_yes["sheets"][0]["comments"]
+    assert cm["B2"]["type"] == "note" and cm["B2"]["text"] == "Source: Damodaran Jan 2026"
+    assert cm["B3"]["type"] == "threaded" and cm["B3"]["text"] == "Long-term US CPI anchor"
+    assert "[Threaded comment]" not in cm["B3"]["text"]
+
+
+
 
 
 

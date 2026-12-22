@@ -1,5 +1,6 @@
 """Live Microsoft Excel range/cell read, batch read/write, display-value extraction, and formula guard."""
 
+import asyncio
 import os
 import re
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -19,13 +20,103 @@ from utils.validators import (
 
 logger = setup_logger(__name__)
 from integrations.applescript.base import (
+    AppleScriptTimeoutError,
     _FS,
     _GS,
     _RS,
     _US,
 )
 
-_STRIP_AS_SEPS_RE = re.compile(r"[\x1c-\x1f]")
+_MAT_ROW = "\x1b"  # 2D matrix row separator inside range payloads
+_MAT_COL = "\x1a"  # 2D matrix column separator inside range payloads
+_STRIP_AS_SEPS_RE = re.compile(r"[\x1a-\x1f]")
+
+_AS_RANGE_WRITE_HELPERS = """
+        on col_index_to_letters(colNum)
+            set n to colNum as integer
+            set outStr to ""
+            set alpha to "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+            repeat while n > 0
+                set rem to ((n - 1) mod 26) + 1
+                set outStr to (character rem of alpha) & outStr
+                set n to (n - 1) div 26
+            end repeat
+            return outStr
+        end col_index_to_letters
+
+        on normalize_2d_grid(rawGrid)
+            if rawGrid is missing value then
+                return {{""}}
+            end if
+            if class of rawGrid is not list then
+                return {{rawGrid}}
+            end if
+            if (count of rawGrid) is 0 then
+                return {}
+            end if
+            if class of (item 1 of rawGrid) is not list then
+                return {rawGrid}
+            end if
+            return rawGrid
+        end normalize_2d_grid
+
+        on parse_formula_matrix(encodedStr, colSep, rowSep)
+            set prevD to AppleScript's text item delimiters
+            set AppleScript's text item delimiters to rowSep
+            set rowStrs to text items of encodedStr
+            set AppleScript's text item delimiters to prevD
+            set mat2d to {}
+            repeat with rStr in rowStrs
+                set AppleScript's text item delimiters to colSep
+                set cItems to text items of (rStr as text)
+                set AppleScript's text item delimiters to prevD
+                set rowVals to {}
+                repeat with cItem in cItems
+                    set end of rowVals to (cItem as text)
+                end repeat
+                set end of mat2d to rowVals
+            end repeat
+            return mat2d
+        end parse_formula_matrix
+
+        on parse_typed_matrix(encodedStr, colSep, rowSep)
+            set prevD to AppleScript's text item delimiters
+            set AppleScript's text item delimiters to rowSep
+            set rowStrs to text items of encodedStr
+            set AppleScript's text item delimiters to prevD
+            set mat2d to {}
+            repeat with rStr in rowStrs
+                set AppleScript's text item delimiters to colSep
+                set cItems to text items of (rStr as text)
+                set AppleScript's text item delimiters to prevD
+                set rowVals to {}
+                repeat with cItem in cItems
+                    set entryStr to cItem as text
+                    if (length of entryStr) >= 2 then
+                        set tCh to character 1 of entryStr
+                        if (length of entryStr) > 2 then
+                            set rVal to text 3 thru -1 of entryStr
+                        else
+                            set rVal to ""
+                        end if
+                        if tCh is "N" then
+                            set end of rowVals to ""
+                        else if tCh is "B" then
+                            set end of rowVals to (rVal is "true")
+                        else if tCh is "D" then
+                            set end of rowVals to (rVal as number)
+                        else
+                            set end of rowVals to rVal
+                        end if
+                    else
+                        set end of rowVals to ""
+                    end if
+                end repeat
+                set end of mat2d to rowVals
+            end repeat
+            return mat2d
+        end parse_typed_matrix
+"""
 
 _AS_MATRIX_TO_TEXT_HANDLER = """
         on matrix_to_text(rawData, us, rs)
@@ -122,6 +213,102 @@ _AS_MATRIX_TO_TEXT_HANDLER = """
 
 class AppleScriptExcelIOMixin:
     """Live Microsoft Excel range/cell read, batch read/write, display-value extraction, and formula guard."""
+
+    async def _restore_excel_interactive_state(
+        self,
+        *,
+        restore_calculation: bool = True,
+        calc_mode: str = "automatic",
+        timeout: float = 3.0,
+    ) -> bool:
+        """Best-effort bounded restore of Excel UI/calculation flags after timeout or cancellation.
+
+        Prevents Excel from remaining stranded with screen updating=false (black/blank screen)
+        or calculation=manual if an osascript write subprocess was terminated mid-flight.
+        Never launches Excel and never raises.
+        """
+        script = """
+        on run argv
+            set doCalcRestore to (item 1 of argv) is "true"
+            set calcMode to item 2 of argv
+            if application "Microsoft Excel" is not running then
+                return "NOT_RUNNING"
+            end if
+            tell application "Microsoft Excel"
+                if doCalcRestore then
+                    try
+                        if calcMode is "manual" then
+                            set calculation to calculation manual
+                        else if calcMode is "semiautomatic" then
+                            set calculation to calculation semiautomatic
+                        else
+                            set calculation to calculation automatic
+                        end if
+                    end try
+                end if
+                try
+                    set enable events to true
+                end try
+                try
+                    set screen updating to true
+                end try
+                try
+                    set display alerts to true
+                end try
+            end tell
+            return "RESTORED"
+        end run
+        """
+        try:
+            raw = await self.execute_applescript(
+                script,
+                args=["true" if restore_calculation else "false", calc_mode or "automatic"],
+                timeout=timeout,
+            )
+            return raw.strip() == "RESTORED"
+        except Exception as exc:
+            logger.warning(f"Best-effort Excel UI state restore did not complete: {exc}")
+            return False
+
+    async def _execute_live_excel_write(
+        self,
+        script: str,
+        args: Sequence[str],
+        *,
+        timeout: float,
+        restore_calculation: bool = True,
+        calc_mode: str = "automatic",
+        batch_progress: Optional[Dict[str, Any]] = None,
+        partial_write_possible: bool = True,
+        restore_timeout: float = 3.0,
+    ) -> str:
+        """Run a live Excel AppleScript and auto-restore Excel interactive state on timeout/cancel."""
+        try:
+            return await self.execute_applescript(script, args=args, timeout=timeout)
+        except AppleScriptTimeoutError as exc:
+            restored = await self._restore_excel_interactive_state(
+                restore_calculation=restore_calculation,
+                calc_mode=calc_mode,
+                timeout=restore_timeout,
+            )
+            raise AppleScriptTimeoutError(
+                str(exc),
+                partial_write_possible=partial_write_possible,
+                ui_state_restored=restored,
+                batch_progress=batch_progress,
+            ) from exc
+        except asyncio.CancelledError:
+            try:
+                await asyncio.shield(
+                    self._restore_excel_interactive_state(
+                        restore_calculation=restore_calculation,
+                        calc_mode=calc_mode,
+                        timeout=min(2.0, restore_timeout),
+                    )
+                )
+            except Exception as exc:
+                logger.warning(f"Excel UI state restore after cancellation skipped: {exc}")
+            raise
 
     @staticmethod
     def _process_live_display_strings(
@@ -568,17 +755,15 @@ class AppleScriptExcelIOMixin:
                 end if
                 set prevAlerts to display alerts
                 set display alerts to false
-                set prevScreen to true
                 set prevEvents to true
-                try
-                    set prevScreen to screen updating
-                end try
                 try
                     set prevEvents to enable events
                 end try
                 try
                     try
-                        set screen updating to false
+                        if screen updating is false then
+                            set screen updating to true
+                        end if
                     end try
                     try
                         set enable events to false
@@ -597,9 +782,6 @@ class AppleScriptExcelIOMixin:
                             if guardMode is "strict" or valType is not "formula" then
                                 try
                                     set enable events to prevEvents
-                                end try
-                                try
-                                    set screen updating to prevScreen
                                 end try
                                 set display alerts to prevAlerts
                                 return "BLOCKED" & us & (name of wb) & us & (name of sh) & us & existingFml
@@ -638,17 +820,11 @@ class AppleScriptExcelIOMixin:
                     try
                         set enable events to prevEvents
                     end try
-                    try
-                        set screen updating to prevScreen
-                    end try
                     set display alerts to prevAlerts
                     return (name of wb) & us & (name of sh) & us & evalText & us & (fmlUpdated as text)
                 on error errMsg number errNum
                     try
                         set enable events to prevEvents
-                    end try
-                    try
-                        set screen updating to prevScreen
                     end try
                     set display alerts to prevAlerts
                     error errMsg number errNum
@@ -656,7 +832,7 @@ class AppleScriptExcelIOMixin:
             end tell
         end run
         """
-        raw = await self.execute_applescript(
+        raw = await self._execute_live_excel_write(
             script,
             args=[
                 workbook_name or "",
@@ -669,6 +845,7 @@ class AppleScriptExcelIOMixin:
                 guard_mode,
             ],
             timeout=20.0,
+            restore_calculation=False,
         )
         parts = raw.split(_US)
         if parts and parts[0] == "BLOCKED":
@@ -724,13 +901,22 @@ class AppleScriptExcelIOMixin:
             except Exception:
                 live_sheets = []
 
-        # Encode rows with type tags: <type>:<value> separated by _US / _RS
+        # Encode uniform 2D matrix rows with type tags: <type>:<value> separated by _US / _RS
+        max_cols = max((len(row) for row in data), default=0)
+        if max_cols == 0:
+            raise ValueError("data must contain at least one non-empty row")
+        start_col_idx, start_row_idx, _, _ = range_boundaries(clean_start)
+        end_col_letter = get_column_letter(start_col_idx + max_cols - 1)
+        end_row_idx = start_row_idx + len(data) - 1
+        is_single_cell = len(data) == 1 and max_cols == 1
+        target_range = clean_start if is_single_cell else f"{clean_start}:{end_col_letter}{end_row_idx}"
+
         encoded_rows: List[str] = []
-        max_cols = 0
+        has_any_formula = False
         for row in data:
-            max_cols = max(max_cols, len(row))
             encoded_cells: List[str] = []
-            for raw_cell_val in row:
+            for c_pos in range(max_cols):
+                raw_cell_val = row[c_pos] if c_pos < len(row) else None
                 cell_val = (
                     raw_cell_val
                     if (isinstance(raw_cell_val, str) and raw_cell_val.startswith("="))
@@ -743,6 +929,7 @@ class AppleScriptExcelIOMixin:
                 elif isinstance(cell_val, (int, float)):
                     encoded_cells.append(f"D:{cell_val}")
                 elif isinstance(cell_val, str) and cell_val.startswith("="):
+                    has_any_formula = True
                     safe_fml = (
                         self._sanitize_live_excel_formula(cell_val, live_sheets)
                         if "!" in cell_val and live_sheets
@@ -759,11 +946,15 @@ class AppleScriptExcelIOMixin:
         on run argv
             set wbTarget to item 1 of argv
             set shTarget to item 2 of argv
-            set startRef to item 3 of argv
+            set rangeRef to item 3 of argv
             set payload to item 4 of argv
             set numFmt to item 5 of argv
             set doCalc to (item 6 of argv) is "true"
             set guardMode to item 7 of argv
+            set startR to (item 8 of argv) as integer
+            set startC to (item 9 of argv) as integer
+            set useFormulaWrite to (item 10 of argv) is "true"
+            set isSingleCell to (item 11 of argv) is "true"
             set us to character id 31
             set rs to character id 30
             set gs to character id 29
@@ -787,19 +978,13 @@ class AppleScriptExcelIOMixin:
                 else
                     set sh to worksheet shTarget of wb
                 end if
-
-                set anchorCell to range startRef of sh
-                set startR to first row index of anchorCell
-                set startC to first column index of anchorCell
+                set actualSh to name of sh
+                set targetRange to range rangeRef of sh
 
                 set prevAlerts to display alerts
                 set display alerts to false
-                set prevScreen to true
                 set prevEvents to true
                 set prevCalc to calculation automatic
-                try
-                    set prevScreen to screen updating
-                end try
                 try
                     set prevEvents to enable events
                 end try
@@ -808,7 +993,9 @@ class AppleScriptExcelIOMixin:
                 end try
                 try
                     try
-                        set screen updating to false
+                        if screen updating is false then
+                            set screen updating to true
+                        end if
                     end try
                     try
                         set enable events to false
@@ -820,13 +1007,24 @@ class AppleScriptExcelIOMixin:
                     set fmlUpdated to 0
                     if guardMode is not "off" then
                         set blockedRows to {}
+                        set rawGrid to missing value
+                        try
+                            set rawGrid to formula of targetRange
+                        end try
+                        set normGrid to my normalize_2d_grid(rawGrid)
                         set rIdx to 0
                         repeat with rStr in rowList
+                            set rIdx to rIdx + 1
                             set AppleScript's text item delimiters to us
                             set cellList to text items of (rStr as text)
                             set AppleScript's text item delimiters to prevDelims
+                            set gRow to {}
+                            if rIdx <= (count of normGrid) then
+                                set gRow to contents of (item rIdx of normGrid)
+                            end if
                             set cIdx to 0
                             repeat with entry in cellList
+                                set cIdx to cIdx + 1
                                 set entryStr to entry as text
                                 set tagChar to ""
                                 set rawVal to ""
@@ -836,25 +1034,24 @@ class AppleScriptExcelIOMixin:
                                         set rawVal to text 3 thru -1 of entryStr
                                     end if
                                 end if
-                                set targetCell to cell (startC + cIdx) of row (startR + rIdx) of sh
                                 set existingFml to ""
-                                try
-                                    set rawEx to formula of targetCell
-                                    if rawEx is not missing value then
-                                        set existingFml to rawEx as text
+                                if cIdx <= (count of gRow) then
+                                    set gVal to contents of (item cIdx of gRow)
+                                    if gVal is not missing value then
+                                        try
+                                            set existingFml to gVal as text
+                                        end try
                                     end if
-                                end try
+                                end if
                                 if (length of existingFml) > 0 and (character 1 of existingFml is "=") then
                                     if guardMode is "strict" or tagChar is not "F" then
-                                        set cellAddr to get address of targetCell without row absolute and column absolute
-                                        set end of blockedRows to ((name of sh) & us & cellAddr & us & existingFml & us & rawVal)
+                                        set cellAddr to (my col_index_to_letters(startC + cIdx - 1)) & ((startR + rIdx - 1) as text)
+                                        set end of blockedRows to (actualSh & us & cellAddr & us & existingFml & us & rawVal)
                                     else
                                         set fmlUpdated to fmlUpdated + 1
                                     end if
                                 end if
-                                set cIdx to cIdx + 1
                             end repeat
-                            set rIdx to rIdx + 1
                         end repeat
                         if (count of blockedRows) > 0 then
                             try
@@ -862,9 +1059,6 @@ class AppleScriptExcelIOMixin:
                             end try
                             try
                                 set enable events to prevEvents
-                            end try
-                            try
-                                set screen updating to prevScreen
                             end try
                             set display alerts to prevAlerts
                             set AppleScript's text item delimiters to rs
@@ -874,45 +1068,39 @@ class AppleScriptExcelIOMixin:
                         end if
                     end if
 
-                    set rIdx to 0
-                    repeat with rStr in rowList
-                        set AppleScript's text item delimiters to us
-                        set cellList to text items of (rStr as text)
-                        set AppleScript's text item delimiters to prevDelims
-                        set cIdx to 0
-                        repeat with entry in cellList
-                            set entryStr to entry as text
-                            set targetCell to cell (startC + cIdx) of row (startR + rIdx) of sh
-                            if (length of entryStr) >= 2 then
-                                set tagChar to character 1 of entryStr
-                                if (length of entryStr) > 2 then
-                                    set rawVal to text 3 thru -1 of entryStr
-                                else
-                                    set rawVal to ""
-                                end if
-                                if tagChar is "N" then
-                                    clear contents targetCell
-                                else if tagChar is "B" then
-                                    if rawVal is "true" then
-                                        set value of targetCell to true
-                                    else
-                                        set value of targetCell to false
-                                    end if
-                                else if tagChar is "D" then
-                                    set value of targetCell to (rawVal as number)
-                                else if tagChar is "F" then
-                                    set formula of targetCell to rawVal
-                                else
-                                    set value of targetCell to rawVal
-                                end if
-                                if numFmt is not "" then
-                                    set number format of targetCell to numFmt
-                                end if
+                    if isSingleCell then
+                        set entryStr to (item 1 of rowList) as text
+                        if (length of entryStr) >= 2 then
+                            set tagChar to character 1 of entryStr
+                            if (length of entryStr) > 2 then
+                                set rawVal to text 3 thru -1 of entryStr
+                            else
+                                set rawVal to ""
                             end if
-                            set cIdx to cIdx + 1
-                        end repeat
-                        set rIdx to rIdx + 1
-                    end repeat
+                            if tagChar is "N" then
+                                clear contents targetRange
+                            else if tagChar is "B" then
+                                set value of targetRange to (rawVal is "true")
+                            else if tagChar is "D" then
+                                set value of targetRange to (rawVal as number)
+                            else if tagChar is "F" then
+                                set formula of targetRange to rawVal
+                            else
+                                set value of targetRange to rawVal
+                            end if
+                        end if
+                    else
+                        set mat2d to my parse_typed_matrix(payload, us, rs)
+                        if useFormulaWrite then
+                            set formula of targetRange to mat2d
+                        else
+                            set value of targetRange to mat2d
+                        end if
+                    end if
+
+                    if numFmt is not "" then
+                        set number format of targetRange to numFmt
+                    end if
 
                     try
                         set calculation to prevCalc
@@ -923,11 +1111,8 @@ class AppleScriptExcelIOMixin:
                     try
                         set enable events to prevEvents
                     end try
-                    try
-                        set screen updating to prevScreen
-                    end try
                     set display alerts to prevAlerts
-                    return (name of wb) & us & (name of sh) & us & (fmlUpdated as text)
+                    return (name of wb) & us & actualSh & us & (fmlUpdated as text)
                 on error errMsg number errNum
                     try
                         set calculation to prevCalc
@@ -935,25 +1120,26 @@ class AppleScriptExcelIOMixin:
                     try
                         set enable events to prevEvents
                     end try
-                    try
-                        set screen updating to prevScreen
-                    end try
                     set display alerts to prevAlerts
                     error errMsg number errNum
                 end try
             end tell
         end run
-        """
-        raw = await self.execute_applescript(
+        """ + _AS_RANGE_WRITE_HELPERS
+        raw = await self._execute_live_excel_write(
             script,
             args=[
                 workbook_name or "",
                 sheet_name or "",
-                clean_start,
+                target_range,
                 payload,
                 number_format or "",
                 "true" if recalculate else "false",
                 guard_mode,
+                str(start_row_idx),
+                str(start_col_idx),
+                "true" if has_any_formula else "false",
+                "true" if is_single_cell else "false",
             ],
             timeout=45.0,
         )
@@ -1127,8 +1313,8 @@ class AppleScriptExcelIOMixin:
             except Exception:
                 live_sheets = []
 
-        # Expand single cells and rectangular ranges (with openpyxl relative formula translation)
-        normalized_items: List[Dict[str, Any]] = []
+        # Build native single-cell and rectangular-range write ops (with openpyxl relative formula translation)
+        normalized_ops: List[Dict[str, Any]] = []
         for group_idx, sp in enumerate(raw_specs):
             ref_str = sp["ref"]
             raw_val = sp["value"]
@@ -1140,6 +1326,11 @@ class AppleScriptExcelIOMixin:
             else:
                 base_fml = ""
 
+            style_str = _STRIP_AS_SEPS_RE.sub("", sp["live_style"]) if sp["live_style"] else ""
+            num_fmt_str = _STRIP_AS_SEPS_RE.sub("", str(sp["number_format"]))
+            sh_clean = _STRIP_AS_SEPS_RE.sub("", str(sp["sheet_name"]))
+            style_count = len([t for t in style_str.split(";") if t]) if style_str else 0
+
             if ":" in ref_str:
                 validated_rng = validate_range_ref(ref_str)
                 min_c, min_r, max_c, max_r = range_boundaries(validated_rng)
@@ -1149,82 +1340,133 @@ class AppleScriptExcelIOMixin:
                         f"Live range '{validated_rng}' spans {cell_count} cells (max {_MAX_LIVE_RANGE_CELLS}). "
                         "Use smaller ranges or file-level batch_write_ranges for bulk builds."
                     )
-                origin_cell = f"{get_column_letter(min_c)}{min_r}"
-                translator = Translator(base_fml, origin=origin_cell) if is_fml else None
-                for r in range(min_r, max_r + 1):
-                    for c in range(min_c, max_c + 1):
-                        target_ref = f"{get_column_letter(c)}{r}"
-                        if is_fml and translator is not None:
-                            cell_val: Any = (
-                                base_fml
-                                if target_ref == origin_cell
-                                else translator.translate_formula(target_ref)
-                            )
+                first_cell = f"{get_column_letter(min_c)}{min_r}"
+                last_cell = f"{get_column_letter(max_c)}{max_r}"
+                if cell_count == 1:
+                    val = base_fml if is_fml else sanitize_excel_write_value(raw_val)
+                    if val is None:
+                        vtype, vstr = "N", ""
+                    elif is_fml:
+                        vtype, vstr = "F", str(val)
+                    elif isinstance(val, bool):
+                        vtype, vstr = "B", ("true" if val else "false")
+                    elif isinstance(val, (int, float)):
+                        vtype, vstr = "D", str(val)
+                    else:
+                        vtype, vstr = "S", str(val)
+                    vstr = _STRIP_AS_SEPS_RE.sub("", vstr)
+                    row_fields = [sh_clean, first_cell, vtype, vstr, num_fmt_str]
+                    if style_str:
+                        row_fields.append(style_str)
+                    normalized_ops.append({
+                        "kind": "C",
+                        "sheet_name": sh_clean,
+                        "ref": first_cell,
+                        "group_range": validated_rng,
+                        "cell_count": 1,
+                        "is_formula": is_fml,
+                        "first_cell": first_cell,
+                        "last_cell": first_cell,
+                        "encoded_row": _US.join(row_fields),
+                        "est_ipcs": 5 + (1 if num_fmt_str else 0) + style_count,
+                    })
+                else:
+                    if is_fml:
+                        translator = Translator(base_fml, origin=first_cell)
+                        mat_rows: List[str] = []
+                        for r in range(min_r, max_r + 1):
+                            row_cells: List[str] = []
+                            for c in range(min_c, max_c + 1):
+                                target_ref = f"{get_column_letter(c)}{r}"
+                                cell_fml = (
+                                    base_fml
+                                    if target_ref == first_cell
+                                    else translator.translate_formula(target_ref)
+                                )
+                                row_cells.append(_STRIP_AS_SEPS_RE.sub("", str(cell_fml)))
+                            mat_rows.append(_MAT_COL.join(row_cells))
+                        vtype = "RF"
+                        vstr = _MAT_ROW.join(mat_rows)
+                    else:
+                        val = sanitize_excel_write_value(raw_val)
+                        if val is None:
+                            vtype, vstr = "RN", ""
+                        elif isinstance(val, bool):
+                            vtype, vstr = "RB", ("true" if val else "false")
+                        elif isinstance(val, (int, float)):
+                            vtype, vstr = "RD", str(val)
                         else:
-                            cell_val = raw_val
-                        normalized_items.append({
-                            "sheet_name": sp["sheet_name"],
-                            "cell": target_ref,
-                            "value": cell_val,
-                            "number_format": sp["number_format"],
-                            "is_formula": is_fml,
-                            "live_style": sp["live_style"],
-                            "_group_idx": group_idx,
-                            "_group_range": validated_rng,
-                        })
+                            vtype, vstr = "RS", _STRIP_AS_SEPS_RE.sub("", str(val))
+                    row_fields = [
+                        sh_clean,
+                        validated_rng,
+                        vtype,
+                        vstr,
+                        num_fmt_str,
+                        style_str,
+                        first_cell,
+                        last_cell,
+                        str(min_r),
+                        str(min_c),
+                    ]
+                    normalized_ops.append({
+                        "kind": "R",
+                        "sheet_name": sh_clean,
+                        "ref": validated_rng,
+                        "group_range": validated_rng,
+                        "cell_count": cell_count,
+                        "is_formula": is_fml,
+                        "first_cell": first_cell,
+                        "last_cell": last_cell,
+                        "encoded_row": _US.join(row_fields),
+                        "est_ipcs": 6 + (1 if num_fmt_str else 0) + style_count,
+                    })
             else:
                 validated_cell = validate_cell_ref(ref_str)
-                normalized_items.append({
-                    "sheet_name": sp["sheet_name"],
-                    "cell": validated_cell,
-                    "value": base_fml if is_fml else raw_val,
-                    "number_format": sp["number_format"],
+                val = base_fml if is_fml else sanitize_excel_write_value(raw_val)
+                if val is None:
+                    vtype, vstr = "N", ""
+                elif is_fml:
+                    vtype, vstr = "F", str(val)
+                elif isinstance(val, bool):
+                    vtype, vstr = "B", ("true" if val else "false")
+                elif isinstance(val, (int, float)):
+                    vtype, vstr = "D", str(val)
+                else:
+                    vtype, vstr = "S", str(val)
+                vstr = _STRIP_AS_SEPS_RE.sub("", vstr)
+                row_fields = [sh_clean, validated_cell, vtype, vstr, num_fmt_str]
+                if style_str:
+                    row_fields.append(style_str)
+                normalized_ops.append({
+                    "kind": "C",
+                    "sheet_name": sh_clean,
+                    "ref": validated_cell,
+                    "group_range": None,
+                    "cell_count": 1,
                     "is_formula": is_fml,
-                    "live_style": sp["live_style"],
-                    "_group_idx": group_idx,
-                    "_group_range": None,
+                    "first_cell": validated_cell,
+                    "last_cell": validated_cell,
+                    "encoded_row": _US.join(row_fields),
+                    "est_ipcs": 5 + (1 if num_fmt_str else 0) + style_count,
                 })
 
-        encoded_rows: List[str] = []
-        for it in normalized_items:
-            raw_val = it["value"]
-            is_fml = it["is_formula"]
-            val = raw_val if is_fml else sanitize_excel_write_value(raw_val)
-            if val is None:
-                vtype, vstr = "N", ""
-            elif is_fml:
-                vtype = "F"
-                vstr = str(val)
-            elif isinstance(val, bool):
-                vtype, vstr = "B", ("true" if val else "false")
-            elif isinstance(val, (int, float)):
-                vtype, vstr = "D", str(val)
-            else:
-                vtype, vstr = "S", str(val)
-            vstr = _STRIP_AS_SEPS_RE.sub("", vstr)
-            it["_encoded_value"] = vstr
-            row_fields = [
-                _STRIP_AS_SEPS_RE.sub("", str(it["sheet_name"])),
-                it["cell"],
-                vtype,
-                vstr,
-                _STRIP_AS_SEPS_RE.sub("", str(it["number_format"])),
-            ]
-            if it["live_style"]:
-                row_fields.append(_STRIP_AS_SEPS_RE.sub("", it["live_style"]))
-            encoded_rows.append(_US.join(row_fields))
-
         guard_mode = "off" if allow_formula_overwrite else self.get_formula_guard_mode()
-        payload = _RS.join(encoded_rows)
         script = """
         on run argv
             set wbTarget to item 1 of argv
             set payload to item 2 of argv
             set doCalc to (item 3 of argv) is "true"
             set guardMode to item 4 of argv
+            set execMode to "full"
+            if (count of argv) >= 5 then
+                set execMode to item 5 of argv
+            end if
             set us to character id 31
             set rs to character id 30
             set gs to character id 29
+            set escSep to character id 27
+            set subSep to character id 26
 
             set prevDelims to AppleScript's text item delimiters
             set AppleScript's text item delimiters to rs
@@ -1232,6 +1474,9 @@ class AppleScriptExcelIOMixin:
             set AppleScript's text item delimiters to prevDelims
 
             set targetRefs to {}
+            set shCacheKeys to {}
+            set shCacheObjs to {}
+            set shCacheNames to {}
             tell application "Microsoft Excel"
                 if (count of workbooks) is 0 then
                     error "No open Excel workbooks"
@@ -1242,32 +1487,36 @@ class AppleScriptExcelIOMixin:
                     set wb to workbook wbTarget
                 end if
                 set wbName to name of wb
-                set prevAlerts to display alerts
-                set display alerts to false
-                set prevScreen to true
+                set manageState to (execMode is "full")
+                set prevAlerts to true
                 set prevEvents to true
                 set prevCalc to calculation automatic
-                try
-                    set prevScreen to screen updating
-                end try
-                try
-                    set prevEvents to enable events
-                end try
-                try
-                    set prevCalc to calculation
-                end try
-                try
+                if manageState then
+                    set prevAlerts to display alerts
+                    set display alerts to false
                     try
-                        set screen updating to false
+                        set prevEvents to enable events
                     end try
                     try
-                        set enable events to false
+                        set prevCalc to calculation
                     end try
-                    try
-                        set calculation to calculation manual
-                    end try
+                end if
+                try
+                    if manageState then
+                        try
+                            if screen updating is false then
+                                set screen updating to true
+                            end if
+                        end try
+                        try
+                            set enable events to false
+                        end try
+                        try
+                            set calculation to calculation manual
+                        end try
+                    end if
                     set fmlUpdated to 0
-                    if guardMode is not "off" then
+                    if guardMode is not "off" and execMode is not "write_chunk" then
                         set blockedRows to {}
                         repeat with rStr in rowList
                             set AppleScript's text item delimiters to us
@@ -1278,44 +1527,108 @@ class AppleScriptExcelIOMixin:
                                 set cellRef to item 2 of parts
                                 set tagChar to item 3 of parts
                                 set rawVal to item 4 of parts
-                                if shName is "" then
-                                    set sh to active sheet of wb
+                                set foundIdx to 0
+                                repeat with ci from 1 to (count of shCacheKeys)
+                                    if (item ci of shCacheKeys) is shName then
+                                        set foundIdx to ci
+                                        exit repeat
+                                    end if
+                                end repeat
+                                if foundIdx > 0 then
+                                    set sh to item foundIdx of shCacheObjs
+                                    set actualSh to item foundIdx of shCacheNames
                                 else
-                                    set sh to worksheet shName of wb
+                                    if shName is "" then
+                                        set sh to active sheet of wb
+                                    else
+                                        set sh to worksheet shName of wb
+                                    end if
+                                    set actualSh to name of sh
+                                    set end of shCacheKeys to shName
+                                    set end of shCacheObjs to sh
+                                    set end of shCacheNames to actualSh
                                 end if
                                 set targetCell to range cellRef of sh
-                                set existingFml to ""
-                                try
-                                    set rawEx to formula of targetCell
-                                    if rawEx is not missing value then
-                                        set existingFml to rawEx as text
-                                    end if
-                                end try
-                                if (length of existingFml) > 0 and (character 1 of existingFml is "=") then
-                                    if guardMode is "strict" or tagChar is not "F" then
-                                        set end of blockedRows to ((name of sh) & us & cellRef & us & existingFml & us & rawVal)
-                                    else
-                                        set fmlUpdated to fmlUpdated + 1
+                                if (length of tagChar) is 2 and (character 1 of tagChar is "R") then
+                                    set rawGrid to missing value
+                                    try
+                                        set rawGrid to formula of targetCell
+                                    end try
+                                    set normGrid to my normalize_2d_grid(rawGrid)
+                                    set startR to (item 9 of parts) as integer
+                                    set startC to (item 10 of parts) as integer
+                                    set propMat to missing value
+                                    set rNum to 0
+                                    repeat with gRow in normGrid
+                                        set rNum to rNum + 1
+                                        set cNum to 0
+                                        repeat with gCell in (contents of gRow)
+                                            set cNum to cNum + 1
+                                            set existingFml to ""
+                                            set gVal to contents of gCell
+                                            if gVal is not missing value then
+                                                try
+                                                    set existingFml to gVal as text
+                                                end try
+                                            end if
+                                            if (length of existingFml) > 0 and (character 1 of existingFml is "=") then
+                                                if guardMode is "strict" or tagChar is not "RF" then
+                                                    set blkAddr to (my col_index_to_letters(startC + cNum - 1)) & ((startR + rNum - 1) as text)
+                                                    set propVal to rawVal
+                                                    if tagChar is "RF" then
+                                                        if propMat is missing value then
+                                                            set propMat to my parse_formula_matrix(rawVal, subSep, escSep)
+                                                        end if
+                                                        try
+                                                            set propVal to item cNum of (item rNum of propMat)
+                                                        on error
+                                                            set propVal to cellRef
+                                                        end try
+                                                    end if
+                                                    set end of blockedRows to (actualSh & us & blkAddr & us & existingFml & us & propVal)
+                                                else
+                                                    set fmlUpdated to fmlUpdated + 1
+                                                end if
+                                            end if
+                                        end repeat
+                                    end repeat
+                                else
+                                    set existingFml to ""
+                                    try
+                                        set rawEx to formula of targetCell
+                                        if rawEx is not missing value then
+                                            set existingFml to rawEx as text
+                                        end if
+                                    end try
+                                    if (length of existingFml) > 0 and (character 1 of existingFml is "=") then
+                                        if guardMode is "strict" or tagChar is not "F" then
+                                            set end of blockedRows to (actualSh & us & cellRef & us & existingFml & us & rawVal)
+                                        else
+                                            set fmlUpdated to fmlUpdated + 1
+                                        end if
                                     end if
                                 end if
                             end if
                         end repeat
                         if (count of blockedRows) > 0 then
-                            try
-                                set calculation to prevCalc
-                            end try
-                            try
-                                set enable events to prevEvents
-                            end try
-                            try
-                                set screen updating to prevScreen
-                            end try
-                            set display alerts to prevAlerts
+                            if manageState then
+                                try
+                                    set calculation to prevCalc
+                                end try
+                                try
+                                    set enable events to prevEvents
+                                end try
+                                set display alerts to prevAlerts
+                            end if
                             set AppleScript's text item delimiters to rs
                             set joinedBlocked to blockedRows as text
                             set AppleScript's text item delimiters to prevDelims
                             return "BLOCKED" & gs & joinedBlocked
                         end if
+                    end if
+
+                    if execMode is "guard_only" then
+                        return "GUARD_OK" & gs & (fmlUpdated as text)
                     end if
 
                     repeat with rStr in rowList
@@ -1328,14 +1641,44 @@ class AppleScriptExcelIOMixin:
                             set tagChar to item 3 of parts
                             set rawVal to item 4 of parts
                             set numFmt to item 5 of parts
-                            if shName is "" then
-                                set sh to active sheet of wb
+                            set foundIdx to 0
+                            repeat with ci from 1 to (count of shCacheKeys)
+                                if (item ci of shCacheKeys) is shName then
+                                    set foundIdx to ci
+                                    exit repeat
+                                end if
+                            end repeat
+                            if foundIdx > 0 then
+                                set sh to item foundIdx of shCacheObjs
+                                set actualSh to item foundIdx of shCacheNames
                             else
-                                set sh to worksheet shName of wb
+                                if shName is "" then
+                                    set sh to active sheet of wb
+                                else
+                                    set sh to worksheet shName of wb
+                                end if
+                                set actualSh to name of sh
+                                set end of shCacheKeys to shName
+                                set end of shCacheObjs to sh
+                                set end of shCacheNames to actualSh
                             end if
-                            set actualSh to name of sh
                             set targetCell to range cellRef of sh
-                            if tagChar is "N" then
+                            if tagChar is "RN" then
+                                clear contents targetCell
+                            else if tagChar is "RF" then
+                                set mat2d to my parse_formula_matrix(rawVal, subSep, escSep)
+                                set formula of targetCell to mat2d
+                            else if tagChar is "RB" then
+                                if rawVal is "true" then
+                                    set value of targetCell to true
+                                else
+                                    set value of targetCell to false
+                                end if
+                            else if tagChar is "RD" then
+                                set value of targetCell to (rawVal as number)
+                            else if tagChar is "RS" then
+                                set value of targetCell to rawVal
+                            else if tagChar is "N" then
                                 clear contents targetCell
                             else if tagChar is "F" then
                                 set formula of targetCell to rawVal
@@ -1413,49 +1756,72 @@ class AppleScriptExcelIOMixin:
                                     end repeat
                                 end if
                             end if
-                            set end of targetRefs to {actualSh, cellRef, targetCell}
+                            if (length of tagChar) is 2 and (character 1 of tagChar is "R") then
+                                set firstRef to item 7 of parts
+                                set lastRef to item 8 of parts
+                                set end of targetRefs to {"R", actualSh, cellRef, range firstRef of sh, range lastRef of sh}
+                            else
+                                set end of targetRefs to {"C", actualSh, cellRef, targetCell, missing value}
+                            end if
                         end if
                     end repeat
 
-                    try
-                        set calculation to prevCalc
-                    end try
-                    if doCalc then
-                        calculate
+                    if manageState then
+                        try
+                            set calculation to prevCalc
+                        end try
+                        if doCalc then
+                            calculate
+                        end if
                     end if
 
                     set outRows to {}
                     repeat with entry in targetRefs
-                        set actualSh to item 1 of entry
-                        set cellRef to item 2 of entry
-                        set cObj to item 3 of entry
-                        set evalVal to value of cObj
-                        if evalVal is missing value then
-                            set evalText to ""
+                        set recKind to item 1 of entry
+                        set actualSh to item 2 of entry
+                        set cellRef to item 3 of entry
+                        if recKind is "R" then
+                            set fVal to value of (item 4 of entry)
+                            if fVal is missing value then
+                                set fText to ""
+                            else
+                                set fText to fVal as text
+                            end if
+                            set lVal to value of (item 5 of entry)
+                            if lVal is missing value then
+                                set lText to ""
+                            else
+                                set lText to lVal as text
+                            end if
+                            set end of outRows to (actualSh & us & cellRef & us & fText & us & lText)
                         else
-                            set evalText to evalVal as text
+                            set cObj to item 4 of entry
+                            set evalVal to value of cObj
+                            if evalVal is missing value then
+                                set evalText to ""
+                            else
+                                set evalText to evalVal as text
+                            end if
+                            set end of outRows to (actualSh & us & cellRef & us & evalText)
                         end if
-                        set end of outRows to (actualSh & us & cellRef & us & evalText)
                     end repeat
 
-                    try
-                        set enable events to prevEvents
-                    end try
-                    try
-                        set screen updating to prevScreen
-                    end try
-                    set display alerts to prevAlerts
+                    if manageState then
+                        try
+                            set enable events to prevEvents
+                        end try
+                        set display alerts to prevAlerts
+                    end if
                 on error errMsg number errNum
-                    try
-                        set calculation to prevCalc
-                    end try
-                    try
-                        set enable events to prevEvents
-                    end try
-                    try
-                        set screen updating to prevScreen
-                    end try
-                    set display alerts to prevAlerts
+                    if manageState then
+                        try
+                            set calculation to prevCalc
+                        end try
+                        try
+                            set enable events to prevEvents
+                        end try
+                        set display alerts to prevAlerts
+                    end if
                     error errMsg number errNum
                 end try
             end tell
@@ -1465,14 +1831,10 @@ class AppleScriptExcelIOMixin:
             set AppleScript's text item delimiters to prevDelims
             return wbName & gs & joinedRows & gs & (fmlUpdated as text)
         end run
-        """
-        raw = await self.execute_applescript(
-            script,
-            args=[workbook_name or "", payload, "true" if recalculate else "false", guard_mode],
-            timeout=45.0,
-        )
-        if raw.startswith(f"BLOCKED{_GS}"):
-            blocked_raw = raw.split(_GS, 1)[1]
+        """ + _AS_RANGE_WRITE_HELPERS
+
+        def _parse_blocked(raw_resp: str) -> Dict[str, Any]:
+            blocked_raw = raw_resp.split(_GS, 1)[1]
             blocked_list: List[Dict[str, Any]] = []
             for row_s in blocked_raw.split(_RS):
                 if not row_s:
@@ -1486,54 +1848,327 @@ class AppleScriptExcelIOMixin:
                         "proposed_value": p[3] if len(p) > 3 else "",
                     })
             return self._formula_guard_response(guard_mode, blocked_list)
-        sections = raw.split(_GS)
-        wb_name = sections[0] if sections else (workbook_name or "")
-        rows_raw = sections[1] if len(sections) > 1 else ""
-        fml_updated_str = sections[2] if len(sections) > 2 else "0"
 
-        results: List[Dict[str, Any]] = []
-        range_groups: Dict[int, Dict[str, Any]] = {}
-        total_cells_written = 0
-        if rows_raw:
+        def _parse_chunk_rows(
+            rows_raw: str,
+            chunk_ops: List[Dict[str, Any]],
+            results_acc: List[Dict[str, Any]],
+        ) -> int:
+            written = 0
+            if not rows_raw:
+                return 0
             parsed_rows = [r for r in rows_raw.split(_RS) if r]
             for idx, row in enumerate(parsed_rows):
                 parts = row.split(_US)
                 if len(parts) < 3:
                     continue
-                total_cells_written += 1
-                meta = normalized_items[idx] if idx < len(normalized_items) else None
-                grp_rng = meta.get("_group_range") if meta else None
-                if grp_rng:
-                    grp_idx = meta["_group_idx"]
-                    if grp_idx not in range_groups:
-                        entry = {
-                            "sheet_name": parts[0],
-                            "range": grp_rng,
-                            "cells_updated": 1,
-                            "first_cell_value": parts[2],
-                            "last_cell_value": parts[2],
-                        }
-                        range_groups[grp_idx] = entry
-                        results.append(entry)
-                    else:
-                        range_groups[grp_idx]["cells_updated"] += 1
-                        range_groups[grp_idx]["last_cell_value"] = parts[2]
+                meta = chunk_ops[idx] if idx < len(chunk_ops) else None
+                grp_rng = meta.get("group_range") if meta else None
+                cell_cnt = int(meta["cell_count"]) if meta else 1
+                if grp_rng and len(parts) >= 4:
+                    written += cell_cnt
+                    results_acc.append({
+                        "sheet_name": parts[0],
+                        "range": grp_rng,
+                        "cells_updated": cell_cnt,
+                        "first_cell_value": parts[2],
+                        "last_cell_value": parts[3],
+                    })
+                elif grp_rng:
+                    written += cell_cnt
+                    results_acc.append({
+                        "sheet_name": parts[0],
+                        "range": grp_rng,
+                        "cells_updated": cell_cnt,
+                        "first_cell_value": parts[2],
+                        "last_cell_value": parts[2],
+                    })
                 else:
-                    results.append({
+                    written += 1
+                    results_acc.append({
                         "sheet_name": parts[0],
                         "cell": parts[1],
                         "evaluated_value": parts[2],
                     })
+            return written
 
-        out: Dict[str, Any] = {
+        _MAX_IPCS_SINGLE_CALL = 220
+        _CHUNK_IPC_BUDGET = 180
+        total_est_ipcs = sum(op["est_ipcs"] for op in normalized_ops)
+
+        if total_est_ipcs <= _MAX_IPCS_SINGLE_CALL or len(normalized_ops) <= 1:
+            payload = _RS.join(op["encoded_row"] for op in normalized_ops)
+            raw = await self._execute_live_excel_write(
+                script,
+                args=[workbook_name or "", payload, "true" if recalculate else "false", guard_mode],
+                timeout=45.0,
+            )
+            if raw.startswith(f"BLOCKED{_GS}"):
+                return _parse_blocked(raw)
+            sections = raw.split(_GS)
+            wb_name = sections[0] if sections else (workbook_name or "")
+            rows_raw = sections[1] if len(sections) > 1 else ""
+            fml_updated_str = sections[2] if len(sections) > 2 else "0"
+            results: List[Dict[str, Any]] = []
+            total_cells_written = _parse_chunk_rows(rows_raw, normalized_ops, results)
+            out: Dict[str, Any] = {
+                "status": "success",
+                "workbook_name": wb_name,
+                "cells_written": total_cells_written,
+                "recalculated": recalculate,
+                "results": results,
+            }
+            if fml_updated_str.isdigit() and int(fml_updated_str) > 0:
+                out["formulas_updated"] = int(fml_updated_str)
+            return sanitize_for_json(out)
+
+        # High-IPC batch: split into bounded chunks with atomic guard pre-check and guaranteed UI restore
+        chunks: List[List[Dict[str, Any]]] = []
+        cur_chunk: List[Dict[str, Any]] = []
+        cur_ipcs = 0
+        for op in normalized_ops:
+            op_cost = op["est_ipcs"]
+            if cur_chunk and (cur_ipcs + op_cost > _CHUNK_IPC_BUDGET):
+                chunks.append(cur_chunk)
+                cur_chunk = []
+                cur_ipcs = 0
+            cur_chunk.append(op)
+            cur_ipcs += op_cost
+        if cur_chunk:
+            chunks.append(cur_chunk)
+
+        total_fml_updated = 0
+        if guard_mode != "off":
+            for chunk in chunks:
+                g_payload = _RS.join(op["encoded_row"] for op in chunk)
+                g_raw = await self.execute_applescript(
+                    script,
+                    args=[workbook_name or "", g_payload, "false", guard_mode, "guard_only"],
+                    timeout=30.0,
+                )
+                if g_raw.startswith(f"BLOCKED{_GS}"):
+                    return _parse_blocked(g_raw)
+                g_secs = g_raw.split(_GS)
+                if len(g_secs) > 1 and g_secs[1].isdigit():
+                    total_fml_updated += int(g_secs[1])
+
+        begin_script = """
+        on run argv
+            set wbTarget to item 1 of argv
+            tell application "Microsoft Excel"
+                if (count of workbooks) is 0 then
+                    error "No open Excel workbooks"
+                end if
+                if wbTarget is "" then
+                    set wb to active workbook
+                else
+                    set wb to workbook wbTarget
+                end if
+                set calcName to "automatic"
+                try
+                    set cMode to calculation
+                    if cMode is calculation manual then
+                        set calcName to "manual"
+                    else if cMode is calculation semiautomatic then
+                        set calcName to "semiautomatic"
+                    end if
+                end try
+                try
+                    set display alerts to false
+                end try
+                try
+                    if screen updating is false then
+                        set screen updating to true
+                    end if
+                end try
+                try
+                    set enable events to false
+                end try
+                try
+                    set calculation to calculation manual
+                end try
+                return (name of wb) & (character id 31) & calcName
+            end tell
+        end run
+        """
+        end_script = """
+        on run argv
+            set wbTarget to item 1 of argv
+            set calcMode to item 2 of argv
+            set doCalc to (item 3 of argv) is "true"
+            set refreshPayload to item 4 of argv
+            set us to character id 31
+            set rs to character id 30
+            set prevDelims to AppleScript's text item delimiters
+            set outRows to {}
+            tell application "Microsoft Excel"
+                try
+                    if calcMode is "manual" then
+                        set calculation to calculation manual
+                    else if calcMode is "semiautomatic" then
+                        set calculation to calculation semiautomatic
+                    else
+                        set calculation to calculation automatic
+                    end if
+                end try
+                if doCalc then
+                    try
+                        calculate
+                    end try
+                end if
+                if refreshPayload is not "" and (count of workbooks) > 0 then
+                    try
+                        if wbTarget is "" then
+                            set wb to active workbook
+                        else
+                            set wb to workbook wbTarget
+                        end if
+                        set AppleScript's text item delimiters to rs
+                        set rItems to text items of refreshPayload
+                        set AppleScript's text item delimiters to prevDelims
+                        repeat with rLine in rItems
+                            set AppleScript's text item delimiters to us
+                            set p to text items of (rLine as text)
+                            set AppleScript's text item delimiters to prevDelims
+                            if (count of p) >= 4 then
+                                set rIdx to item 1 of p
+                                set shName to item 2 of p
+                                set fRef to item 3 of p
+                                set lRef to item 4 of p
+                                if shName is "" then
+                                    set sh to active sheet of wb
+                                else
+                                    set sh to worksheet shName of wb
+                                end if
+                                set fVal to value of (range fRef of sh)
+                                if fVal is missing value then
+                                    set fText to ""
+                                else
+                                    set fText to fVal as text
+                                end if
+                                if lRef is not "" then
+                                    set lVal to value of (range lRef of sh)
+                                    if lVal is missing value then
+                                        set lText to ""
+                                    else
+                                        set lText to lVal as text
+                                    end if
+                                    set end of outRows to (rIdx & us & fText & us & lText)
+                                else
+                                    set end of outRows to (rIdx & us & fText)
+                                end if
+                            end if
+                        end repeat
+                    end try
+                end if
+                try
+                    set enable events to true
+                end try
+                try
+                    set screen updating to true
+                end try
+                try
+                    set display alerts to true
+                end try
+            end tell
+            set AppleScript's text item delimiters to rs
+            set joined to outRows as text
+            set AppleScript's text item delimiters to prevDelims
+            return joined
+        end run
+        """
+
+        begin_raw = await self._execute_live_excel_write(
+            begin_script,
+            args=[workbook_name or ""],
+            timeout=15.0,
+        )
+        b_parts = begin_raw.split(_US)
+        wb_name = b_parts[0] if b_parts else (workbook_name or "")
+        prev_calc = b_parts[1] if len(b_parts) > 1 and b_parts[1] else "automatic"
+
+        results = []
+        total_cells_written = 0
+        all_succeeded = False
+        try:
+            for c_idx, chunk in enumerate(chunks):
+                c_payload = _RS.join(op["encoded_row"] for op in chunk)
+                c_raw = await self._execute_live_excel_write(
+                    script,
+                    args=[wb_name or (workbook_name or ""), c_payload, "false", "off", "write_chunk"],
+                    timeout=45.0,
+                    restore_calculation=True,
+                    calc_mode=prev_calc,
+                    batch_progress={
+                        "chunks_completed": c_idx,
+                        "total_chunks": len(chunks),
+                        "cells_written_before_timeout": total_cells_written,
+                    },
+                )
+                c_secs = c_raw.split(_GS)
+                if c_secs and c_secs[0]:
+                    wb_name = c_secs[0]
+                c_rows_raw = c_secs[1] if len(c_secs) > 1 else ""
+                total_cells_written += _parse_chunk_rows(c_rows_raw, chunk, results)
+            all_succeeded = True
+        finally:
+            if all_succeeded:
+                refresh_rows: List[str] = []
+                if recalculate:
+                    for r_idx, op in enumerate(normalized_ops):
+                        if op["is_formula"] and r_idx < len(results):
+                            sh_for_r = results[r_idx].get("sheet_name", op["sheet_name"])
+                            if op["kind"] == "R":
+                                refresh_rows.append(
+                                    _US.join([str(r_idx), sh_for_r, op["first_cell"], op["last_cell"]])
+                                )
+                            else:
+                                refresh_rows.append(
+                                    _US.join([str(r_idx), sh_for_r, op["first_cell"], ""])
+                                )
+                refresh_payload = _RS.join(refresh_rows)
+                end_raw = await self._execute_live_excel_write(
+                    end_script,
+                    args=[
+                        wb_name or (workbook_name or ""),
+                        prev_calc,
+                        "true" if recalculate else "false",
+                        refresh_payload,
+                    ],
+                    timeout=45.0,
+                    restore_calculation=True,
+                    calc_mode=prev_calc,
+                )
+                if end_raw:
+                    for r_line in end_raw.split(_RS):
+                        if not r_line:
+                            continue
+                        rp = r_line.split(_US)
+                        if len(rp) >= 2 and rp[0].isdigit():
+                            target_idx = int(rp[0])
+                            if 0 <= target_idx < len(results):
+                                if "range" in results[target_idx] and len(rp) >= 3:
+                                    results[target_idx]["first_cell_value"] = rp[1]
+                                    results[target_idx]["last_cell_value"] = rp[2]
+                                else:
+                                    results[target_idx]["evaluated_value"] = rp[1]
+            else:
+                await self._restore_excel_interactive_state(
+                    restore_calculation=True,
+                    calc_mode=prev_calc,
+                    timeout=3.0,
+                )
+
+        out = {
             "status": "success",
             "workbook_name": wb_name,
             "cells_written": total_cells_written,
             "recalculated": recalculate,
+            "chunks_executed": len(chunks),
             "results": results,
         }
-        if fml_updated_str.isdigit() and int(fml_updated_str) > 0:
-            out["formulas_updated"] = int(fml_updated_str)
+        if total_fml_updated > 0:
+            out["formulas_updated"] = total_fml_updated
         return sanitize_for_json(out)
 
     async def batch_read_live_excel_ranges(
@@ -1609,9 +2244,28 @@ class AppleScriptExcelIOMixin:
                     set wb to workbook wbTarget
                 end if
                 set wbName to name of wb
+                set cleanWbs to {}
+                try
+                    repeat with wIdx from 1 to (count of workbooks)
+                        try
+                            set wChk to workbook wIdx
+                            if (saved of wChk) is true then
+                                set end of cleanWbs to (name of wChk) as text
+                            end if
+                        end try
+                    end repeat
+                end try
                 try
                     calculate
                 end try
+                repeat with wClean in cleanWbs
+                    try
+                        set wObj to workbook (wClean as text)
+                        if (saved of wObj) is false then
+                            set saved of wObj to true
+                        end if
+                    end try
+                end repeat
                 repeat with reqStr in reqList
                     set AppleScript's text item delimiters to us
                     set parts to text items of (reqStr as text)

@@ -1396,6 +1396,266 @@ async def test_audit_fixes_image_resave_delete_rename_warnings_csv_close_and_ran
             await excel.close_workbook(wid_ref)
 
 
+@pytest.mark.asyncio
+async def test_copy_style_from_target_range_tiling_and_quoted_dimension_keys(tmp_path):
+    """copy_style_from honors target_range with multi-row tiling, defaults source_sheet, warns on self-copy/unknown keys, and row_heights/column_widths accept quoted keys."""
+    excel = ExcelController()
+    wb_path = tmp_path / "copy_style_tile.xlsx"
+    created = await excel.create_workbook(title="StyleTile", sheet_names=["Model"])
+    wid = created["workbook_id"]
+    try:
+        await excel.batch_write_ranges(
+            workbook_id=wid,
+            operations=[
+                {"sheet_name": "Model", "start_cell": "A2", "data": [["Total", 100, 200, 300]]},
+                {"sheet_name": "Model", "start_cell": "A4", "data": [["New Row 1", 10, 20, 30], ["New Row 2", 40, 50, 60]]},
+            ],
+        )
+        # Seed source style on A2:D2 and test quoted row_heights + column_widths
+        seed_res = await excel.batch_format_workbook(
+            workbook_id=wid,
+            operations=[
+                {
+                    "sheet_name": "Model",
+                    "styles": [
+                        {
+                            "range": "A2:D2",
+                            "formatting": {
+                                "bold": True,
+                                "font_name": "Aptos Narrow",
+                                "font_size": 12,
+                                "font_color": "#004E89",
+                                "bg_color": "#D9EAF7",
+                                "number_format": "#,##0.00",
+                            },
+                        }
+                    ],
+                    "row_heights": {'"2"': 22, '"38"': 7, '"39:40"': 19},
+                    "column_widths": {'"A"': 18, '"B:D"': 14},
+                }
+            ],
+        )
+        assert seed_res["status"] == "success"
+        ws = excel.active_workbooks[wid]["workbook_object"]["Model"]
+        assert ws.row_dimensions[2].height == 22
+        assert ws.row_dimensions[38].height == 7
+        assert ws.row_dimensions[39].height == 19
+        assert ws.row_dimensions[40].height == 19
+        assert ws.column_dimensions["A"].width == 18
+        assert ws.column_dimensions["D"].width == 14
+
+        # Copy 1-row A2:D2 onto 2-row target_range A4:D5 without repeating source_sheet
+        tile_res = await excel.batch_format_workbook(
+            workbook_id=wid,
+            operations=[
+                {
+                    "sheet_name": "Model",
+                    "copy_style_from": [
+                        {
+                            "source_range": "A2:D2",
+                            "target_range": "A4:D5",
+                            "copy_heights": True,
+                        }
+                    ],
+                }
+            ],
+        )
+        assert tile_res["status"] == "success"
+        assert tile_res["total_cells_formatted"] == 8
+        for r in (4, 5):
+            assert ws.row_dimensions[r].height == 22
+            for col in ("A", "B", "C", "D"):
+                cell = ws[f"{col}{r}"]
+                assert cell.font.bold is True
+                assert cell.font.name == "Aptos Narrow"
+                assert cell.number_format == "#,##0.00"
+                assert "D9EAF7" in str(cell.fill.start_color.rgb or "").upper()
+
+        # Self-copy no-op and unrecognized keys surface actionable warnings
+        warn_res = await excel.batch_format_workbook(
+            workbook_id=wid,
+            operations=[
+                {
+                    "sheet_name": "Model",
+                    "copy_style_from": {
+                        "source_sheet": "Model",
+                        "source_range": "A2:D2",
+                        "bad_key": "ignored",
+                    },
+                }
+            ],
+        )
+        warns = warn_res.get("warnings") or []
+        assert any("bad_key" in w for w in warns)
+        assert any("same range" in w for w in warns)
+        await excel.save_workbook(wid, str(wb_path))
+    finally:
+        if wid in excel.active_workbooks:
+            await excel.close_workbook(wid)
+
+
+@pytest.mark.asyncio
+async def test_lossless_threaded_comments_notes_preservation_and_crud(tmp_path):
+    """Preserve Excel 365 Threaded Comments + person.xml across tab add/rename/reorder/save, and support full Note/Threaded CRUD + clean reads."""
+    import zipfile
+
+    excel = ExcelController()
+    wb_path = tmp_path / "comments_roundtrip.xlsx"
+    created = await excel.create_workbook(title="CommentsModel", sheet_names=["Assumptions", "CashFlow"])
+    wid = created["workbook_id"]
+    try:
+        await excel.batch_write_ranges(
+            workbook_id=wid,
+            operations=[
+                {"sheet_name": "Assumptions", "start_cell": "A1", "data": [["Driver", "Value"], ["WACC", 0.12], ["Tax", 0.25]]},
+                {"sheet_name": "CashFlow", "start_cell": "A1", "data": [["Metric", "Y1"], ["FCFF", 100]]},
+            ],
+        )
+        # 1. Create a classic Note (default) on B2 and a Modern Threaded Comment on B3
+        fmt_res = await excel.batch_format_workbook(
+            workbook_id=wid,
+            operations=[
+                {
+                    "sheet_name": "Assumptions",
+                    "comments": [
+                        {"cell": "B2", "text": "Source: FDD Item 7", "author": "Reviewer"},
+                        {"cell": "B3", "text": "Verify statutory federal + state rate", "author": "CPA", "type": "threaded"},
+                    ],
+                },
+                {
+                    "sheet_name": "CashFlow",
+                    "comments": {"B2": "Unlevered free cash flow before financing"},
+                },
+            ],
+        )
+        assert fmt_res["status"] == "success"
+        assert fmt_res["sheets"][0]["comments_updated"] == 2
+        assert fmt_res["sheets"][0]["cells_formatted"] == 2
+        assert fmt_res["sheets"][1]["comments_updated"] == 1
+        assert fmt_res["total_cells_formatted"] == 3
+
+        # Resolve without passing author -> must NOT inject a phantom 'Analyst' person
+        resolve_only = await excel.batch_format_workbook(
+            workbook_id=wid,
+            operations=[{"sheet_name": "Assumptions", "comments": [{"cell": "B3", "resolved": True}]}],
+        )
+        assert resolve_only["status"] == "success"
+        persons_now = getattr(excel.active_workbooks[wid]["workbook_object"], "_m365_comment_persons", {})
+        assert all(p.get("displayName") != "Analyst" for p in persons_now.values())
+
+        # Edit root text with explicit new author -> updates author on root record
+        edit_root = await excel.batch_format_workbook(
+            workbook_id=wid,
+            operations=[
+                {
+                    "sheet_name": "Assumptions",
+                    "comments": [{"cell": "B3", "text": "Verify statutory federal + state rate", "author": "TaxLead"}],
+                }
+            ],
+        )
+        assert edit_root["status"] == "success"
+
+        # Reply to and resolve the threaded comment on B3
+        rep_res = await excel.batch_format_workbook(
+            workbook_id=wid,
+            operations=[
+                {
+                    "sheet_name": "Assumptions",
+                    "comments": [
+                        {"cell": "B3", "text": "Confirmed 25% blended rate.", "author": "Analyst", "reply": True, "resolved": True}
+                    ],
+                }
+            ],
+        )
+        assert rep_res["status"] == "success"
+        await excel.save_workbook(wid, str(wb_path))
+    finally:
+        if wid in excel.active_workbooks:
+            await excel.close_workbook(wid)
+
+    # Verify OOXML zip has person.xml, threadedComment1.xml, default-namespace [Content_Types].xml, normalized VML (no ns0:), and proper relationships
+    with zipfile.ZipFile(wb_path, "r") as z:
+        names = set(z.namelist())
+        assert "xl/persons/person.xml" in names
+        assert "xl/threadedComments/threadedComment1.xml" in names
+        ct_xml = z.read("[Content_Types].xml").decode("utf-8")
+        assert "<ns0:Types" not in ct_xml
+        assert '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">' in ct_xml
+        assert "application/vnd.ms-excel.person+xml" in ct_xml
+        assert "application/vnd.ms-excel.threadedcomments+xml" in ct_xml
+        wb_rels = z.read("xl/_rels/workbook.xml.rels").decode("utf-8")
+        assert "relationships/person" in wb_rels
+        for vml_name in [n for n in names if n.endswith(".vml")]:
+            assert b"ns0:" not in z.read(vml_name)
+
+    # 2. Reopen, add a new tab, rename a tab, reorder tabs, and re-save -> threaded comments MUST survive 100% intact!
+    op2 = await excel.open_workbook(str(wb_path))
+    wid2 = op2["workbook_id"]
+    try:
+        await excel.add_worksheet(wid2, "Audit_Log")
+        await excel.rename_worksheet(wid2, "Assumptions", "Drivers")
+        await excel.batch_format_workbook(
+            workbook_id=wid2,
+            operations=[{"sheet_order": ["Audit_Log", "CashFlow", "Drivers"], "active_sheet": "Drivers"}],
+        )
+        wb_path2 = tmp_path / "comments_after_tab_ops.xlsx"
+        await excel.save_workbook(wid2, str(wb_path2))
+
+        # Clean reads via inspect_workbook(sections=['comments']) & read_range(include_comments=True)
+        insp = await excel.inspect_workbook(workbook_id=wid2, sections=["comments"])
+        by_sh = {s["sheet_name"]: s for s in insp["sheets"]}
+        assert by_sh["Drivers"]["comment_count"] == 2
+        assert by_sh["Drivers"]["comments"]["B2"]["type"] == "note"
+        assert by_sh["Drivers"]["comments"]["B2"]["text"] == "Source: FDD Item 7"
+        assert by_sh["Drivers"]["comments"]["B3"]["type"] == "threaded"
+        assert by_sh["Drivers"]["comments"]["B3"]["author"] == "TaxLead"
+        assert by_sh["Drivers"]["comments"]["B3"]["text"] == "Verify statutory federal + state rate"
+        assert by_sh["Drivers"]["comments"]["B3"]["resolved"] is True
+        assert len(by_sh["Drivers"]["comments"]["B3"]["replies"]) == 1
+        assert by_sh["Drivers"]["comments"]["B3"]["replies"][0]["text"] == "Confirmed 25% blended rate."
+        assert by_sh["CashFlow"]["comments"]["B2"]["text"] == "Unlevered free cash flow before financing"
+
+        rr = await excel.read_range(wid2, sheet_name="Drivers", cell_range="A1:B3", include_comments=True)
+        assert "B2" in rr["comments"] and "B3" in rr["comments"]
+
+        # Delete the threaded comment on B3 and confirm no orphaned tc={GUID} fallback remains
+        del_res = await excel.batch_format_workbook(
+            workbook_id=wid2,
+            operations=[{"sheet_name": "Drivers", "comments": [{"cell": "B3", "delete": True}]}],
+        )
+        assert del_res["sheets"][0]["comments_deleted"] == 1
+        assert del_res["sheets"][0]["cells_formatted"] == 1
+        wb_path3 = tmp_path / "comments_after_delete.xlsx"
+        await excel.save_workbook(wid2, str(wb_path3))
+
+        # Inject a stray orphaned tc={GUID} fallback comment when threaded map is empty -> save must strip it
+        from openpyxl.comments import Comment as _OpxComment
+
+        wb2_obj = excel.active_workbooks[wid2]["workbook_object"]
+        wb2_obj["Drivers"]["A1"].comment = _OpxComment("stale fallback", "tc={11111111-1111-1111-1111-111111111111}")
+        wb_path4 = tmp_path / "comments_orphan_scrubbed.xlsx"
+        await excel.save_workbook(wid2, str(wb_path4))
+    finally:
+        if wid2 in excel.active_workbooks:
+            await excel.close_workbook(wid2)
+
+    # Confirm wb_path2 preserved threadedComment1.xml on renamed/reordered sheet 3, and wb_path3/wb_path4 cleanly dropped orphaned tc={GUID}
+    with zipfile.ZipFile(wb_path2, "r") as z2:
+        assert "xl/persons/person.xml" in z2.namelist()
+        assert "xl/threadedComments/threadedComment1.xml" in z2.namelist()
+        assert "<ns0:Types" not in z2.read("[Content_Types].xml").decode("utf-8")
+        s3_rels = z2.read("xl/worksheets/_rels/sheet3.xml.rels").decode("utf-8")
+        assert "relationships/threadedComment" in s3_rels
+
+    for cleaned_zip in (wb_path3, wb_path4):
+        with zipfile.ZipFile(cleaned_zip, "r") as zc:
+            assert not any("threadedComment" in n for n in zc.namelist())
+            for cn in [n for n in zc.namelist() if "comment" in n.lower() and n.endswith(".xml")]:
+                assert b"tc={" not in zc.read(cn)
+
+
+
+
 
 
 

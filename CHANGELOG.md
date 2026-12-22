@@ -9,6 +9,26 @@ This project follows [Semantic Versioning (`MAJOR.MINOR.PATCH`)](https://semver.
 
 ---
 
+## [v3.4.1] - 2026-12-22
+
+### Fixed & Hardened
+- **Live Office Focus-Collision Guard & Window Isolation (`base.py`, `excel_core.py`, `word_bridge.py`, `io_lifecycle.py`, `m365_mac_mcp_server.py`):**
+  - Added `FocusCollisionError` with `awaiting_user_action: true` and `HARD STOP` guidance in `_error_response()` when `M365_MCP_BACKGROUND_MODE=no_focus|strict` detects Microsoft Excel or Microsoft Word is currently frontmost on a different document (`open_excel_file`, `create_excel_workbook`, `open_word_file`, `create_word_document`).
+  - Reordered `open_excel_file` (LaunchServices and AppleScript paths) to hide/collapse the newly opened window and restore `prevFront` before running `calculate`, tightened initial LaunchServices polling to `0.02s`, and preserved `saved = true` across read-only `calculate` calls on clean workbooks containing volatile formulas.
+  - Preserved `prevFrontWb` isolation and window restoration in `add_live_excel_worksheet`, `activate_live_excel_worksheet`, `reorder_live_excel_worksheets`, and `restore_excel_workbook_view_state`.
+  - Degraded `save_workbook` auto-reopen gracefully on `FocusCollisionError` so completed disk saves succeed with a clear `live_sync_warning`.
+- **Lossless Excel 365 Threaded Comments & Notes Preservation + Zero-New-Tool CRUD (`comments_ooxml.py`, `io_lifecycle.py`, `formatter.py`, `reader.py`, `snapshot_cache.py`, `analyzer.py`, `register.py`):**
+  - Preserves `xl/persons/person.xml`, per-sheet `xl/threadedComments/threadedComment*.xml`, sheet/workbook relationships, default-namespace `[Content_Types].xml`, paired `tc={GUID}` fallback comments, and normalized `v:/o:/x:` VML drawings across tab additions, renames, deletions, reorders, and saves, while unconditionally scrubbing orphaned `tc={GUID}` pointers.
+  - Added `"comments"` / `"notes"` CRUD inside `batch_format_workbook` (add, update, reply, resolve, delete; defaulting new annotations to classic Excel Notes with optional `type="threaded"`), plus clean comment discovery and reading via `comment_count` (`inspect_workbook`, `excel_frontier_map`), `inspect_workbook(sections=["comments"])`, `read_range(include_comments=True)`, and `excel_frontier_read_sheets(include_comments=True)` with `0` new MCP tools (`26` standard / `33` frontier preserved).
+- **Native 2D Live Excel Range Writes, Auto-Chunking & Timeout UI Recovery (`excel_io.py`, `base.py`, `m365_mac_mcp_server.py`):**
+  - Upgraded `excel_live_batch_write_cells` and `excel_live_write_range` to native 2D AppleScript range matrix writes with worksheet-reference caching, automatic high-IPC batch chunking with atomic Formula Guard pre-checks, non-black-screen live updates (`screen updating` self-heal), and automatic post-timeout/cancel UI and calculation state recovery.
+- **Formatting Ergonomics (`formatter.py`):**
+  - Extended `copy_style_from` with `target_range` multi-row/column tiling, same-sheet defaults, and self-copy/unknown-key warnings; hardened `row_heights` and `column_widths` against quoted string keys.
+- **Unified `v3.4.1` Release & Expanded Automated Tests:**
+  - Synced `src/__init__.py`, Antigravity plugins and Settings Apps, `init_workspace.py`, System Prompt headers, `README.md`, `skills/README.md`, `antigravity/README.md`, and `docs/*.md` to `v3.4.1`, and expanded test coverage to **109 passing tests** across all 5 suites with `0` MCP static audit findings.
+
+---
+
 ## [v3.4.0] - 2026-12-21
 
 ### Added

@@ -481,7 +481,7 @@ async def test_excel_live_batch_write_and_read(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_excel_live_batch_write_cells_range_formula_translation_and_bounds(monkeypatch):
-    """excel_live_batch_write_cells translates relative formulas across rectangular ranges, collapses range readback, and enforces range size bounds."""
+    """excel_live_batch_write_cells translates relative formulas into native 2D range matrices, returns endpoint readback, and enforces range size bounds."""
     captured = []
 
     async def fake_list_sheets(workbook_name=None):
@@ -494,7 +494,10 @@ async def test_excel_live_batch_write_cells_range_formula_translation_and_bounds
         out_rows = []
         for idx, r in enumerate(in_rows, start=1):
             parts = r.split(us)
-            out_rows.append(us.join([parts[0], parts[1], str(idx * 100)]))
+            if len(parts) >= 3 and parts[2].startswith("R"):
+                out_rows.append(us.join([parts[0], parts[1], "100", "400"]))
+            else:
+                out_rows.append(us.join([parts[0], parts[1], "500"]))
         return f"Model.xlsx{gs}{rs.join(out_rows)}{gs}4"
 
     monkeypatch.setattr(server.applescript, "list_live_excel_worksheets", fake_list_sheets)
@@ -512,10 +515,9 @@ async def test_excel_live_batch_write_cells_range_formula_translation_and_bounds
     assert res["cells_written"] == 5
     assert res["formulas_updated"] == 4
     payload = captured[0]["args"][1]
-    assert "E42\x1fF\x1f=E40+$E$29+'Cash Flow'!E5" in payload
-    assert "F42\x1fF\x1f=F40+$E$29+'Cash Flow'!F5" in payload
-    assert "G42\x1fF\x1f=G40+$E$29+'Cash Flow'!G5" in payload
-    assert "H42\x1fF\x1f=H40+$E$29+'Cash Flow'!H5" in payload
+    assert "E42:H42\x1fRF\x1f=E40+$E$29+'Cash Flow'!E5\x1a=F40+$E$29+'Cash Flow'!F5\x1a=G40+$E$29+'Cash Flow'!G5\x1a=H40+$E$29+'Cash Flow'!H5" in payload
+    assert "shCacheKeys" in captured[0]["script"]
+    assert "set formula of targetCell to mat2d" in captured[0]["script"]
     assert res["results"][0] == {
         "sheet_name": "Investment CF",
         "range": "E42:H42",
@@ -4257,19 +4259,22 @@ async def test_imp008_background_mode_focus_protection(tmp_path, monkeypatch):
     await bridge.save_word_document(document_name="dummy.docx", file_path=str(tmp_path / "out.pdf"), file_format="pdf")
     assert "set frontmost of process prevFrontApp to true" in recorded[-1][0]
 
-    # 5C. Verify live Excel cell/range/batch writes wrap atomically in screen updating = false + enable events = false
+    # 5C. Verify live Excel cell/range/batch writes keep screen updating=true (no Dark Mode black screen), auto-heal false->true, and suppress events
     recorded.clear()
     await bridge.write_live_excel_cell("B2", 123, sheet_name="Summary", workbook_name="dummy.xlsx")
-    assert "set screen updating to false" in recorded[-1][0]
+    assert "set screen updating to false" not in recorded[-1][0]
+    assert "if screen updating is false then" in recorded[-1][0]
     assert "set enable events to false" in recorded[-1][0]
     assert "set enable events to prevEvents" in recorded[-1][0]
 
     await bridge.write_live_excel_range("A1", [[1, 2]], sheet_name="Summary", workbook_name="dummy.xlsx")
-    assert "set screen updating to false" in recorded[-1][0]
+    assert "set screen updating to false" not in recorded[-1][0]
+    assert "if screen updating is false then" in recorded[-1][0]
     assert "set enable events to false" in recorded[-1][0]
 
     await bridge.batch_write_live_excel_cells({"B2": 456}, sheet_name="Summary", workbook_name="dummy.xlsx")
-    assert "set screen updating to false" in recorded[-1][0]
+    assert "set screen updating to false" not in recorded[-1][0]
+    assert "if screen updating is false then" in recorded[-1][0]
     assert "set enable events to false" in recorded[-1][0]
 
     # 6. Legacy `off` mode honors activate=True again
@@ -5624,6 +5629,441 @@ async def test_excel_live_recalc_and_save_auto_close_live_and_display_whitespace
         assert info["bad_schemas"] == [], f"Schema violation in {env_over}: {info['bad_schemas']}"
         if expected_count is not None:
             assert info["count"] == expected_count, f"{env_over} -> {info}"
+
+
+@pytest.mark.asyncio
+async def test_live_excel_native_2d_range_chunking_and_timeout_recovery(monkeypatch):
+    """Verify native 2D range encoding, high-IPC auto-chunking with atomic guard, write_live_excel_range 2D matrix, and post-timeout/cancel UI state recovery."""
+    from integrations.applescript.base import AppleScriptTimeoutError
+
+    us, rs, gs = "\x1f", "\x1e", "\x1d"
+    calls = []
+
+    # 1. Native 2D formula grid (C9:E10 = 6 cells) + uniform scalar range (F1:H2 = 6 cells) in 1 call
+    async def fake_single_call(script: str, args=None, timeout=None) -> str:
+        calls.append({"script": script, "args": list(args or []), "timeout": timeout})
+        in_rows = [r for r in args[1].split(rs) if r]
+        out_rows = []
+        for r in in_rows:
+            p = r.split(us)
+            if p[2].startswith("R"):
+                out_rows.append(us.join([p[0], p[1], "10", "60"]))
+            else:
+                out_rows.append(us.join([p[0], p[1], "OK"]))
+        return f"Model.xlsx{gs}{rs.join(out_rows)}{gs}0"
+
+    monkeypatch.setattr(server.applescript, "execute_applescript", fake_single_call)
+    res_2d = await server.excel_live_batch_write_cells(
+        cells=[
+            {"range": "C9:E10", "value": "=C8+1", "sheet_name": "Sensitivity", "number_format": "$#,##0"},
+            {"range": "F1:H2", "value": 42, "sheet_name": "Sensitivity", "bold": True},
+        ],
+        recalculate=True,
+    )
+    _assert_strict_json(res_2d)
+    assert res_2d["status"] == "success"
+    assert res_2d["cells_written"] == 12
+    assert len(calls) == 1
+    p_rows = calls[0]["args"][1].split(rs)
+    assert len(p_rows) == 2
+    assert "C9:E10\x1fRF\x1f=C8+1\x1a=D8+1\x1a=E8+1\x1b=C9+1\x1a=D9+1\x1a=E9+1" in p_rows[0]
+    assert "F1:H2\x1fRD\x1f42" in p_rows[1]
+
+    # 2. High-IPC auto-chunking (>220 est. IPCs): atomic Formula Guard blocks BEFORE any write or begin_batch
+    guard_calls = []
+    heavy_specs = [
+        {"cell": f"A{i}", "value": i, "sheet_name": "Inputs", "bold": True, "font_size": 10, "font_name": "Calibri", "bg_color": "#FFFFFF"}
+        for i in range(1, 35)
+    ]  # 34 ops * 9 est. IPCs = 306 > 220
+
+    async def fake_guard_block(script: str, args=None, timeout=None) -> str:
+        guard_calls.append(list(args or []))
+        if len(args or []) >= 5 and args[4] == "guard_only":
+            if len(guard_calls) == 2:
+                return f"BLOCKED{gs}Inputs{us}A25{us}=SUM(B1:B5){us}25"
+            return f"GUARD_OK{gs}0"
+        raise AssertionError("Write or begin_batch must not run after guard block")
+
+    monkeypatch.setattr(server.applescript, "execute_applescript", fake_guard_block)
+    monkeypatch.setenv("M365_MCP_FORMULA_GUARD", "literals_only")
+    blocked = await server.excel_live_batch_write_cells(cells=heavy_specs, recalculate=True)
+    assert blocked["status"] == "confirmation_required"
+    assert blocked["blocked_cells"][0]["cell"] == "A25"
+    assert all(len(a) >= 5 and a[4] == "guard_only" for a in guard_calls)
+
+    # 3. High-IPC auto-chunking success: begin_batch -> chunks -> end_batch (single recalc + formula refresh)
+    chunk_log = []
+    heavy_mixed = [
+        {
+            "cell": f"B{i}",
+            "value": (f"=A{i}*2" if i == 1 else i),
+            "sheet_name": "Inputs",
+            "bold": True,
+            "font_size": 10,
+            "font_name": "Calibri",
+            "bg_color": "#FFFFFF",
+        }
+        for i in range(1, 35)
+    ]
+
+    async def fake_chunk_ok(script: str, args=None, timeout=None) -> str:
+        a = list(args or [])
+        if "set calcName to \"automatic\"" in script:
+            chunk_log.append("begin_batch")
+            return f"BigModel.xlsx{us}automatic"
+        if "set refreshPayload to item 4 of argv" in script:
+            chunk_log.append(("end_batch", a[2], a[3]))
+            return f"0{us}999.0"
+        if len(a) >= 5 and a[4] == "write_chunk":
+            chunk_log.append(("write_chunk", len(a[1].split(rs))))
+            out_r = [us.join([r.split(us)[0], r.split(us)[1], "1"]) for r in a[1].split(rs) if r]
+            return f"BigModel.xlsx{gs}{rs.join(out_r)}{gs}0"
+        return f"GUARD_OK{gs}0"
+
+    monkeypatch.setattr(server.applescript, "execute_applescript", fake_chunk_ok)
+    chunk_res = await server.excel_live_batch_write_cells(
+        cells=heavy_mixed, recalculate=True, allow_formula_overwrite=True
+    )
+    _assert_strict_json(chunk_res)
+    assert chunk_res["status"] == "success"
+    assert chunk_res["cells_written"] == 34
+    assert chunk_res["chunks_executed"] >= 2
+    assert chunk_res["results"][0]["evaluated_value"] == "999.0"  # refreshed post-calculate
+    assert chunk_log[0] == "begin_batch"
+    assert chunk_log[-1][0] == "end_batch" and chunk_log[-1][1] == "true"
+
+    # 4. Mid-chunk timeout triggers bounded Excel UI state restore + structured diagnostic payload
+    restore_hits = []
+    write_seen = 0
+
+    async def fake_chunk_timeout(script: str, args=None, timeout=None) -> str:
+        nonlocal write_seen
+        a = list(args or [])
+        if "set calcName to \"automatic\"" in script:
+            return f"BigModel.xlsx{us}automatic"
+        if "return \"RESTORED\"" in script:
+            restore_hits.append(a)
+            return "RESTORED"
+        if len(a) >= 5 and a[4] == "write_chunk":
+            write_seen += 1
+            if write_seen == 2:
+                raise AppleScriptTimeoutError("AppleScript timed out after 45.0s.")
+            out_r = [us.join([r.split(us)[0], r.split(us)[1], "1"]) for r in a[1].split(rs) if r]
+            return f"BigModel.xlsx{gs}{rs.join(out_r)}{gs}0"
+        return f"GUARD_OK{gs}0"
+
+    monkeypatch.setattr(server.applescript, "execute_applescript", fake_chunk_timeout)
+    t_err = await server.excel_live_batch_write_cells(
+        cells=heavy_mixed, recalculate=True, allow_formula_overwrite=True
+    )
+    _assert_strict_json(t_err)
+    assert t_err["status"] == "error"
+    assert t_err["awaiting_user_action"] is True
+    assert t_err["partial_write_possible"] is True
+    assert t_err["excel_ui_restored"] is True
+    assert t_err["batch_progress"]["chunks_completed"] == 1
+    assert t_err["batch_progress"]["cells_written_before_timeout"] > 0
+    assert "excel_live_batch_read_ranges" in t_err["hint"]
+    assert len(restore_hits) >= 1
+
+    # 5. CancelledError restores Excel UI state and re-raises cleanly
+    cancel_restore = []
+
+    async def fake_cancel(script: str, args=None, timeout=None) -> str:
+        if "return \"RESTORED\"" in script:
+            cancel_restore.append(True)
+            return "RESTORED"
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(server.applescript, "execute_applescript", fake_cancel)
+    with pytest.raises(asyncio.CancelledError):
+        await server.applescript.batch_write_live_excel_cells({"A1": 1}, sheet_name="S1")
+    assert cancel_restore == [True]
+
+    # 6. write_live_excel_range uses native 2D matrix write + 1-IPC number_format + timeout UI restore
+    range_calls = []
+
+    async def fake_range_write(script: str, args=None, timeout=None) -> str:
+        range_calls.append({"script": script, "args": list(args or [])})
+        if "return \"RESTORED\"" in script:
+            return "RESTORED"
+        return f"Model.xlsx{us}Summary{us}0"
+
+    monkeypatch.setattr(server.applescript, "execute_applescript", fake_range_write)
+    wr_res = await server.excel_live_write_range(
+        start_cell="B2",
+        data=[[10, 20, "=B2+C2"], [30, 40, "=B3+C3"]],
+        sheet_name="Summary",
+        number_format="$#,##0",
+    )
+    assert wr_res["status"] == "success"
+    assert wr_res["rows_written"] == 2
+    assert wr_res["columns_written"] == 3
+    assert range_calls[0]["args"][2] == "B2:D3"
+    assert range_calls[0]["args"][9] == "true"  # useFormulaWrite
+    assert "set formula of targetRange to mat2d" in range_calls[0]["script"]
+    assert "set number format of targetRange to numFmt" in range_calls[0]["script"]
+    assert "set screen updating to false" not in range_calls[0]["script"]
+    assert "if screen updating is false then" in range_calls[0]["script"]
+
+    # 7. excel_core.py screen-updating ops restore Excel UI on timeout (without marking partial_write_possible) and gate reorder screen-freeze on bgMode
+    core_restores = []
+
+    async def fake_core_timeout(script: str, args=None, timeout=None) -> str:
+        if "return \"RESTORED\"" in script:
+            core_restores.append({"args": list(args or []), "timeout": timeout})
+            return "RESTORED"
+        raise AppleScriptTimeoutError("AppleScript timed out after 15.0s.")
+
+    monkeypatch.setattr(server.applescript, "execute_applescript", fake_core_timeout)
+    with pytest.raises(AppleScriptTimeoutError) as exc_info:
+        await server.applescript.add_live_excel_worksheet("NewTab", workbook_name="Model.xlsx")
+    assert exc_info.value.partial_write_possible is False
+    assert exc_info.value.ui_state_restored is True
+    assert len(core_restores) == 1
+    assert core_restores[0]["args"][0] == "false"  # restore_calculation=False for excel_core ops
+    assert core_restores[0]["timeout"] == 2.0
+
+    # reorder_live_excel_worksheets gates screen updating=false on bgMode != "off"
+    reorder_scripts = []
+
+    async def fake_list_for_reorder(workbook_name=None):
+        return {"status": "success", "workbook_name": "Model.xlsx", "worksheets": ["A", "B"]}
+
+    async def fake_reorder_exec(script: str, args=None, timeout=None) -> str:
+        reorder_scripts.append(script)
+        return f"Model.xlsx{rs}A{rs}1{rs}B{us}A"
+
+    monkeypatch.setattr(server.applescript, "list_live_excel_worksheets", fake_list_for_reorder)
+    monkeypatch.setattr(server.applescript, "execute_applescript", fake_reorder_exec)
+    await server.applescript.reorder_live_excel_worksheets(["B", "A"], workbook_name="Model.xlsx")
+    assert 'if bgMode is not "off" then' in reorder_scripts[-1]
+    assert "set screen updating to false" in reorder_scripts[-1]
+
+
+@pytest.mark.asyncio
+async def test_volatile_saved_state_preservation_and_atomic_close_hint(monkeypatch, tmp_path):
+    """Read-only live Excel calculate calls preserve saved=true on clean volatile workbooks, in-place excel_live_save preserves/returns saved, and unsaved-edits hint documents post-approval atomic close."""
+    us, rs, gs, fs = "\x1f", "\x1e", "\x1d", "\x1c"
+    captured = []
+
+    async def fake_exec(script: str, args=None, timeout=None) -> str:
+        captured.append({"script": script, "args": list(args or [])})
+        if "matrix_to_text" in script:
+            return f"Vol.xlsx{fs}Assumptions{us}A3:A3{gs}Assumptions{gs}{gs}Assumptions"
+        if "set wbSavedOut" in script:
+            return f"Vol.xlsx{us}true"
+        if "wbFull" in script and "path of wb" in script:
+            return f"Vol.xlsx{us}{tmp_path}{us}{tmp_path / 'Vol.xlsx'}"
+        if "open workbook workbook file name" in script:
+            return f"Vol.xlsx{us}Assumptions"
+        return "Assumptions"
+
+    monkeypatch.setattr(server.applescript, "execute_applescript", fake_exec)
+
+    # 1. batch_read_live_excel_ranges snapshots cleanWbs before calculate and restores saved=true
+    br = await server.applescript.batch_read_live_excel_ranges(
+        ranges=[{"sheet_name": "Assumptions", "range_ref": "A3:A3"}],
+        workbook_name="Vol.xlsx",
+    )
+    assert br["status"] == "success"
+    assert "set cleanWbs to {}" in captured[-1]["script"]
+    assert "set saved of wObj to true" in captured[-1]["script"]
+
+    # 2. open_excel_file (both already-open reuse and AppleScript open) preserves cleanWbs across calculate
+    f_path = tmp_path / "Vol.xlsx"
+    f_path.write_bytes(b"PK")
+
+    async def fake_find_already_open(_p):
+        return {"name": "Vol.xlsx", "full_name": str(f_path), "saved": True, "active_sheet": "Assumptions"}
+
+    monkeypatch.setattr(server.applescript, "find_open_excel_workbook_by_path", fake_find_already_open)
+    await server.applescript.open_excel_file(str(f_path))
+    assert "set cleanWbs to {}" in captured[-1]["script"]
+    assert "set saved of wObj to true" in captured[-1]["script"]
+
+    async def fake_find_none(_p):
+        return None
+
+    monkeypatch.setattr(server.applescript, "find_open_excel_workbook_by_path", fake_find_none)
+    monkeypatch.setenv("M365_MCP_BACKGROUND_MODE", "off")
+    await server.applescript.open_excel_file(str(f_path), read_only=True)
+    assert "set cleanWbs to {}" in captured[-1]["script"]
+    assert "set saved of wObj to true" in captured[-1]["script"]
+
+    # 3. In-place save_excel_workbook preserves saved=true and returns saved boolean
+    sv = await server.applescript.save_excel_workbook(workbook_name="Vol.xlsx")
+    assert sv["status"] == "success"
+    assert sv["saved"] is True
+    assert "set saved of wb to true" in captured[-1]["script"]
+
+    # 4. _error_response for unsaved manual changes keeps AFK HARD STOP + notes post-approval atomic excel_live_close(save_changes='yes')
+    err_payload = server._error_response(
+        "open_workbook",
+        RuntimeError("File 'Vol.xlsx' is currently open in Microsoft Excel with unsaved manual changes."),
+    )
+    assert err_payload["awaiting_user_action"] is True
+    assert "HARD STOP" in err_payload["hint"]
+    assert "excel_live_close(save_changes='yes')" in err_payload["hint"]
+
+
+@pytest.mark.asyncio
+async def test_focus_collision_guard_and_window_isolation_excel_and_word(monkeypatch, tmp_path):
+    """Verify FocusCollisionError guard across Excel and Word (no_focus & strict), hide-before-calculate order, reorder/view-restore prevFront isolation, and save_workbook graceful auto-reopen degradation."""
+    from integrations.applescript.base import FocusCollisionError
+
+    us = "\x1f"
+    xl_file = tmp_path / "AgentModel.xlsx"
+    xl_file.write_bytes(b"PK")
+    wd_file = tmp_path / "AgentMemo.docx"
+    wd_file.write_bytes(b"PK")
+
+    # 1. Excel open & create raise FocusCollisionError when Excel is frontmost on a DIFFERENT workbook (both no_focus and strict)
+    async def fake_find_none(_p):
+        return None
+
+    async def fake_exec_xl_front(script: str, args=None, timeout=None) -> str:
+        if "first application process whose frontmost is true" in script:
+            return f"Microsoft Excel{us}UserBudget.xlsx"
+        raise AssertionError("Should not open/create Excel window when FocusCollisionError triggers")
+
+    monkeypatch.setattr(server.applescript, "find_open_excel_workbook_by_path", fake_find_none)
+    monkeypatch.setattr(server.applescript, "execute_applescript", fake_exec_xl_front)
+    for mode in ("no_focus", "strict"):
+        monkeypatch.setenv("M365_MCP_BACKGROUND_MODE", mode)
+        with pytest.raises(FocusCollisionError) as ex_open:
+            await server.applescript.open_excel_file(str(xl_file))
+        assert ex_open.value.app_name == "Microsoft Excel"
+        assert ex_open.value.active_document == "UserBudget.xlsx"
+        assert ex_open.value.target_document == "AgentModel.xlsx"
+
+        with pytest.raises(FocusCollisionError) as ex_new:
+            await server.applescript.create_excel_workbook()
+        assert ex_new.value.active_document == "UserBudget.xlsx"
+
+    # _error_response emits awaiting_user_action=True + HARD STOP for FocusCollisionError
+    err_fc = server._error_response("excel_live_open", ex_open.value)
+    assert err_fc["awaiting_user_action"] is True
+    assert err_fc["active_document"] == "UserBudget.xlsx"
+    assert err_fc["target_document"] == "AgentModel.xlsx"
+    assert "HARD STOP" in err_fc["hint"]
+
+    # 2. When another app (Antigravity) is frontmost, open_excel_file proceeds AND places hide/collapse + prevFront restore BEFORE calculate
+    xl_scripts = []
+
+    async def fake_exec_other_app(script: str, args=None, timeout=None) -> str:
+        xl_scripts.append(script)
+        if "first application process whose frontmost is true" in script and "prevWb" in script:
+            return f"Antigravity{us}UserBudget.xlsx"
+        return f"AgentModel.xlsx{us}Sheet1"
+
+    monkeypatch.setattr(server.applescript, "execute_applescript", fake_exec_other_app)
+    monkeypatch.setenv("M365_MCP_BACKGROUND_MODE", "no_focus")
+    open_ok = await server.applescript.open_excel_file(str(xl_file), read_only=True)
+    assert open_ok["status"] == "success"
+    open_script = xl_scripts[-1]
+    assert open_script.index("set collapsed of (window 1 of wb) to true") < open_script.index("calculate")
+    assert open_script.index("activate object (window 1 of workbook prevFront)") < open_script.index("calculate")
+
+    # 3. add_live_excel_worksheet, activate_live_excel_worksheet, reorder_live_excel_worksheets & restore_excel_workbook_view_state preserve prevFrontWb isolation
+    rs = "\x1e"
+
+    async def fake_list_ws(workbook_name=None):
+        return {"status": "success", "workbook_name": "AgentModel.xlsx", "worksheets": ["S1", "S2"]}
+
+    async def fake_capture_scripts(script: str, args=None, timeout=None) -> str:
+        xl_scripts.append(script)
+        if "movedCount" in script:
+            return f"AgentModel.xlsx{rs}S1{rs}1{rs}S2{us}S1"
+        if "make new worksheet" in script:
+            return f"AgentModel.xlsx{us}NewTab"
+        if "activate object worksheet shTarget" in script:
+            return f"AgentModel.xlsx{us}S2"
+        return "true"
+
+    monkeypatch.setattr(server.applescript, "list_live_excel_worksheets", fake_list_ws)
+    monkeypatch.setattr(server.applescript, "execute_applescript", fake_capture_scripts)
+
+    await server.applescript.add_live_excel_worksheet("NewTab", workbook_name="AgentModel.xlsx")
+    add_sc = xl_scripts[-1]
+    assert add_sc.index('set prevFrontWb to ""') < add_sc.index("prevFrontWb is not wbNameOut")
+    assert "activate object (window 1 of workbook prevFrontWb)" in add_sc
+
+    await server.applescript.activate_live_excel_worksheet("S2", workbook_name="AgentModel.xlsx")
+    act_sc = xl_scripts[-1]
+    assert act_sc.count('set prevFrontWb to ""') == 1
+    assert 'prevFrontWb is not "" and prevFrontWb is not wbNameOut' in act_sc
+    assert "activate object workbook prevFrontWb" in act_sc
+
+    await server.applescript.reorder_live_excel_worksheets(["S2", "S1"], active_sheet="S2", workbook_name="AgentModel.xlsx")
+    assert "prevFrontWb" in xl_scripts[-1]
+    assert "activate object (window 1 of workbook prevFrontWb)" in xl_scripts[-1]
+
+    await server.applescript.restore_excel_workbook_view_state("AgentModel.xlsx", {"active_sheet": "S1", "zoom": 100})
+    assert "prevFrontWb is not wbTarget" in xl_scripts[-1]
+    assert "activate object (window 1 of workbook prevFrontWb)" in xl_scripts[-1]
+
+    # 4. Word parity: open_word_file & create_word_document raise FocusCollisionError when Word is frontmost on a different doc
+    async def fake_word_not_running(_app):
+        return False
+
+    async def fake_exec_wd_front(script: str, args=None, timeout=None) -> str:
+        if "prevDocArg" in script:
+            return f"Microsoft Word{us}UserReport.docx"
+        raise AssertionError("Should not open/create Word window when FocusCollisionError triggers")
+
+    monkeypatch.setattr(server.applescript, "is_app_running", fake_word_not_running)
+    monkeypatch.setattr(server.applescript, "execute_applescript", fake_exec_wd_front)
+    monkeypatch.setenv("M365_MCP_BACKGROUND_MODE", "no_focus")
+    with pytest.raises(FocusCollisionError) as wd_open:
+        await server.applescript.open_word_file(str(wd_file))
+    assert wd_open.value.app_name == "Microsoft Word"
+    assert wd_open.value.active_document == "UserReport.docx"
+
+    with pytest.raises(FocusCollisionError) as wd_new:
+        await server.applescript.create_word_document(title="Draft")
+    assert wd_new.value.active_document == "UserReport.docx"
+
+    # 5. save_workbook degrades gracefully when auto-reopen hits FocusCollisionError (disk save succeeds + live_sync_warning)
+    excel_ctrl = server.ExcelController(applescript=server.applescript)
+    cr = await excel_ctrl.create_workbook(title="SaveFocusTest", sheet_names=["S1"])
+    wid = cr["workbook_id"]
+    save_p = tmp_path / "SaveFocusTest.xlsx"
+    await excel_ctrl.save_workbook(wid, str(save_p))
+    try:
+        async def fake_find_saved(_p):
+            return {"name": "SaveFocusTest.xlsx", "full_name": str(save_p), "saved": True, "active_sheet": "S1"}
+
+        async def fake_capture_view(_n):
+            return {"active_sheet": "S1"}
+
+        async def fake_close_ok(**_kw):
+            return {"status": "success"}
+
+        async def fake_open_collision(*_a, **_kw):
+            raise FocusCollisionError(
+                "Excel busy",
+                app_name="Microsoft Excel",
+                active_document="UserBudget.xlsx",
+                target_document="SaveFocusTest.xlsx",
+            )
+
+        monkeypatch.setattr(server.applescript, "find_open_excel_workbook_by_path", fake_find_saved)
+        monkeypatch.setattr(server.applescript, "capture_excel_workbook_view_state", fake_capture_view)
+        monkeypatch.setattr(server.applescript, "close_excel_workbook", fake_close_ok)
+        monkeypatch.setattr(server.applescript, "open_excel_file", fake_open_collision)
+        monkeypatch.setenv("M365_MCP_LIVE_SYNC", "auto")
+
+        sv_res = await excel_ctrl.save_workbook(wid, str(save_p))
+        assert sv_res["status"] == "success"
+        assert sv_res.get("reloaded_in_excel") is not True
+        assert "UserBudget.xlsx" in (sv_res.get("live_sync_warning") or "")
+    finally:
+        if wid in excel_ctrl.active_workbooks:
+            await excel_ctrl.close_workbook(wid)
+
+
+
 
 
 

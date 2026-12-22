@@ -7,8 +7,6 @@ import os
 import re
 import time
 import uuid
-import xml.etree.ElementTree as ET
-import zipfile
 from pathlib import Path
 from typing import (
     Any,
@@ -44,14 +42,13 @@ from utils.validators import (
     sanitize_for_json,
 )
 
-logger = setup_logger(__name__)
+from controllers.excel.comments_ooxml import (
+    extract_workbook_comments_from_zip,
+    finalize_saved_comments_and_vml,
+    sync_openpyxl_fallback_comments,
+)
 
-_VML_NS_MAP = {
-    "v": "urn:schemas-microsoft-com:vml",
-    "o": "urn:schemas-microsoft-com:office:office",
-    "x": "urn:schemas-microsoft-com:office:excel",
-}
-_VML_AUTO_PREFIX_RE = re.compile(rb"<\s*ns\d+:|xmlns:ns\d+\s*=")
+logger = setup_logger(__name__)
 
 
 class ExcelIOMixin:
@@ -83,68 +80,14 @@ class ExcelIOMixin:
                 repaired.append(f"externalLink{idx}: {fl_id} -> {target_rid}")
         return repaired
 
-    @staticmethod
-    def _normalize_saved_vml_namespaces(xlsx_path: Any) -> int:
-        """Normalize openpyxl auto-generated ns0/ns1/ns2 prefixes in xl/drawings/*.vml to v/o/x.
-
-        Excel's legacy VML parser expects standard v:, o:, and x: prefixes on comment drawings.
-        Returns the count of VML entries normalized; skips ZIP rewrite if none need changes.
-        """
-        target = Path(xlsx_path)
-        if not target.exists():
-            return 0
-        try:
-            with zipfile.ZipFile(target, "r") as zin:
-                vml_names = [n for n in zin.namelist() if n.lower().endswith(".vml")]
-                if not vml_names:
-                    return 0
-                needs_fix: Dict[str, bytes] = {}
-                for prefix, uri in _VML_NS_MAP.items():
-                    ET.register_namespace(prefix, uri)
-                for name in vml_names:
-                    raw = zin.read(name)
-                    if not _VML_AUTO_PREFIX_RE.search(raw):
-                        continue
-                    try:
-                        root = ET.fromstring(raw)
-                    except ET.ParseError as exc:
-                        logger.debug(f"Skipping non-XML VML part '{name}': {exc}")
-                        continue
-                    normalized = ET.tostring(root, encoding="utf-8")
-                    if normalized != raw:
-                        needs_fix[name] = normalized
-                if not needs_fix:
-                    return 0
-                tmp_zip = target.parent / f".{target.stem}.vmlfix.{uuid.uuid4().hex[:8]}{target.suffix}"
-                try:
-                    with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED) as zout:
-                        for info in zin.infolist():
-                            data = needs_fix.get(info.filename)
-                            if data is None:
-                                data = zin.read(info.filename)
-                            out_info = zipfile.ZipInfo(
-                                filename=info.filename, date_time=info.date_time
-                            )
-                            out_info.compress_type = info.compress_type
-                            out_info.external_attr = info.external_attr
-                            zout.writestr(out_info, data)
-                    os.replace(str(tmp_zip), str(target))
-                except Exception:
-                    try:
-                        if tmp_zip.exists():
-                            tmp_zip.unlink()
-                    except OSError:
-                        pass
-                    raise
-                return len(needs_fix)
-        except zipfile.BadZipFile:
-            return 0
-
     def _save_workbook_ooxml(self, wb: Any, target_path: Any) -> None:
-        """Run pre-save OOXML integrity guards, re-hydrate image streams, serialize with openpyxl, and normalize VML prefixes."""
+        """Run pre-save OOXML integrity guards, re-hydrate image streams, serialize with openpyxl, and finalize VML + threaded comments."""
         wb.template = False
         self._ensure_valid_excel_table_headers(wb)
         self._ensure_valid_external_links(wb)
+        persons = getattr(wb, "_m365_comment_persons", None)
+        threaded = getattr(wb, "_m365_threaded_comments", None)
+        sync_openpyxl_fallback_comments(wb, threaded, persons)
         # openpyxl's Image._data() closes BytesIO refs during save; cache raw bytes and re-hydrate
         # fresh BytesIO streams so saving or PDF-staging the same open handle multiple times never crashes.
         for _ws in wb.worksheets:
@@ -155,7 +98,7 @@ class ExcelIOMixin:
                     _img._m365_raw_bytes = raw_b
                 _img.ref = io.BytesIO(raw_b)
         wb.save(str(target_path))
-        self._normalize_saved_vml_namespaces(target_path)
+        finalize_saved_comments_and_vml(target_path, wb, persons=persons, threaded_by_sheet=threaded)
 
     async def create_workbook(
         self,
@@ -186,6 +129,11 @@ class ExcelIOMixin:
             keep_vba = tpl.suffix.lower() == ".xlsm"
             wb = await asyncio.to_thread(load_workbook, str(tpl), keep_vba=keep_vba)
             wb.template = False
+            tpl_persons, tpl_threaded, _ = await asyncio.to_thread(
+                extract_workbook_comments_from_zip, tpl
+            )
+            setattr(wb, "_m365_comment_persons", tpl_persons)
+            setattr(wb, "_m365_threaded_comments", tpl_threaded)
         else:
             wb = Workbook()
             ws = wb.active
@@ -379,6 +327,11 @@ class ExcelIOMixin:
 
             assert_safe_zip_size(resolved)
             wb = await asyncio.to_thread(load_workbook, str(resolved), keep_vba=keep_vba)
+            src_persons, src_threaded, _ = await asyncio.to_thread(
+                extract_workbook_comments_from_zip, resolved
+            )
+            setattr(wb, "_m365_comment_persons", src_persons)
+            setattr(wb, "_m365_threaded_comments", src_threaded)
             working_path = resolved
 
         metadata = {
@@ -568,6 +521,9 @@ class ExcelIOMixin:
                         affected_sheets.append(s_ws.title)
             if resolved_old != ws.title:
                 entry.setdefault("modified_sheets", set()).discard(resolved_old)
+                tc_map = getattr(wb, "_m365_threaded_comments", None)
+                if isinstance(tc_map, dict) and resolved_old in tc_map:
+                    tc_map[ws.title] = tc_map.pop(resolved_old)
             self._sync_metadata(entry)
             await self._save_working_copy(entry, sheet_names=affected_sheets)
             names = list(wb.sheetnames)
@@ -591,6 +547,9 @@ class ExcelIOMixin:
 
             del wb[resolved_name]
             entry.setdefault("modified_sheets", set()).discard(resolved_name)
+            tc_map = getattr(wb, "_m365_threaded_comments", None)
+            if isinstance(tc_map, dict):
+                tc_map.pop(resolved_name, None)
             del_low = resolved_name.lower()
             del_q_low = resolved_name.replace("'", "''").lower()
             affected_after_delete: List[str] = []
@@ -1066,9 +1025,16 @@ class ExcelIOMixin:
                     )
                     logger.warning(live_sync_warning)
                 except Exception as exc:
-                    live_sync_warning = (
-                        f"Saved to disk cleanly, but could not auto-reopen in Excel: {exc}"
-                    )
+                    if type(exc).__name__ == "FocusCollisionError":
+                        live_sync_warning = (
+                            f"Saved to disk cleanly, but skipped auto-reopening '{save_path.name}' "
+                            f"to avoid stealing keyboard focus from '{getattr(exc, 'active_document', 'your active workbook')}' "
+                            "in Microsoft Excel."
+                        )
+                    else:
+                        live_sync_warning = (
+                            f"Saved to disk cleanly, but could not auto-reopen in Excel: {exc}"
+                        )
                     logger.warning(live_sync_warning)
 
             out: Dict[str, Any] = {
