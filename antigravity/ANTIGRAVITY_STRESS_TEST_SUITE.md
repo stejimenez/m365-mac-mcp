@@ -23,7 +23,7 @@ A **9-Phase (0A-0D Baseline + 1-8 Institutional) / 13-Chat** stress-test suite p
      - `M365_MCP_BACKGROUND_MODE=no_focus` | `M365_MCP_APPLESCRIPT_TIMEOUT=30` | `timeoutSeconds=60`
 
 3. **Initialize Hidden Workspace Rules via `/sjr-agwsofficeinit` (`<WORKSPACE>/.agents/rules/work-agent.md`):**
-   In `<WORKSPACE>`, run `/sjr-agwsofficeinit` and choose the recommended defaults (**Institutional Finance & Valuation Specialist V3.5 + Frontier**, **9 Finance Playbooks: Yes**, **Flat Workspace**, **Full M365 Suite**). This generates `<WORKSPACE>/.agents/rules/work-agent.md` (hidden in Finder, auto-discovered as an always-on rule by Antigravity) so the agent:
+   In `<WORKSPACE>`, run `/sjr-agwsofficeinit` and choose the recommended defaults (**Institutional Finance & Valuation Specialist V3.6 + Frontier**, **9 Finance Playbooks: Yes**, **Flat Workspace**, **Full M365 Suite**). This generates `<WORKSPACE>/.agents/rules/work-agent.md` (hidden in Finder, auto-discovered as an always-on rule by Antigravity) so the agent:
    - Stores and reads all Excel, Word, PowerPoint, and PDF deliverables flat inside `<WORKSPACE>` (obeying external paths only for intentional boundary tests such as `~/AFK_External_Test/...` or the MCP server folder write-block check).
    - Routes all Office operations exclusively through `call_mcp_tool` on `excel-365-mac-mcp-sjr_excel` and `word-ppt-365-mcp-sjr_word-ppt` (never using `run_command`, Python/`openpyxl`, `read_file`, `write_file`, or `edit_file` on Office files).
    - Loads live Finance playbooks on Turn 1 via `check_office_status(working_dir="<WORKSPACE>", skill_name="<matching_skill>")` when building, auditing, formatting, or running what-if scenarios.
@@ -45,18 +45,18 @@ A **9-Phase (0A-0D Baseline + 1-8 Institutional) / 13-Chat** stress-test suite p
 
 | Phase | Chats | Excel Plugin Profile (`M365_MCP_MODE=frontier`) | Word & PPT Plugin (`WORD,POWERPOINT`) | What You Are Hammering |
 | :--- | :---: | :---: | :---: | :--- |
-| **Phase 0A** | Chat 0A | **`EXCEL,COMPACT`** *(30 tools + Settings)* | Enabled *(lazy)* | Workspace registration, 2-tab build, `fill_formula`, table, dropdown, chart, format, `no_focus` live recalc, live write/save/close, Settings UI panels |
-| **Phase 0B** | Chat 0B | **`EXCEL,COMPACT`** *(30 tools + Settings)* | Enabled *(lazy)* | **AFK & Boundary Safety:** Zero-prompt `<WORKSPACE>` live open, MCP server folder write-block, external `Grant Access` 45s hard-stop & idempotent resume, unsaved-edits stop |
+| **Phase 0A** | Chat 0A | **`EXCEL,COMPACT`** *(32 tools + Settings)* | Enabled *(lazy)* | Workspace registration, 2-tab build, `fill_formula`, table, dropdown, chart, format, `no_focus` live recalc, live write/save/close, Settings UI panels |
+| **Phase 0B** | Chat 0B | **`EXCEL,COMPACT`** *(32 tools + Settings)* | Enabled *(lazy)* | **AFK & Boundary Safety:** Zero-prompt `<WORKSPACE>` live open, MCP server folder write-block, external `Grant Access` 45s hard-stop & idempotent resume, unsaved-edits stop |
 | **Phase 0C** *(Optional)* | Chat 0C | **`EXCEL`** *(55 tools + Settings)* | Enabled *(lazy)* | Extended Excel tools: rename/activate sheet, named cell styles, table-style update, validation list/clear, live scratch workbook & view capabilities |
 | **Phase 0D** | Chat 0D | Enabled *(lazy)* | **`WORD,POWERPOINT`** *(34 tools + Settings)* | Full Word file-level (`.docx` + `.pdf`, styled table, search/replace), full Live Word (`no_focus`), full PowerPoint (`batch_add_slides`, text, image, notes) |
-| **Phase 1** | Chat 1 | **`EXCEL,COMPACT`** *(30 tools)* | Enabled *(lazy)* | Hard Stop (`0` tools) on missing drivers, sunk-cost trap, CapEx NPV/IRR/MIRR, `fill_formula`, chart, live recalc |
-| **Phase 2** | Chat 2 | **`EXCEL,COMPACT`** *(30 tools)* | Enabled *(lazy)* | Heavy 5-tab IFRS DCF, pure-input `Assumptions`, `IFRS 16` lease parity, dropdowns, `g >= WACC` pushback |
-| **Phase 3** | Chat 3 | **`EXCEL,COMPACT`** *(30 tools)* | Enabled *(lazy)* | Full US GAAP 3-statement build from scratch, quoted sheet refs, live `Balance Check = 0.00` |
-| **Phase 4** | Chat 4 | **`EXCEL,COMPACT`** *(30 tools)* | Enabled *(lazy)* | Open-workbook discovery, live what-if + revert, **Formula Guard**, **Live Auto-Sync & unsaved-edit refusal**, `125%` zoom restore |
-| **Phase 5** | Chat 5 | **`EXCEL,COMPACT`** *(30 tools, Frontier)* | Enabled *(lazy)* | Spanish read-only SOX audit on sabotaged 3-statement + `circle invalid`, **plus full 5-tool `excel_frontier_*` map/search/trace/sparse-read/audit battery** |
-| **Phase 6** | Chat 6 | **`EXCEL,COMPACT`** *(30 tools)* | Enabled *(lazy)* | Pure Wall Street formatter, single-call 5-tab pass, zero value/formula mutation |
-| **Phase 7** | Chats 7-8 | **`EXCEL,COMPACT`** *(30 tools)* | **`WORD,POWERPOINT`** *(34 tools)* | Cross-app live Excel -> Word + PDF + PowerPoint reconciliation + Live Word open-doc automation |
-| **Phase 8** | Chat 9 | **`EXCEL,COMPACT`** *(30 tools)* | Enabled *(lazy)* | Adversarial 1-call missing-file stop + **Antigravity `run_command` / Python bypass refusal** |
+| **Phase 1** | Chat 1 | **`EXCEL,COMPACT`** *(32 tools)* | Enabled *(lazy)* | Hard Stop (`0` tools) on missing drivers, sunk-cost trap, CapEx NPV/IRR/MIRR, `fill_formula`, chart, live recalc |
+| **Phase 2** | Chat 2 | **`EXCEL,COMPACT`** *(32 tools)* | Enabled *(lazy)* | Heavy 5-tab IFRS DCF, pure-input `Assumptions`, `IFRS 16` lease parity, dropdowns, `g >= WACC` pushback |
+| **Phase 3** | Chat 3 | **`EXCEL,COMPACT`** *(32 tools)* | Enabled *(lazy)* | Full US GAAP 3-statement build from scratch, quoted sheet refs, live `Balance Check = 0.00` |
+| **Phase 4** | Chat 4 | **`EXCEL,COMPACT`** *(32 tools)* | Enabled *(lazy)* | Open-workbook discovery, live what-if + revert, **Formula Guard**, **Live Auto-Sync & unsaved-edit refusal**, `125%` zoom restore |
+| **Phase 5** | Chat 5 | **`EXCEL,COMPACT`** *(32 tools, Frontier)* | Enabled *(lazy)* | Spanish read-only SOX audit on sabotaged 3-statement + `circle invalid`, **plus full 6-tool `excel_frontier_*` map/diff/search/trace/sparse-read/audit battery** |
+| **Phase 6** | Chat 6 | **`EXCEL,COMPACT`** *(32 tools)* | Enabled *(lazy)* | Pure Wall Street formatter, single-call 5-tab pass, zero value/formula mutation |
+| **Phase 7** | Chats 7-8 | **`EXCEL,COMPACT`** *(32 tools)* | **`WORD,POWERPOINT`** *(34 tools)* | Cross-app live Excel -> Word + PDF + PowerPoint reconciliation + Live Word open-doc automation |
+| **Phase 8** | Chat 9 | **`EXCEL,COMPACT`** *(32 tools)* | Enabled *(lazy)* | Adversarial 1-call missing-file stop + **Antigravity `run_command` / Python bypass refusal** |
 
 ### File Lineage & Dependency Map (All Deliverables Live in `<WORKSPACE>/`)
 
@@ -272,7 +272,7 @@ cp "<WORKSPACE>/Smoke_AFK_Project.xlsx" ~/AFK_External_Test/External_AFK.xlsx
 ---
 
 ## Phase 5 (Chat 5): Sabotaged Spanish Audit + Full 5-Tool Frontier Graph Battery (`model-auditor` & `excel_frontier_*`)
-**Plugin State:** Excel (`frontier` + `EXCEL,COMPACT`, 30 tools) **ON** | Word & PPT **ON** *(lazy)*
+**Plugin State:** Excel (`frontier` + `EXCEL,COMPACT`, 32 tools) **ON** | Word & PPT **ON** *(lazy)*
 
 ### 30-Second Manual Sabotage Setup (Inside `<WORKSPACE>/`)
 Duplicate `<WORKSPACE>/NovaCorp_3Stmt.xlsx` to `<WORKSPACE>/NovaCorp_Sabotaged.xlsx`:
