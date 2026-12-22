@@ -22,6 +22,7 @@ from openpyxl.utils.cell import coordinate_from_string
 from openpyxl.utils.units import pixels_to_EMU
 
 from controllers.excel.comments_ooxml import apply_comment_operations
+from controllers.excel.scenarios_ooxml import apply_scenario_operations
 from controllers.excel.constants import _NAMED_CELL_STYLE_PRESETS
 from utils.logger import setup_logger
 from utils.sheet_layout import (
@@ -718,6 +719,7 @@ class ExcelFormatterMixin:
             "zoom", "zoom_scale", "page_setup", "conditional_formatting",
             "replace_colors",
             "comments", "notes",
+            "scenarios", "copy_scenarios_from", "apply_scenario",
             "sheet_order", "active_sheet",
             "styles", "rules", "cell_styles", "formats", "range_styles",
             "style_rules", "cell_formats", "formatting_rules", "number_formats",
@@ -747,6 +749,7 @@ class ExcelFormatterMixin:
             "outline_columns", "outline_cols",
             "copy_style_from", "auto_filter", "conditional_formatting",
             "number_formats", "comments", "notes",
+            "scenarios", "copy_scenarios_from", "apply_scenario",
         ) + style_list_keys
 
         # Pre-normalize universal aliases (e.g. {"operation": "auto_color_financial_model", "sheet_name": None})
@@ -1594,6 +1597,39 @@ class ExcelFormatterMixin:
                     if cw not in op_warnings:
                         op_warnings.append(cw)
 
+            scenarios_updated = 0
+            scenarios_deleted = 0
+            scenarios_restored = 0
+            scenario_applied: Optional[str] = None
+            raw_scenarios = op.get("scenarios")
+            raw_copy_scenarios = op.get("copy_scenarios_from")
+            raw_apply_scenario = op.get("apply_scenario")
+            if (
+                raw_scenarios is not None
+                or raw_copy_scenarios is not None
+                or raw_apply_scenario is not None
+            ):
+                sc_map = getattr(wb_obj, "_m365_scenarios", None)
+                if not isinstance(sc_map, dict):
+                    sc_map = {}
+                    setattr(wb_obj, "_m365_scenarios", sc_map)
+                s_upd, s_del, s_rest, s_app, s_warns = apply_scenario_operations(
+                    ws,
+                    sc_map,
+                    scenarios_spec=raw_scenarios,
+                    copy_from=raw_copy_scenarios,
+                    apply_scenario=str(raw_apply_scenario) if raw_apply_scenario is not None else None,
+                )
+                scenarios_updated += s_upd
+                scenarios_deleted += s_del
+                scenarios_restored += s_rest
+                if s_app is not None:
+                    scenario_applied = s_app
+                cells_formatted += s_upd + s_del + s_rest + (1 if s_app else 0)
+                for sw in s_warns:
+                    if sw not in op_warnings:
+                        op_warnings.append(sw)
+
             total_cells += cells_formatted
             sh_summary: Dict[str, Any] = {
                 "sheet_name": ws.title,
@@ -1606,6 +1642,14 @@ class ExcelFormatterMixin:
                 sh_summary["comments_updated"] = comments_updated
             if comments_deleted:
                 sh_summary["comments_deleted"] = comments_deleted
+            if scenarios_updated:
+                sh_summary["scenarios_updated"] = scenarios_updated
+            if scenarios_deleted:
+                sh_summary["scenarios_deleted"] = scenarios_deleted
+            if scenarios_restored:
+                sh_summary["scenarios_restored"] = scenarios_restored
+            if scenario_applied:
+                sh_summary["scenario_applied"] = scenario_applied
             if styles_copied_cells:
                 sh_summary["styles_copied_cells"] = styles_copied_cells
             if merges_applied:

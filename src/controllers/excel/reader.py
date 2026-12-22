@@ -20,6 +20,11 @@ from controllers.excel.comments_ooxml import (
     collect_sheet_comments,
     extract_workbook_comments_from_zip,
 )
+from controllers.excel.scenarios_ooxml import (
+    collect_sheet_scenarios,
+    extract_workbook_scenarios_from_zip,
+    load_workbook_scenario_safe,
+)
 from utils.config import assert_safe_zip_size
 from utils.logger import setup_logger
 from utils.sheet_layout import FRAGILE_COLUMN_OFFSET_RE, analyze_worksheet_layout
@@ -54,7 +59,9 @@ class ExcelReaderMixin:
         cache = entry.get("_eval_cache")
         if not isinstance(cache, dict) or cache.get("key") != cache_key:
             assert_safe_zip_size(working_path)
-            wb_eval = load_workbook(str(working_path), data_only=True, read_only=True)
+            wb_eval, _ = load_workbook_scenario_safe(
+                working_path, data_only=True, read_only=True, loader=load_workbook
+            )
             try:
                 sheets_map: Dict[str, Dict[Tuple[int, int], Any]] = {}
                 for ws_e in wb_eval.worksheets:
@@ -581,9 +588,10 @@ class ExcelReaderMixin:
         include_evaluated: bool = True,
         include_styles: bool = False,
         include_comments: bool = False,
+        include_scenarios: bool = False,
         sections: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
-        """Inspect all (or selected) worksheets (structure, headers, sparse formulas, cached values, tables, comments, or selective sections) in ONE read-only call."""
+        """Inspect all (or selected) worksheets (structure, headers, sparse formulas, cached values, tables, comments, scenarios, or selective sections) in ONE read-only call."""
         if not workbook_id and not file_path:
             raise ValueError("Provide either workbook_id or file_path to inspect_workbook")
 
@@ -607,6 +615,9 @@ class ExcelReaderMixin:
             "comment": "comments",
             "notes": "comments",
             "note": "comments",
+            "scenarios": "scenarios",
+            "scenario": "scenarios",
+            "scenario_manager": "scenarios",
         }
         active_sections: Optional[set[str]] = None
         if sections is not None:
@@ -624,7 +635,7 @@ class ExcelReaderMixin:
             if unknown_secs or not parsed_secs:
                 raise ValueError(
                     f"Invalid sections {unknown_secs or raw_secs}. "
-                    "Allowed sections: sheet_meta, styles, images, merges, tables, values, formulas, comments."
+                    "Allowed sections: sheet_meta, styles, images, merges, tables, values, formulas, comments, scenarios."
                 )
             active_sections = parsed_secs
 
@@ -634,6 +645,7 @@ class ExcelReaderMixin:
         want_merges = active_sections is None or ("merges" in active_sections)
         want_styles = include_styles or (active_sections is not None and "styles" in active_sections)
         want_comments = include_comments or (active_sections is not None and "comments" in active_sections)
+        want_scenarios = include_scenarios or (active_sections is not None and "scenarios" in active_sections)
         want_values = active_sections is None or ("values" in active_sections)
         want_formulas = (
             include_formulas if active_sections is None else ("formulas" in active_sections)
@@ -650,14 +662,16 @@ class ExcelReaderMixin:
         else:
             disk_path = resolve_file_path(file_path or "", must_exist=True, extensions=[".xlsx", ".xlsm"])
             assert_safe_zip_size(disk_path)
-            wb = await asyncio.to_thread(load_workbook, str(disk_path), data_only=False)
+            wb, _ = await asyncio.to_thread(load_workbook_scenario_safe, disk_path, keep_vba=False)
             owned_wb = wb
 
         def _scan() -> Dict[str, Any]:
             wb_eval = None
             disk_clean_comments: Optional[Dict[str, Dict[str, Dict[str, Any]]]] = None
+            disk_scenarios: Optional[Dict[str, Dict[str, Any]]] = None
             if owned_wb is not None and disk_path is not None and disk_path.exists():
                 _, _, disk_clean_comments = extract_workbook_comments_from_zip(disk_path)
+                disk_scenarios, _ = extract_workbook_scenarios_from_zip(disk_path)
             if (
                 want_values
                 and include_evaluated
@@ -667,7 +681,9 @@ class ExcelReaderMixin:
                 and disk_path.suffix.lower() in (".xlsx", ".xlsm")
             ):
                 try:
-                    wb_eval = load_workbook(str(disk_path), data_only=True, read_only=True)
+                    wb_eval, _ = load_workbook_scenario_safe(
+                        disk_path, data_only=True, read_only=True
+                    )
                 except Exception:
                     wb_eval = None
             try:
@@ -834,6 +850,19 @@ class ExcelReaderMixin:
                             sheet_info["comment_count"] = len(sh_comments)
                         if want_comments:
                             sheet_info["comments"] = sh_comments
+                    raw_sc_map = (
+                        disk_scenarios
+                        if disk_scenarios is not None
+                        else getattr(wb, "_m365_scenarios", None)
+                    )
+                    sh_scenarios = collect_sheet_scenarios(
+                        (raw_sc_map or {}).get(ws.title)
+                    )
+                    if sh_scenarios:
+                        if want_meta or want_scenarios:
+                            sheet_info["scenario_count"] = sh_scenarios["scenario_count"]
+                        if want_scenarios:
+                            sheet_info["scenarios"] = sh_scenarios
                     if (want_values or want_formulas) and (truncated_rows or truncated_cols):
                         sheet_info["truncated"] = True
                     if want_values:
@@ -958,14 +987,18 @@ class ExcelReaderMixin:
         else:
             disk_path = resolve_file_path(file_path or "", must_exist=True, extensions=[".xlsx", ".xlsm"])
             assert_safe_zip_size(disk_path)
-            wb = await asyncio.to_thread(load_workbook, str(disk_path), data_only=False)
+            wb, _ = await asyncio.to_thread(
+                load_workbook_scenario_safe, disk_path, data_only=False
+            )
             owned_wb = wb
 
         def _audit() -> Dict[str, Any]:
             wb_eval = None
             if not is_dirty and disk_path and disk_path.exists() and disk_path.suffix.lower() in (".xlsx", ".xlsm"):
                 try:
-                    wb_eval = load_workbook(str(disk_path), data_only=True, read_only=True)
+                    wb_eval, _ = load_workbook_scenario_safe(
+                        disk_path, data_only=True, read_only=True
+                    )
                 except Exception:
                     wb_eval = None
             try:

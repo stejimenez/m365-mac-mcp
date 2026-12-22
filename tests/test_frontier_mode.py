@@ -765,6 +765,78 @@ async def test_audit_v342_frontier_security_chunking_diff_and_refs(tmp_path, mon
         )
 
 
+@pytest.mark.asyncio
+async def test_frontier_map_scenario_count_and_read_sheets_include_scenarios(tmp_path):
+    """Frontier map surfaces scenario_count per sheet and read_sheets(include_scenarios=True) returns clean Scenario Manager entries (zero new tools)."""
+    from frontier.analyzer import FrontierExcelAnalyzer
+
+    excel = ExcelController()
+    wb_path = tmp_path / "frontier_scenarios.xlsx"
+    created = await excel.create_workbook(title="FrontierScen", sheet_names=["Assumptions", "Output"])
+    wid = created["workbook_id"]
+    try:
+        await excel.batch_write_ranges(
+            wid,
+            operations=[
+                {"sheet_name": "Assumptions", "start_cell": "A1", "data": [["Cap", 62491], ["Sat", 41888]]},
+                {"sheet_name": "Output", "start_cell": "A1", "data": [["Total", "=Assumptions!B1+Assumptions!B2"]]},
+            ],
+        )
+        await excel.batch_format_workbook(
+            wid,
+            operations=[
+                {
+                    "sheet_name": "Assumptions",
+                    "scenarios": [
+                        {"name": "Base Case", "cells": {"B1": 62491, "B2": 41888}},
+                        {"name": "Bull Case", "cells": {"B1": 69849, "B2": 48810}},
+                    ],
+                }
+            ],
+        )
+        await excel.save_workbook(wid, str(wb_path))
+    finally:
+        await excel.close_workbook(wid)
+
+    analyzer = FrontierExcelAnalyzer(excel, None)
+    mp = await analyzer.map_workbook(file_path=str(wb_path))
+    by_sh = {s["sheet_name"]: s for s in mp["sheets"]}
+    assert by_sh["Assumptions"]["scenario_count"] == 2
+    assert "scenario_count" not in by_sh["Output"]
+
+    rd_no = await analyzer.read_sheets(sheet_names=["Assumptions"], file_path=str(wb_path), include_scenarios=False)
+    assert "scenarios" not in rd_no["sheets"][0]
+
+    rd_yes = await analyzer.read_sheets(sheet_names=["Assumptions"], file_path=str(wb_path), include_scenarios=True)
+    sc = rd_yes["sheets"][0]["scenarios"]
+    assert sc["scenario_count"] == 2
+    assert sc["current_scenario"] == "Base Case"
+    assert sc["scenarios"][1]["name"] == "Bull Case"
+    assert sc["scenarios"][1]["cells"] == {"B1": 69849, "B2": 48810}
+
+    # Frontier map & read_sheets also handle blank <inputCells r="B3"/> (missing val attr) without crashing openpyxl read_only=True
+    import zipfile
+
+    blank_path = tmp_path / "frontier_blank_scenario.xlsx"
+    with zipfile.ZipFile(wb_path, "r") as zin, zipfile.ZipFile(blank_path, "w", zipfile.ZIP_DEFLATED) as zout:
+        for item in zin.infolist():
+            data = zin.read(item.filename)
+            if item.filename == "xl/worksheets/sheet1.xml":
+                data = data.replace(
+                    b"</scenario>",
+                    b'<inputCells r="B3"/></scenario>',
+                    1,
+                )
+            zout.writestr(item, data)
+    mp_blank = await analyzer.map_workbook(file_path=str(blank_path))
+    assert mp_blank["status"] == "success"
+    rd_blank = await analyzer.read_sheets(
+        sheet_names=["Assumptions"], file_path=str(blank_path), include_scenarios=True
+    )
+    assert rd_blank["sheets"][0]["scenarios"]["scenarios"][0]["cells"]["B3"] is None
+
+
+
 
 
 

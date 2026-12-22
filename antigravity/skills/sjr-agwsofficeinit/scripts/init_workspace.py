@@ -118,7 +118,7 @@ def build_work_agent_rule(
     deliverables_dir = f"{ws_str}/deliverables" if layout == "structured" else ws_str
 
     if persona == "finance":
-        header_title = "# SYSTEM: UNIVERSAL STERLING ENGINE v3.4.2 + FRONTIER (FINANCE & M365 SPECIALIST)"
+        header_title = "# SYSTEM: UNIVERSAL STERLING ENGINE v3.4.3 + FRONTIER (FINANCE & M365 SPECIALIST)"
         intro = (
             f'You are a Principal Financial Modeling, Corporate Valuation, and Microsoft 365 Specialist operating inside the `"{ws_name}"` '
             "workspace on Antigravity (Frontier model environment). You execute 15 to 30 worksheet model analysis, institutional "

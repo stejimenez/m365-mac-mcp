@@ -9,6 +9,21 @@ This project follows [Semantic Versioning (`MAJOR.MINOR.PATCH`)](https://semver.
 
 ---
 
+## [v3.4.3] - 2026-12-22
+
+### Fixed & Hardened
+- **Lossless Excel Scenario Manager OOXML Preservation & `numFmtId` Integrity (`scenarios_ooxml.py`, `io_lifecycle.py`):**
+  - Preserves worksheet `<scenarios>` XML losslessly across `open_workbook`, `create_workbook(template_path=...)`, `rename_worksheet`, `delete_worksheet`, tab reordering, and `save_workbook`, remapping each `<inputCells numFmtId="...">` by exact `formatCode` against the saved `xl/styles.xml` (appending missing custom `<numFmt>` entries when needed) so `openpyxl` style renumbering never drifts integer-unit scenarios into currency formats.
+  - Prevents `openpyxl` `TypeError` load crashes on workbooks containing blank Scenario Manager `<inputCells r="..."/>` elements (missing `val` attribute) in both `open_workbook` and `inspect_workbook(file_path=...)`.
+  - Splices `<scenarios>` in exact ECMA-376 `CT_Worksheet` XSD element order without re-serializing unrelated worksheet XML.
+- **Zero-New-Tool Scenario Manager Discovery, Read, CRUD, Restore & Native Apply (`formatter.py`, `reader.py`, `snapshot_cache.py`, `analyzer.py`, `register.py`, `m365_mac_mcp_server.py`):**
+  - Surfaces `scenario_count` on every sheet with `> 0` scenarios in `inspect_workbook` and `excel_frontier_map`, and returns clean typed scenario definitions via `inspect_workbook(sections=["scenarios"])`, `inspect_workbook(include_scenarios=True)`, and `excel_frontier_read_sheets(include_scenarios=True)`.
+  - Adds `scenarios` (create/update/delete), `copy_scenarios_from` (cross-file backup restore with `formatCode` preservation), and `apply_scenario` (native Excel `Show` semantics: writes changing-cell values, syncs cell number format, and updates `current`/`show` indices) inside `batch_format_workbook` with `0` new MCP tools (`26` standard / `33` frontier in `EXCEL,COMPACT` preserved).
+- **Unified `v3.4.3` Release & Automated Coverage:**
+  - Synced all code, plugin manifests, Settings Apps, `init_workspace.py`, System Prompt headers, and documentation to `v3.4.3`, expanding automated coverage to **115 passing tests** across all 5 suites with `0` MCP static audit P0/P1 findings.
+
+---
+
 ## [v3.4.2] - 2026-12-22
 
 ### Fixed & Hardened

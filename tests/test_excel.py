@@ -1817,6 +1817,226 @@ async def test_audit_v342_excel_controllers_comments_and_layout(tmp_path, monkey
     assert lay.data_blocks() and 2 in lay.data_blocks()[0].header_rows
 
 
+@pytest.mark.asyncio
+async def test_lossless_scenario_manager_preservation_numfmt_remap_blank_cells_crud_restore_and_apply(tmp_path):
+    """Lossless Excel Scenario Manager preservation across saves/tab ops, custom numFmtId remapping, blank <inputCells/> load safety, CRUD, cross-file restore, and native apply_scenario."""
+    import xml.etree.ElementTree as ET
+    import zipfile
+    from openpyxl import Workbook
+    from controllers.excel.scenarios_ooxml import extract_workbook_scenarios_from_zip
+
+    # 1. Seed a workbook containing custom-formatted integer units + a blank <inputCells/> (which crashes raw openpyxl)
+    src_xlsx = tmp_path / "Original_Scenarios.xlsx"
+    wb_seed = Workbook()
+    ws_a = wb_seed.active
+    ws_a.title = "Assumptions"
+    ws_a["C54"] = "Target Mature Units (Cap):"
+    ws_a["E54"] = 55133
+    ws_a["E54"].number_format = '_(* #,##0_);_(* \\(#,##0\\);_(* "-"??_);_(@_)'
+    ws_a["C60"] = "Satellite Mature Units (Cap):"
+    ws_a["E60"] = 41888
+    ws_a["E60"].number_format = '_(* #,##0_);_(* \\(#,##0\\);_(* "-"??_);_(@_)'
+    ws_a["E61"] = "=100+200"  # formula cell to verify native Excel Show semantics overwrite directly
+    wb_seed.save(str(src_xlsx))
+    wb_seed.close()
+
+    # Inject a realistic Excel <scenarios> block referencing the exact custom numFmtId from xl/styles.xml + a blank <inputCells r="E62"/>
+    ns_m = {"m": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
+    with zipfile.ZipFile(src_xlsx, "r") as zin:
+        items = {n: zin.read(n) for n in zin.namelist()}
+    st_root = ET.fromstring(items["xl/styles.xml"])
+    unit_fmt_id = None
+    for nf in st_root.findall(".//m:numFmts/m:numFmt", ns_m):
+        if "#,##0" in nf.attrib.get("formatCode", ""):
+            unit_fmt_id = nf.attrib["numFmtId"]
+            break
+    assert unit_fmt_id is not None
+
+    scen_xml = (
+        f'<scenarios current="0" show="0">'
+        f'<scenario name="Base Scenario" locked="1" count="3" user="Analyst" comment="Baseline">'
+        f'<inputCells r="E54" val="62491" numFmtId="{unit_fmt_id}"/>'
+        f'<inputCells r="E60" val="41888" numFmtId="{unit_fmt_id}"/>'
+        f'<inputCells r="E62"/>'
+        f"</scenario>"
+        f'<scenario name="Bullish Scenario" locked="1" count="3" user="Analyst">'
+        f'<inputCells r="E54" val="69849" numFmtId="{unit_fmt_id}"/>'
+        f'<inputCells r="E60" val="48810" numFmtId="{unit_fmt_id}"/>'
+        f'<inputCells r="E61" val="999"/>'
+        f"</scenario>"
+        f"</scenarios>"
+    ).encode("utf-8")
+    items["xl/worksheets/sheet1.xml"] = items["xl/worksheets/sheet1.xml"].replace(
+        b"</sheetData>", b"</sheetData>" + scen_xml
+    )
+    with zipfile.ZipFile(src_xlsx, "w", zipfile.ZIP_DEFLATED) as zout:
+        for k, v in items.items():
+            zout.writestr(k, v)
+
+    excel = ExcelController()
+
+    # 2. inspect_workbook(file_path=...) loads cleanly despite blank <inputCells r="E62"/> and reports scenario_count + scenarios
+    insp_disk = await excel.inspect_workbook(file_path=str(src_xlsx), sections=["sheet_meta", "scenarios"])
+    sh_d = insp_disk["sheets"][0]
+    assert sh_d["scenario_count"] == 2
+    assert sh_d["scenarios"]["current_scenario"] == "Base Scenario"
+    assert sh_d["scenarios"]["scenarios"][0]["cells"] == {"E54": 62491, "E60": 41888, "E62": None}
+
+    # 3. open_workbook -> add new tab with extra custom styles + rename + reorder -> save_workbook preserves exact formatCode -> numFmtId mapping & ECMA-376 order
+    op = await excel.open_workbook(str(src_xlsx))
+    wid = op["workbook_id"]
+    out_rt = tmp_path / "Roundtrip_Scenarios.xlsx"
+    try:
+        await excel.add_worksheet(wid, "Audit_Log")
+        # Introduce new custom number formats that force openpyxl to renumber styles.xml numFmtIds!
+        await excel.batch_format_workbook(
+            wid,
+            operations=[
+                {"sheet_name": "Audit_Log", "range": "A1:A3", "number_format": '"$"#,##0.000'},
+                {"sheet_name": "Audit_Log", "range": "B1:B3", "number_format": "0.000%"},
+                {"sheet_order": ["Audit_Log", "Assumptions"], "active_sheet": "Audit_Log"},
+            ],
+        )
+        await excel.rename_worksheet(wid, "Assumptions", "Drivers")
+        await excel.save_workbook(wid, str(out_rt))
+
+        # Verify in-memory inspect_workbook(sections=['scenarios']) tracks renamed sheet
+        insp_mem = await excel.inspect_workbook(workbook_id=wid, sections=["scenarios"])
+        by_sh = {s["sheet_name"]: s for s in insp_mem["sheets"]}
+        assert by_sh["Drivers"]["scenario_count"] == 2
+        assert "scenario_count" not in by_sh["Audit_Log"]
+
+        # 4. CRUD (create Bearish, update Base comment, delete Bearish) + native apply_scenario("Bullish Scenario")
+        crud_res = await excel.batch_format_workbook(
+            wid,
+            operations=[
+                {
+                    "sheet_name": "Drivers",
+                    "scenarios": [
+                        {"name": "Bearish Scenario", "cells": {"E54": 55133, "E60": 34966}, "user": "CFO"},
+                        {"name": "Base Scenario", "comment": "Updated baseline"},
+                    ],
+                    "apply_scenario": "Bullish Scenario",
+                }
+            ],
+        )
+        sh_crud = crud_res["sheets"][0]
+        assert sh_crud["scenarios_updated"] == 2
+        assert sh_crud["scenario_applied"] == "Bullish Scenario"
+        ws_drv = excel.active_workbooks[wid]["workbook_object"]["Drivers"]
+        assert ws_drv["E54"].value == 69849
+        assert ws_drv["E60"].value == 48810
+        assert ws_drv["E61"].value == 999  # Native Excel Show overwrites formula cell directly
+        assert "#,##0" in ws_drv["E54"].number_format
+
+        del_res = await excel.batch_format_workbook(
+            wid,
+            operations=[{"sheet_name": "Drivers", "scenarios": [{"name": "Bearish Scenario", "delete": True}]}],
+        )
+        assert del_res["sheets"][0]["scenarios_deleted"] == 1
+        out_crud = tmp_path / "After_CRUD.xlsx"
+        await excel.save_workbook(wid, str(out_crud))
+
+        # Deleting index 0 while current=1 shifts current/show to 0 (staying pinned on 'Bullish Scenario')
+        await excel.batch_format_workbook(
+            wid,
+            operations=[{"sheet_name": "Drivers", "scenarios": [{"name": "Base Scenario", "delete": True}]}],
+        )
+        insp_after_del0 = await excel.inspect_workbook(workbook_id=wid, sections=["scenarios"])
+        drv_after = {s["sheet_name"]: s for s in insp_after_del0["sheets"]}["Drivers"]["scenarios"]
+        assert drv_after["current_index"] == 0 and drv_after["current_scenario"] == "Bullish Scenario"
+
+        # NaN/Inf and single-quote formula sanitization in scenarios
+        await excel.batch_format_workbook(
+            wid,
+            operations=[
+                {
+                    "sheet_name": "Drivers",
+                    "scenarios": [
+                        {
+                            "name": "Edge Case",
+                            "cells": {"E54": float("nan"), "E61": "=IF(E54>0,'Yes','No')"},
+                        }
+                    ],
+                    "apply_scenario": "Edge Case",
+                }
+            ],
+        )
+        assert ws_drv["E54"].value is None
+        assert ws_drv["E61"].value == '=IF(E54>0,"Yes","No")'
+    finally:
+        await excel.close_workbook(wid)
+
+    # audit_workbook_formulas(file_path=...) also handles blank <inputCells r="E62"/> cleanly
+    aud_blank = await excel.audit_workbook_formulas(file_path=str(src_xlsx))
+    assert aud_blank["status"] == "success"
+
+    # Verify round-tripped XML: format_code preserved, valid ECMA-376 order (<scenarios> after <sheetData> and before <pageMargins>)
+    rt_map, _ = extract_workbook_scenarios_from_zip(out_rt)
+    assert "Drivers" in rt_map
+    base_ics = {ic["r"]: ic for ic in rt_map["Drivers"]["scenarios"][0]["input_cells"]}
+    assert base_ics["E54"]["format_code"] == '_(* #,##0_);_(* \\(#,##0\\);_(* "-"??_);_(@_)'
+    assert base_ics["E62"]["val"] == ""
+    with zipfile.ZipFile(out_rt, "r") as zrt:
+        s2_root = ET.fromstring(zrt.read("xl/worksheets/sheet2.xml"))
+        tags = [c.tag.split("}")[-1] for c in s2_root]
+        assert "scenarios" in tags
+        assert tags.index("sheetData") < tags.index("scenarios")
+        if "pageMargins" in tags:
+            assert tags.index("scenarios") < tags.index("pageMargins")
+
+    # Verify out_crud persisted current=1 / show=1 (Bullish Scenario) and updated Base comment
+    crud_map, _ = extract_workbook_scenarios_from_zip(out_crud)
+    assert crud_map["Drivers"]["current"] == 1
+    assert crud_map["Drivers"]["show"] == 1
+    assert len(crud_map["Drivers"]["scenarios"]) == 2
+    assert crud_map["Drivers"]["scenarios"][0]["comment"] == "Updated baseline"
+
+    # 5. Cross-file restore via copy_scenarios_from into a brand-new workbook with zero scenarios
+    #    Also verify non-Office extension is rejected and source current/show=1 is preserved!
+    bad_zip = tmp_path / "not_office.zip"
+    bad_zip.write_bytes(b"PK")
+    fresh = await excel.create_workbook(title="RestoredTarget", sheet_names=["Assumptions"])
+    wid_f = fresh["workbook_id"]
+    out_restored = tmp_path / "Restored_From_Backup.xlsx"
+    try:
+        with pytest.raises(ValueError, match="extensions"):
+            await excel.batch_format_workbook(
+                wid_f,
+                operations=[
+                    {"sheet_name": "Assumptions", "copy_scenarios_from": {"source_file": str(bad_zip), "source_sheet": "Assumptions"}}
+                ],
+            )
+        rest_res = await excel.batch_format_workbook(
+            wid_f,
+            operations=[
+                {
+                    "sheet_name": "Assumptions",
+                    "copy_scenarios_from": {
+                        "source_file": str(out_crud),
+                        "source_sheet": "Drivers",
+                    },
+                }
+            ],
+        )
+        assert rest_res["sheets"][0]["scenarios_restored"] == 2
+        await excel.save_workbook(wid_f, str(out_restored))
+    finally:
+        await excel.close_workbook(wid_f)
+
+    rest_map, _ = extract_workbook_scenarios_from_zip(out_restored)
+    assert len(rest_map["Assumptions"]["scenarios"]) == 2
+    assert rest_map["Assumptions"]["current"] == 1 and rest_map["Assumptions"]["show"] == 1
+    r_e54 = {ic["r"]: ic for ic in rest_map["Assumptions"]["scenarios"][0]["input_cells"]}["E54"]
+    assert r_e54["val"] == "62491"
+    # Even though fresh workbook had self-closing <numFmts count="0"/>, xl/styles.xml must have EXACTLY ONE <numFmts> element!
+    assert r_e54["format_code"] == '_(* #,##0_);_(* \\(#,##0\\);_(* "-"??_);_(@_)'
+    with zipfile.ZipFile(out_restored, "r") as zrest:
+        st_rest = ET.fromstring(zrest.read("xl/styles.xml"))
+        assert len(st_rest.findall(".//m:numFmts", ns_m)) == 1
+
+
+
 
 
 

@@ -1,4 +1,4 @@
-# Sjr Word and PPT 365 MCP (`m365-mac-mcp` v3.4.2)
+# Sjr Word and PPT 365 MCP (`m365-mac-mcp` v3.4.3)
 
 Sjr's `m365-mac-mcp` (Word and PowerPoint Frontier, 34 tools) for creating, reading, styling, and exporting `.docx`, `.pdf`, and `.rtf` documents, live Microsoft Word automation, and building `.pptx` slide decks on macOS, bundled with its own **Word and PPT MCP Settings** left-panel configuration UI (visible only while this plugin is enabled).
 

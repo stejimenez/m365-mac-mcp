@@ -299,6 +299,8 @@ class FrontierExcelAnalyzer:
                 item["tables"] = sh.tables
             if sh.comments:
                 item["comment_count"] = len(sh.comments)
+            if sh.scenarios and sh.scenarios.get("scenario_count"):
+                item["scenario_count"] = sh.scenarios["scenario_count"]
             hdr = _detect_header_preview(sh)
             if hdr:
                 item["header_preview"] = hdr
@@ -347,6 +349,7 @@ class FrontierExcelAnalyzer:
         include_formulas: bool = True,
         include_number_formats: bool = False,
         include_comments: bool = False,
+        include_scenarios: bool = False,
         live_fallback: bool = False,
     ) -> Dict[str, Any]:
         """Read 1 to 5 sheets up to 160x60 as coordinate-keyed sparse rows + sparse formula maps."""
@@ -431,6 +434,8 @@ class FrontierExcelAnalyzer:
                         continue
                 if win_comments:
                     sheet_entry["comments"] = win_comments
+            if include_scenarios and sh.scenarios:
+                sheet_entry["scenarios"] = sh.scenarios
             if uncached_in_window:
                 sheet_entry["uncached_formula_count"] = len(uncached_in_window)
                 sheet_entry["uncached_sample"] = uncached_in_window[:10]

@@ -198,7 +198,7 @@ def test_sjr_agwsofficeinit_workspace_guards_and_hidden_rule_generation(tmp_path
     assert not (ws_flat / "AGENTS.md").exists()
     assert not (ws_flat / "inputs").exists()
     rule_txt = rule_p.read_text(encoding="utf-8")
-    assert "UNIVERSAL STERLING ENGINE v3.4.2 + FRONTIER" in rule_txt
+    assert "UNIVERSAL STERLING ENGINE v3.4.3 + FRONTIER" in rule_txt
     assert "excel_frontier_diff" in rule_txt
     assert "excel_live_reorder_sheets" in rule_txt
     assert "excel_live_recalc_and_save" in rule_txt

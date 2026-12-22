@@ -71,9 +71,10 @@ def register_frontier_tools(
         include_formulas: bool = True,
         include_number_formats: bool = False,
         include_comments: bool = False,
+        include_scenarios: bool = False,
         live_fallback: bool = False,
     ) -> Dict[str, Any]:
-        """Frontier Mode: Read 1-5 wide sheets (up to 160 rows x 60 cols; optional row_range like '1:80' and col_range like 'A:AC') as coordinate-keyed sparse rows + sparse formula maps (optional include_comments=True for Notes & Threaded Comments), with opt-in read-only live Excel fallback for uncached formulas."""
+        """Frontier Mode: Read 1-5 wide sheets (up to 160 rows x 60 cols; optional row_range like '1:80' and col_range like 'A:AC') as coordinate-keyed sparse rows + sparse formula maps (optional include_comments=True for Notes & Threaded Comments, include_scenarios=True for Scenario Manager entries), with opt-in read-only live Excel fallback for uncached formulas."""
         try:
             return await analyzer.read_sheets(
                 sheet_names=sheet_names,
@@ -86,6 +87,7 @@ def register_frontier_tools(
                 include_formulas=include_formulas,
                 include_number_formats=include_number_formats,
                 include_comments=include_comments,
+                include_scenarios=include_scenarios,
                 live_fallback=live_fallback,
             )
         except Exception as exc:

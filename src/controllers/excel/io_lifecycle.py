@@ -15,9 +15,10 @@ from typing import (
     Optional,
 )
 
-from openpyxl import Workbook, load_workbook
+from openpyxl import Workbook
 from openpyxl.styles import Font
 from openpyxl.utils import get_column_letter
+from openpyxl.worksheet.scenario import ScenarioList
 
 from utils.logger import setup_logger
 from utils.sheet_layout import (
@@ -45,6 +46,10 @@ from controllers.excel.comments_ooxml import (
     extract_workbook_comments_from_zip,
     finalize_saved_comments_and_vml,
     sync_openpyxl_fallback_comments,
+)
+from controllers.excel.scenarios_ooxml import (
+    finalize_saved_scenarios_in_zip,
+    load_workbook_scenario_safe,
 )
 
 logger = setup_logger(__name__)
@@ -86,6 +91,7 @@ class ExcelIOMixin:
         self._ensure_valid_external_links(wb)
         persons = getattr(wb, "_m365_comment_persons", None)
         threaded = getattr(wb, "_m365_threaded_comments", None)
+        scenarios_map = getattr(wb, "_m365_scenarios", None)
         sync_openpyxl_fallback_comments(wb, threaded, persons)
         # openpyxl's Image._data() closes BytesIO refs during save; cache raw bytes and re-hydrate
         # fresh BytesIO streams so saving or PDF-staging the same open handle multiple times never crashes.
@@ -96,8 +102,21 @@ class ExcelIOMixin:
                     raw_b = _img._data()
                     _img._m365_raw_bytes = raw_b
                 _img.ref = io.BytesIO(raw_b)
-        wb.save(str(target_path))
+        saved_ws_scenarios: Optional[Dict[Any, Any]] = None
+        if isinstance(scenarios_map, dict):
+            saved_ws_scenarios = {}
+            for _ws in wb.worksheets:
+                saved_ws_scenarios[_ws] = _ws.scenarios
+                _ws.scenarios = ScenarioList()
+        try:
+            wb.save(str(target_path))
+        finally:
+            if saved_ws_scenarios is not None:
+                for _ws, _orig_sc in saved_ws_scenarios.items():
+                    _ws.scenarios = _orig_sc
         finalize_saved_comments_and_vml(target_path, wb, persons=persons, threaded_by_sheet=threaded)
+        if isinstance(scenarios_map, dict):
+            finalize_saved_scenarios_in_zip(target_path, wb, scenarios_map)
 
     async def create_workbook(
         self,
@@ -126,7 +145,9 @@ class ExcelIOMixin:
             )
             assert_safe_zip_size(tpl)
             keep_vba = tpl.suffix.lower() == ".xlsm"
-            wb = await asyncio.to_thread(load_workbook, str(tpl), keep_vba=keep_vba)
+            wb, _ = await asyncio.to_thread(
+                load_workbook_scenario_safe, tpl, keep_vba=keep_vba
+            )
             wb.template = False
             tpl_persons, tpl_threaded, _ = await asyncio.to_thread(
                 extract_workbook_comments_from_zip, tpl
@@ -325,7 +346,9 @@ class ExcelIOMixin:
             from utils.config import assert_safe_zip_size
 
             assert_safe_zip_size(resolved)
-            wb = await asyncio.to_thread(load_workbook, str(resolved), keep_vba=keep_vba)
+            wb, _ = await asyncio.to_thread(
+                load_workbook_scenario_safe, resolved, keep_vba=keep_vba
+            )
             src_persons, src_threaded, _ = await asyncio.to_thread(
                 extract_workbook_comments_from_zip, resolved
             )
@@ -528,6 +551,9 @@ class ExcelIOMixin:
                 tc_map = getattr(wb, "_m365_threaded_comments", None)
                 if isinstance(tc_map, dict) and resolved_old in tc_map:
                     tc_map[ws.title] = tc_map.pop(resolved_old)
+                sc_map = getattr(wb, "_m365_scenarios", None)
+                if isinstance(sc_map, dict) and resolved_old in sc_map:
+                    sc_map[ws.title] = sc_map.pop(resolved_old)
             self._sync_metadata(entry)
             await self._save_working_copy(entry, sheet_names=affected_sheets)
             names = list(wb.sheetnames)
@@ -554,6 +580,9 @@ class ExcelIOMixin:
             tc_map = getattr(wb, "_m365_threaded_comments", None)
             if isinstance(tc_map, dict):
                 tc_map.pop(resolved_name, None)
+            sc_map = getattr(wb, "_m365_scenarios", None)
+            if isinstance(sc_map, dict):
+                sc_map.pop(resolved_name, None)
             del_low = resolved_name.lower()
             del_q_low = resolved_name.replace("'", "''").lower()
             affected_after_delete: List[str] = []
@@ -1112,7 +1141,9 @@ class ExcelIOMixin:
                     ws_eval = None
                     if can_read_cache:
                         try:
-                            wb_eval = load_workbook(str(working_path), data_only=True, read_only=True)
+                            wb_eval, _ = load_workbook_scenario_safe(
+                                working_path, data_only=True, read_only=True
+                            )
                             if ws.title in wb_eval.sheetnames:
                                 ws_eval = wb_eval[ws.title]
                         except Exception:

@@ -1492,9 +1492,10 @@ async def inspect_workbook(
     include_evaluated: bool = True,
     include_styles: bool = False,
     include_comments: bool = False,
+    include_scenarios: bool = False,
     sections: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
-    """Inspect all (or selected via sheet_names) sheets in ONE call. Pass sections (subset of ['sheet_meta','styles','images','merges','tables','values','formulas','comments']) for compact targeted audits without spilling large value grids; pass include_styles=True for native style profiles or include_comments=True for clean Notes & Threaded Comments."""
+    """Inspect all (or selected via sheet_names) sheets in ONE call. Pass sections (subset of ['sheet_meta','styles','images','merges','tables','values','formulas','comments','scenarios']) for compact targeted audits without spilling large value grids; pass include_styles=True for native style profiles, include_comments=True for clean Notes & Threaded Comments, or include_scenarios=True for Scenario Manager entries."""
     try:
         return await excel.inspect_workbook(
             workbook_id=workbook_id,
@@ -1506,6 +1507,7 @@ async def inspect_workbook(
             include_evaluated=include_evaluated,
             include_styles=include_styles,
             include_comments=include_comments,
+            include_scenarios=include_scenarios,
             sections=sections,
         )
     except Exception as exc:
@@ -1718,7 +1720,7 @@ async def batch_format_workbook(
     operations: Optional[List[Dict[str, Any]]] = None,
     verbose: Optional[bool] = None,
 ) -> Dict[str, Any]:
-    """Batch-format worksheets and manage cell comments/notes in one call (workbook_id auto-resolves if 1 active). Supports workbook-level sheet_order/active_sheet and replace_colors, multi-range 'ranges': [...] rules, slice keys in column_widths ('L:AY') and row_heights ('12:19'), comments/notes (add/update/reply/resolve/delete; default type='note' or 'threaded'), list clone_images_from, fonts, fills, borders/box_border, alignment/wrap_text/shrink_to_fit/indent/text_rotation, clear_formatting, number_formats, freeze_panes, show_gridlines, tab_color, auto_filter, zoom, page_setup, conditional_formatting, merge_cells/unmerge_cells, hidden_rows/columns, row_groups/column_groups, copy_style_from (with target_range tiling), and auto_color_financial_model. Pass verbose=False for a compact summary."""
+    """Batch-format worksheets and manage cell comments/notes and Scenario Manager entries in one call (workbook_id auto-resolves if 1 active). Supports workbook-level sheet_order/active_sheet and replace_colors, multi-range 'ranges': [...] rules, slice keys in column_widths ('L:AY') and row_heights ('12:19'), comments/notes (add/update/reply/resolve/delete; default type='note' or 'threaded'), Scenario Manager (scenarios CRUD, copy_scenarios_from backup restore, apply_scenario native switch), list clone_images_from, fonts, fills, borders/box_border, alignment/wrap_text/shrink_to_fit/indent/text_rotation, clear_formatting, number_formats, freeze_panes, show_gridlines, tab_color, auto_filter, zoom, page_setup, conditional_formatting, merge_cells/unmerge_cells, hidden_rows/columns, row_groups/column_groups, copy_style_from (with target_range tiling), and auto_color_financial_model. Pass verbose=False for a compact summary."""
     try:
         return await excel.batch_format_workbook(
             workbook_id=workbook_id, operations=operations, verbose=verbose
