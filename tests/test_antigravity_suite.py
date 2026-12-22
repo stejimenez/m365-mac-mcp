@@ -246,3 +246,126 @@ def test_sjr_agwsofficeinit_workspace_guards_and_hidden_rule_generation(tmp_path
     assert "EXECUTIVE M365 OFFICE & OPERATIONS WORK AGENT" in exec_rule
     assert "skill_name=" not in exec_rule
     assert "word-ppt-365-mcp-sjr" not in exec_rule
+
+
+def test_antigravity_settings_apps_validation_atomic_0600_and_annotations(tmp_path):
+    """Verify both Settings MCP Apps enforce validation, atomic 0600 writes with .bak, symlink refusal, and ToolAnnotations."""
+    import asyncio
+    import pytest
+
+    specs = [
+        (
+            "excel-365-mac-mcp-sjr",
+            "excel",
+            "EXCEL,COMPACT",
+            "EXCEL",
+            {"open_excel_mcp_settings", "get_excel_mcp_settings"},
+            "save_excel_mcp_settings",
+        ),
+        (
+            "word-ppt-365-mcp-sjr",
+            "word-ppt",
+            "WORD,POWERPOINT",
+            "WORD",
+            {"open_word_ppt_mcp_settings", "get_word_ppt_mcp_settings"},
+            "save_word_ppt_mcp_settings",
+        ),
+    ]
+
+    for slug, srv_key, init_profile, updated_profile, ro_tools, save_tool in specs:
+        app_dir = ANTIGRAVITY_DIR / "plugins" / slug / "app"
+        cfg_file = tmp_path / slug / "mcp_config.json"
+        cfg_file.parent.mkdir(parents=True, exist_ok=True)
+        cfg_file.write_text(
+            json.dumps(
+                {
+                    "mcpServers": {
+                        srv_key: {
+                            "command": sys.executable,
+                            "args": ["src/m365_mac_mcp_server.py"],
+                            "timeoutSeconds": 90,
+                            "env": {
+                                "M365_MCP_MODE": "frontier",
+                                "M365_MCP_PROFILE": init_profile,
+                                "CUSTOM_UNMANAGED_FLAG": "keep-me",
+                            },
+                        }
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        # Isolate settings_core import per plugin app directory
+        sys.modules.pop("settings_core", None)
+        orig_path = list(sys.path)
+        sys.path.insert(0, str(app_dir))
+        try:
+            core = _load_module(f"settings_core_fn_{slug}", app_dir / "settings_core.py")
+            sys.modules["settings_core"] = core
+            srv_mod = _load_module(f"settings_server_{slug}", app_dir / "server.py")
+
+            # 1. Valid save preserves unmanaged env, rotates .bak, and enforces 0600 permissions
+            saved = core.save_settings(
+                {
+                    "timeoutSeconds": 120,
+                    "M365_MCP_MODE": "standard",
+                    "M365_MCP_PROFILE": updated_profile,
+                    "M365_MCP_LOG_LEVEL": "WARNING",
+                },
+                home_dir=tmp_path,
+                config_path=cfg_file,
+                projects_dir=tmp_path,
+            )
+            assert saved["ok"] is True
+            assert saved["server"]["timeoutSeconds"] == 120
+            assert saved["server"]["M365_MCP_PROFILE"] == updated_profile
+            assert stat.S_IMODE(cfg_file.stat().st_mode) == 0o600
+            persisted = json.loads(cfg_file.read_text(encoding="utf-8"))
+            assert persisted["mcpServers"][srv_key]["env"]["CUSTOM_UNMANAGED_FLAG"] == "keep-me"
+            baks = list(cfg_file.parent.glob(f".{cfg_file.name}.*.bak"))
+            assert len(baks) == 1 and stat.S_IMODE(baks[0].stat().st_mode) == 0o600
+
+            # 2. Invalid mode / profile rejected cleanly before touching disk
+            with pytest.raises(ValueError, match="Invalid"):
+                core.save_settings(
+                    {"M365_MCP_MODE": "invalid_mode", "M365_MCP_PROFILE": updated_profile},
+                    home_dir=tmp_path,
+                    config_path=cfg_file,
+                    projects_dir=tmp_path,
+                )
+
+            # 3. Symlinked mcp_config.json refused cleanly
+            link_cfg = tmp_path / slug / "symlink_config.json"
+            link_cfg.symlink_to(cfg_file)
+            with pytest.raises(PermissionError, match="symlinked"):
+                core.save_settings(
+                    {"M365_MCP_MODE": "frontier", "M365_MCP_PROFILE": init_profile},
+                    home_dir=tmp_path,
+                    config_path=link_cfg,
+                    projects_dir=tmp_path,
+                )
+
+            # 4. MCP server registers accurate ToolAnnotations on all 3 tools
+            def _ann_flag(ann_obj, snake: str, camel: str):
+                val = getattr(ann_obj, snake, None)
+                return val if val is not None else getattr(ann_obj, camel, None)
+
+            app_srv = srv_mod.build_server(
+                home_dir=tmp_path, config_path=cfg_file, projects_dir=tmp_path
+            )
+            tools = {t.name: t for t in asyncio.run(app_srv.list_tools())}
+            for tname in ro_tools:
+                ann = tools[tname].annotations
+                assert ann is not None
+                assert _ann_flag(ann, "read_only_hint", "readOnlyHint") is True
+                assert _ann_flag(ann, "destructive_hint", "destructiveHint") is False
+            save_ann = tools[save_tool].annotations
+            assert save_ann is not None
+            assert _ann_flag(save_ann, "read_only_hint", "readOnlyHint") is False
+            assert _ann_flag(save_ann, "destructive_hint", "destructiveHint") is False
+            assert _ann_flag(save_ann, "idempotent_hint", "idempotentHint") is True
+        finally:
+            sys.path[:] = orig_path
+            sys.modules.pop("settings_core", None)
+

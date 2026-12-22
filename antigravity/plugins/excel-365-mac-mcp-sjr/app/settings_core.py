@@ -96,10 +96,12 @@ def _resolve_roots(
 ) -> tuple[Path, Path, Path]:
     home = (home_dir or Path.home()).expanduser().resolve()
     cfg_root = home / ".gemini" / "config"
-    cfg_file = (
+    raw_cfg = (
         config_path
         or (cfg_root / "plugins" / PLUGIN_DIRNAME / "mcp_config.json")
-    ).expanduser().resolve()
+    ).expanduser()
+    # Resolve parent without dereferencing leaf so is_symlink() catches symlinked mcp_config.json
+    cfg_file = raw_cfg.parent.resolve() / raw_cfg.name
     projs = (projects_dir or (cfg_root / "projects")).expanduser().resolve()
     return home, cfg_file, projs
 

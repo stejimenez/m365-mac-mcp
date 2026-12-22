@@ -26,6 +26,11 @@ SRC_DIR = str(Path(__file__).resolve().parent)
 if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
 
+try:
+    from __init__ import __version__ as _SERVER_VERSION
+except ImportError:
+    from src import __version__ as _SERVER_VERSION  # type: ignore
+
 # Compatible with MCP Python SDK v2 (MCPServer) and v1 (FastMCP)
 try:
     from mcp.server import MCPServer as _ServerClass
@@ -195,6 +200,96 @@ class _M365MCPServer(_ServerClass):  # type: ignore[misc,valid-type]
                 return f"mcp_session_{id(inner_outbound)}"
             return f"mcp_session_{id(conn)}"
         return f"mcp_session_{id(session)}"
+
+    def _coerce_local_llm_arguments(
+        self, tool_name: str, arguments: Optional[Dict[str, Any]]
+    ) -> Dict[str, Any]:
+        """Coerce common local-LLM (Qwen/Gemma/LM Studio/Bionic) JSON argument quirks safely before Pydantic validation.
+
+        Handles:
+        - JSON-encoded strings for array, object, or untyped container parameters (e.g. operations='[...]', sheet_order='["A","B"]', cells='{...}')
+        - Single dict passed where a list of dicts is expected (e.g. operations={'sheet_order': [...]})
+        - Single string passed where an array of strings is expected (e.g. sheet_names='Income Statement')
+        - Stringified booleans ('true'/'false') and integers ('50') for boolean/integer schema fields
+        """
+        if not isinstance(arguments, dict) or not arguments:
+            return arguments if isinstance(arguments, dict) else {}
+        tool_mgr = getattr(self, "_tool_manager", None)
+        tools_map = getattr(tool_mgr, "_tools", None)
+        tool_obj = tools_map.get(tool_name) if isinstance(tools_map, dict) else None
+        schema = getattr(tool_obj, "parameters", None) if tool_obj is not None else None
+        props = schema.get("properties") if isinstance(schema, dict) else None
+        if not isinstance(props, dict):
+            return arguments
+
+        coerced: Optional[Dict[str, Any]] = None
+        for key, val in arguments.items():
+            prop = props.get(key)
+            if not isinstance(prop, dict) or val is None:
+                continue
+            ptype = prop.get("type")
+            new_val = val
+
+            if ptype == "array":
+                items = prop.get("items") if isinstance(prop.get("items"), dict) else {}
+                item_type = items.get("type")
+                if isinstance(val, str):
+                    s = val.strip()
+                    if s.startswith("[") or s.startswith("{"):
+                        try:
+                            parsed = json.loads(s)
+                            if isinstance(parsed, list):
+                                new_val = parsed
+                            elif isinstance(parsed, dict) and item_type == "object":
+                                new_val = [parsed]
+                        except (ValueError, TypeError):
+                            pass
+                    elif item_type == "string" and s:
+                        new_val = [val]
+                elif isinstance(val, dict) and item_type == "object":
+                    new_val = [val]
+            elif ptype == "object":
+                if isinstance(val, str) and val.strip().startswith("{"):
+                    try:
+                        parsed = json.loads(val.strip())
+                        if isinstance(parsed, dict):
+                            new_val = parsed
+                    except (ValueError, TypeError):
+                        pass
+            elif ptype is None:
+                # Untyped Any container (for example, cells in excel_live_batch_write_cells)
+                if isinstance(val, str):
+                    s = val.strip()
+                    if s.startswith("[") or s.startswith("{"):
+                        try:
+                            parsed = json.loads(s)
+                            if isinstance(parsed, (list, dict)):
+                                new_val = parsed
+                        except (ValueError, TypeError):
+                            pass
+            elif ptype == "boolean" and isinstance(val, str):
+                low = val.strip().lower()
+                if low in ("true", "1", "yes"):
+                    new_val = True
+                elif low in ("false", "0", "no"):
+                    new_val = False
+            elif ptype == "integer" and isinstance(val, str):
+                s = val.strip()
+                if re.fullmatch(r"[+-]?\d+", s):
+                    new_val = int(s)
+
+            if new_val is not val:
+                if coerced is None:
+                    coerced = dict(arguments)
+                coerced[key] = new_val
+
+        return coerced if coerced is not None else arguments
+
+    async def call_tool(
+        self, name: str, arguments: Optional[Dict[str, Any]] = None, *args: Any, **kwargs: Any
+    ) -> Any:
+        normalized_args = self._coerce_local_llm_arguments(name, arguments or {})
+        return await super().call_tool(name, normalized_args, *args, **kwargs)
 
     async def _handle_call_tool(self, ctx: Any, params: Any) -> Any:
         sess_key = self._extract_session_key(ctx)
@@ -1547,7 +1642,7 @@ async def batch_format_workbook(
     workbook_id: Optional[str] = None,
     operations: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
-    """Batch-format worksheets in one call. workbook_id auto-resolves if 1 workbook is active. Supports workbook-level sheet_order & active_sheet (lossless tab reorder + activeTab/tabSelected sync, no sheet_name required), fonts, fills, borders (per-side + box_border), alignment (horizontal/horizontal_alignment/'alignment':'center', vertical/vertical_alignment, wrap_text, shrink_to_fit, indent, text_rotation), clear_formatting, number_formats, column_widths, row_heights, freeze_panes, show_gridlines, tab_color, auto_filter, zoom, page_setup (print_title_rows/fit_to_width/print_area), conditional_formatting (cell_is/contains_text/formula/color_scale/data_bar), merge_cells/unmerge_cells, hidden_rows/hidden_columns, row_groups/column_groups (outline 1-2-3 buttons), copy_style_from (clone native range styles), and clone_images_from (fixed-size floating AbsoluteAnchor by default with auto-deduplication, replace_images, anchor_mode, anchor, width_px/height_px). For range rules, ALWAYS include explicit 'sheet_name'."""
+    """Batch-format worksheets in one call (workbook_id auto-resolves if 1 active). Supports workbook-level sheet_order/active_sheet (no sheet_name needed), fonts, fills, borders/box_border, alignment/wrap_text/shrink_to_fit/indent/text_rotation, clear_formatting, number_formats, column_widths, row_heights, freeze_panes, show_gridlines, tab_color, auto_filter, zoom, page_setup, conditional_formatting, merge_cells/unmerge_cells, hidden_rows/columns, row_groups/column_groups, copy_style_from, clone_images_from (AbsoluteAnchor + dedup/replace_images), and auto_color_financial_model. Include sheet_name on range rules."""
     try:
         return await excel.batch_format_workbook(
             workbook_id=workbook_id, operations=operations
@@ -2414,7 +2509,7 @@ async def check_office_status(
             profile_info["restrict_write_to_project_dir"] = True
         payload: Dict[str, Any] = {
             "status": "running",
-            "server_version": "3.3.0",
+            "server_version": _SERVER_VERSION,
             "word_available": versions["word"]["installed"],
             "excel_available": versions["excel"]["installed"],
             "powerpoint_available": versions["powerpoint"]["installed"],

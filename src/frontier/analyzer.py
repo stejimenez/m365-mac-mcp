@@ -27,7 +27,7 @@ from frontier.dependency_graph import build_dependency_graph, trace_cell_depende
 from frontier.snapshot_cache import FrontierSnapshotCache, SheetSnapshot, WorkbookSnapshot
 from utils.config import DEFAULT_CONFIG
 from utils.logger import setup_logger
-from utils.validators import sanitize_for_json
+from utils.validators import match_sheet_name, sanitize_for_json
 
 logger = setup_logger(__name__)
 
@@ -88,25 +88,23 @@ _CALC_ROW_KEYWORDS = (
 def _resolve_target_sheets(
     snapshot: WorkbookSnapshot, sheet_names: Optional[Sequence[str]]
 ) -> Tuple[List[SheetSnapshot], List[str]]:
-    """Match requested sheet_names (exact then case-insensitive) preserving order."""
+    """Match requested sheet_names (exact-first, then trimmed, then case-insensitive) preserving order."""
     if not sheet_names:
         return [snapshot.sheets[s] for s in snapshot.sheet_order], []
 
-    exact_map = snapshot.sheets
-    lower_map = {s.strip().lower(): snapshot.sheets[s] for s in snapshot.sheet_order}
     matched: List[SheetSnapshot] = []
     missing: List[str] = []
     seen: set[str] = set()
     for raw in sheet_names:
-        req = str(raw).strip()
-        if not req:
+        raw_str = str(raw)
+        if not raw_str.strip():
             continue
-        hit = exact_map.get(req) or lower_map.get(req.lower())
-        if hit is None:
-            missing.append(req)
-        elif hit.name not in seen:
-            matched.append(hit)
-            seen.add(hit.name)
+        hit_name = match_sheet_name(raw_str, snapshot.sheet_order)
+        if hit_name is None:
+            missing.append(raw_str.strip())
+        elif hit_name not in seen:
+            matched.append(snapshot.sheets[hit_name])
+            seen.add(hit_name)
     if not matched:
         raise ValueError(
             f"None of the requested sheet_names {list(sheet_names)} matched. "

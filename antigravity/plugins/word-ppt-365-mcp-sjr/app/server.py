@@ -109,6 +109,12 @@ def build_server(
         name="get_word_ppt_mcp_settings",
         title="Get Word and PPT MCP Settings",
         description="App-only tool to reload current Sjr Word and PPT 365 MCP settings from disk.",
+        annotations=ToolAnnotations(
+            readOnlyHint=True,
+            destructiveHint=False,
+            idempotentHint=True,
+            openWorldHint=False,
+        ),
         meta=_APP_ONLY_META,
     )
     def get_word_ppt_mcp_settings() -> CallToolResult:
@@ -124,6 +130,12 @@ def build_server(
         name="save_word_ppt_mcp_settings",
         title="Save Word and PPT MCP Settings",
         description="App-only tool to validate and atomically write (0600) word-ppt-365-mcp-sjr/mcp_config.json.",
+        annotations=ToolAnnotations(
+            readOnlyHint=False,
+            destructiveHint=False,
+            idempotentHint=True,
+            openWorldHint=False,
+        ),
         meta=_APP_ONLY_META,
     )
     def save_word_ppt_mcp_settings(settings: dict[str, Any]) -> CallToolResult:

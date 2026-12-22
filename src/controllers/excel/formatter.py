@@ -36,7 +36,13 @@ from utils.sheet_layout import (
     is_per_unit_label,
     resolve_workbook_magnitude,
 )
-from utils.validators import sanitize_for_json, validate_cell_ref, validate_range_ref
+from utils.validators import (
+    match_sheet_name,
+    resolve_sheet_name,
+    sanitize_for_json,
+    validate_cell_ref,
+    validate_range_ref,
+)
 
 logger = setup_logger(__name__)
 
@@ -224,31 +230,6 @@ class ExcelFormatterMixin:
         })
 
     @classmethod
-    def _resolve_sheet_title(
-        cls,
-        raw_name: Any,
-        sheet_names: List[str],
-    ) -> str:
-        """Resolve a requested sheet name exact-first, then .strip(), then .strip().lower()."""
-        if not isinstance(raw_name, str) or not raw_name.strip():
-            raise ValueError(
-                f"Worksheet name must be a non-empty string. Available sheets: {sheet_names}"
-            )
-        if raw_name in sheet_names:
-            return raw_name
-        trimmed = raw_name.strip()
-        for existing in sheet_names:
-            if existing.strip() == trimmed:
-                return existing
-        low = trimmed.lower()
-        for existing in sheet_names:
-            if existing.strip().lower() == low:
-                return existing
-        raise ValueError(
-            f"Worksheet '{raw_name}' not found. Available sheets: {sheet_names}"
-        )
-
-    @classmethod
     def _apply_sheet_order(
         cls,
         wb: Any,
@@ -265,7 +246,7 @@ class ExcelFormatterMixin:
             ordered = []
             seen = set()
             for raw_name in sheet_order:
-                resolved = cls._resolve_sheet_title(raw_name, current_names)
+                resolved = resolve_sheet_name(raw_name, current_names)
                 if resolved not in seen:
                     ordered.append(sheet_map[resolved])
                     seen.add(resolved)
@@ -277,7 +258,7 @@ class ExcelFormatterMixin:
         new_names = [ws.title for ws in wb._sheets]
         target_idx = 0
         if active_sheet is not None:
-            resolved_active = cls._resolve_sheet_title(active_sheet, new_names)
+            resolved_active = resolve_sheet_name(active_sheet, new_names)
             target_idx = new_names.index(resolved_active)
 
         wb.active = target_idx
@@ -429,8 +410,6 @@ class ExcelFormatterMixin:
             req_sheet = self._extract_batch_sheet_name(op)
             # Extract sheet prefix from embedded 'Sheet!A1:B2' range if sheet_name was omitted
             if not req_sheet:
-                trimmed_sheets = {s.strip(): s for s in all_sheet_names}
-                lower_sheets = {s.strip().lower(): s for s in all_sheet_names}
                 for rk in ("range", "cells", "cell_range", "range_ref"):
                     rv = op.get(rk)
                     if isinstance(rv, str) and "!" in rv and "," not in rv:
@@ -439,11 +418,7 @@ class ExcelFormatterMixin:
                         if sp.strip().startswith("'") and sp.strip().endswith("'") and len(sp.strip()) >= 2:
                             sp_q = sp.strip()
                             sp = sp_q[1:-1].replace("''", "'")
-                        resolved_sp = (
-                            sp
-                            if sp in all_sheet_names
-                            else (trimmed_sheets.get(sp.strip()) or lower_sheets.get(sp.strip().lower()))
-                        )
+                        resolved_sp = match_sheet_name(sp, all_sheet_names)
                         if resolved_sp:
                             req_sheet = resolved_sp
                             op["sheet_name"] = resolved_sp

@@ -544,6 +544,43 @@ def has_invalid_excel_formula_quotes(formula: str) -> bool:
     return False
 
 
+def match_sheet_name(raw_name: Any, sheet_names: List[str]) -> Optional[str]:
+    """Match a worksheet name exact-first, then .strip(), then .strip().lower(); returns None if unmatched."""
+    if not isinstance(raw_name, str) or not raw_name.strip():
+        return None
+    if raw_name in sheet_names:
+        return raw_name
+    trimmed = raw_name.strip()
+    for existing in sheet_names:
+        if existing.strip() == trimmed:
+            return existing
+    low = trimmed.lower()
+    for existing in sheet_names:
+        if existing.strip().lower() == low:
+            return existing
+    return None
+
+
+def resolve_sheet_name(
+    raw_name: Any,
+    sheet_names: List[str],
+    *,
+    context: str = "",
+) -> str:
+    """Resolve a worksheet name exact-first, then .strip(), then .strip().lower(), raising ValueError on miss."""
+    suffix = f" in {context}" if context else ""
+    if not isinstance(raw_name, str) or not raw_name.strip():
+        raise ValueError(
+            f"Worksheet name must be a non-empty string{suffix}. Available sheets: {sheet_names}"
+        )
+    matched = match_sheet_name(raw_name, sheet_names)
+    if matched is not None:
+        return matched
+    raise ValueError(
+        f"Worksheet '{raw_name}' not found{suffix}. Available sheets: {sheet_names}"
+    )
+
+
 def atomic_save_via_temp(save_fn, target_path: Path) -> None:
     """Write via a sibling temp file and atomically swap into target_path via os.replace().
 

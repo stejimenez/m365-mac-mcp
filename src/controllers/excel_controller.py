@@ -24,6 +24,7 @@ from integrations.applescript_bridge import AppleScriptBridge
 from utils.config import get_temp_root
 from utils.handle_store import HandleLockMixin
 from utils.logger import setup_logger
+from utils.validators import resolve_sheet_name
 
 logger = setup_logger(__name__)
 
@@ -118,22 +119,7 @@ class ExcelController(
         wb = entry["workbook_object"]
         if not sheet_name:
             return wb.active
-        # 1. Exact unmodified match first (preserves native leading/trailing spaces)
-        if sheet_name in wb.sheetnames:
-            return wb[sheet_name]
-        # 2. Whitespace-trimmed exact match
-        trimmed = str(sheet_name).strip()
-        for existing in wb.sheetnames:
-            if existing.strip() == trimmed:
-                return wb[existing]
-        # 3. Case-insensitive trimmed match
-        low = trimmed.lower()
-        for existing in wb.sheetnames:
-            if existing.strip().lower() == low:
-                return wb[existing]
-        raise ValueError(
-            f"Worksheet '{sheet_name}' not found. Available sheets: {wb.sheetnames}"
-        )
+        return wb[resolve_sheet_name(sheet_name, list(wb.sheetnames))]
 
     async def _save_working_copy(self, entry: Dict[str, Any]) -> None:
         """Mark workbook dirty in memory; defer disk serialization until save_workbook."""

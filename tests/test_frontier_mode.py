@@ -560,5 +560,42 @@ async def test_frontier_array_formula_and_empty_string_stability(tmp_path: Path)
     assert diff["unchanged_sheets"] == ["Model"]
 
 
+@pytest.mark.asyncio
+async def test_frontier_in_memory_snapshot_serializes_with_workbook_lock():
+    """FrontierSnapshotCache.get_snapshot holds _get_wb_lock so in-memory snapshots cannot race with mutations."""
+    import asyncio
+    from frontier.snapshot_cache import FrontierSnapshotCache
+
+    excel = ExcelController()
+    created = await excel.create_workbook(title="Lock Check", sheet_name="Inputs")
+    wid = created["workbook_id"]
+    cache = FrontierSnapshotCache()
+    try:
+        wb_lock = excel._get_wb_lock(wid)
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def _hold_lock():
+            async with wb_lock:
+                entered.set()
+                await release.wait()
+
+        holder = asyncio.create_task(_hold_lock())
+        await entered.wait()
+
+        snap_task = asyncio.create_task(cache.get_snapshot(excel, workbook_id=wid))
+        await asyncio.sleep(0.05)
+        assert not snap_task.done(), "get_snapshot must wait for workbook mutation lock"
+
+        release.set()
+        await holder
+        snap, hit = await snap_task
+        assert hit is False
+        assert snap.sheet_order == ["Inputs"]
+    finally:
+        await excel.close_workbook(wid)
+
+
+
 
 

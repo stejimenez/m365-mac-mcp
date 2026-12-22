@@ -53,7 +53,7 @@ def _format_summary(state: dict[str, Any]) -> str:
     return (
         f"Excel MCP Settings (v{state.get('version', settings_core.VERSION)}): "
         f"{srv.get('M365_MCP_MODE', 'frontier')} / {srv.get('M365_MCP_PROFILE', 'EXCEL,COMPACT')} "
-        f"({srv.get('estimatedTools', 30)} tools), req={srv.get('timeoutSeconds', 90)}s, "
+        f"({srv.get('estimatedTools', 32)} tools), req={srv.get('timeoutSeconds', 90)}s, "
         f"osascript={srv.get('M365_MCP_APPLESCRIPT_TIMEOUT', '30')}s, "
         f"bg={srv.get('M365_MCP_BACKGROUND_MODE', 'no_focus')}. "
         "After saving changes, toggle Sjr Excel 365 Mac MCP Off -> On (or click Restart under MCP Servers) to apply."
@@ -109,6 +109,12 @@ def build_server(
         name="get_excel_mcp_settings",
         title="Get Excel MCP Settings",
         description="App-only tool to reload current Sjr Excel 365 Mac MCP settings from disk.",
+        annotations=ToolAnnotations(
+            readOnlyHint=True,
+            destructiveHint=False,
+            idempotentHint=True,
+            openWorldHint=False,
+        ),
         meta=_APP_ONLY_META,
     )
     def get_excel_mcp_settings() -> CallToolResult:
@@ -124,6 +130,12 @@ def build_server(
         name="save_excel_mcp_settings",
         title="Save Excel MCP Settings",
         description="App-only tool to validate and atomically write (0600) excel-365-mac-mcp-sjr/mcp_config.json.",
+        annotations=ToolAnnotations(
+            readOnlyHint=False,
+            destructiveHint=False,
+            idempotentHint=True,
+            openWorldHint=False,
+        ),
         meta=_APP_ONLY_META,
     )
     def save_excel_mcp_settings(settings: dict[str, Any]) -> CallToolResult:

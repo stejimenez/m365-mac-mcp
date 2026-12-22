@@ -16,6 +16,7 @@ from utils.validators import (
     get_grant_access_timeout,
     is_within_trusted_project_dir,
     resolve_file_path,
+    resolve_sheet_name,
     sanitize_for_json,
 )
 
@@ -786,35 +787,20 @@ class AppleScriptExcelCoreMixin:
                 f"No worksheets found in live workbook '{target_wb or 'active workbook'}'"
             )
 
-        def _resolve_live_name(raw_name: Any) -> str:
-            if not isinstance(raw_name, str) or not raw_name.strip():
-                raise ValueError(
-                    f"Worksheet name must be a non-empty string. Available live sheets: {existing_sheets}"
-                )
-            if raw_name in existing_sheets:
-                return raw_name
-            trimmed = raw_name.strip()
-            for existing in existing_sheets:
-                if existing.strip() == trimmed:
-                    return existing
-            low = trimmed.lower()
-            for existing in existing_sheets:
-                if existing.strip().lower() == low:
-                    return existing
-            raise ValueError(
-                f"Worksheet '{raw_name}' not found in live workbook '{target_wb}'. "
-                f"Available live sheets: {existing_sheets}"
-            )
-
+        live_ctx = f"live workbook '{target_wb}'"
         resolved_order: List[str] = []
         seen = set()
         for raw_name in sheet_order:
-            resolved = _resolve_live_name(raw_name)
+            resolved = resolve_sheet_name(raw_name, existing_sheets, context=live_ctx)
             if resolved not in seen:
                 resolved_order.append(resolved)
                 seen.add(resolved)
 
-        resolved_active = _resolve_live_name(active_sheet) if active_sheet is not None else ""
+        resolved_active = (
+            resolve_sheet_name(active_sheet, existing_sheets, context=live_ctx)
+            if active_sheet is not None
+            else ""
+        )
         bg_mode = get_background_mode()
         order_payload = _US.join(resolved_order)
 

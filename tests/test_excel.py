@@ -915,5 +915,53 @@ async def test_batch_format_workbook_sheet_order_and_active_tab_sync(tmp_path):
     assert wb_re["Executive DCF Scorecard"]["B1"].value == "='Income Statement'!B1"
 
 
+@pytest.mark.asyncio
+async def test_worksheet_crud_trailing_space_and_set_active_syncs_tab_selected(tmp_path):
+    """set_active_worksheet, rename_worksheet, and delete_worksheet resolve trailing-space names and keep activeTab/tabSelected synced."""
+    from openpyxl import Workbook, load_workbook
+
+    src = tmp_path / "crud_src.xlsx"
+    out = tmp_path / "crud_out.xlsx"
+
+    wb_in = Workbook()
+    ws0 = wb_in.active
+    ws0.title = "Summary"
+    ws1 = wb_in.create_sheet("Unit Forecast (S-Curve) ")
+    ws2 = wb_in.create_sheet("Scratch ")
+    for ws in wb_in.worksheets:
+        ws.views.sheetView[0].tabSelected = True
+    wb_in.save(str(src))
+
+    excel = ExcelController()
+    opened = await excel.open_workbook(str(src))
+    wid = opened["workbook_id"]
+    try:
+        # Trimmed lookup works on set_active_worksheet and clears multi-tab selection
+        act = await excel.set_active_worksheet(wid, "Unit Forecast (S-Curve)")
+        assert act["active_sheet"] == "Unit Forecast (S-Curve) "
+
+        # Trimmed lookup works on rename_worksheet and delete_worksheet
+        ren = await excel.rename_worksheet(wid, "Unit Forecast (S-Curve)", "Unit Forecast")
+        assert ren["old_name"] == "Unit Forecast (S-Curve) "
+        assert ren["new_name"] == "Unit Forecast"
+
+        dele = await excel.delete_worksheet(wid, "scratch")
+        assert dele["deleted_sheet"] == "Scratch "
+
+        # Re-set active tab cleanly before save
+        act2 = await excel.set_active_worksheet(wid, "Unit Forecast")
+        assert act2["active_sheet"] == "Unit Forecast"
+        await excel.save_workbook(wid, str(out))
+    finally:
+        await excel.close_workbook(wid)
+
+    wb_re = load_workbook(str(out))
+    assert wb_re.sheetnames == ["Summary", "Unit Forecast"]
+    assert wb_re.active.title == "Unit Forecast"
+    assert wb_re.views[0].activeTab == 1
+    assert [ws.views.sheetView[0].tabSelected for ws in wb_re.worksheets] == [False, True]
+
+
+
 
 

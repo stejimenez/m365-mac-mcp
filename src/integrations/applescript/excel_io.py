@@ -1035,7 +1035,15 @@ class AppleScriptExcelIOMixin:
             bg_rgb = _hex_to_rgb_csv(raw_bg)
             if bg_rgb:
                 tokens.append(f"bg={bg_rgb}")
-            raw_ha = merged.get("horizontal", merged.get("align"))
+            raw_ha = merged.get(
+                "horizontal",
+                merged.get(
+                    "horizontal_alignment",
+                    merged.get("align", merged.get("h_align")),
+                ),
+            )
+            if raw_ha is None and isinstance(merged.get("alignment"), str):
+                raw_ha = merged["alignment"]
             if raw_ha:
                 ha_low = str(raw_ha).strip().lower()
                 if ha_low == "middle":
@@ -1047,6 +1055,23 @@ class AppleScriptExcelIOMixin:
                 if raw_wr is not None:
                     tokens.append(f"wr={'1' if raw_wr else '0'}")
             return ";".join(tokens)
+
+        if isinstance(cells, str):
+            raw_cells_str = cells.strip()
+            if raw_cells_str.startswith("[") or raw_cells_str.startswith("{"):
+                import json as _json
+                try:
+                    cells = _json.loads(raw_cells_str)
+                except ValueError as exc:
+                    raise ValueError(f"cells must be valid JSON list or dict: {exc}") from exc
+
+        # Support a single spec dict like {'cell': 'A10', 'value': 'FIXED', 'sheet_name': 'Audit_Log'}
+        if (
+            isinstance(cells, dict)
+            and "value" in cells
+            and any(k in cells for k in ("cell", "cell_ref", "range", "range_ref", "cell_range"))
+        ):
+            cells = [cells]
 
         raw_specs: List[Dict[str, Any]] = []
         if isinstance(cells, dict):

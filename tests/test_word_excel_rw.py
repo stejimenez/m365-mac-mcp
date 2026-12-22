@@ -651,6 +651,132 @@ async def test_excel_live_reorder_sheets_applescript_and_partial_list(monkeypatc
     assert len(captured) == 1
 
 
+@pytest.mark.asyncio
+async def test_local_llm_bionic_cli_argument_coercion_and_standard_parity(monkeypatch, tmp_path: Path):
+    """MCP call_tool coerces Qwen/Gemma/Bionic JSON-string arrays, single-dict ops, single-string lists, and string bools/ints."""
+    def _extract_payload(call_result):
+        if hasattr(call_result, "content"):
+            txt = call_result.content[0].text
+        elif isinstance(call_result, tuple):
+            txt = call_result[0][0].text
+        elif isinstance(call_result, list):
+            txt = call_result[0].text
+        else:
+            txt = str(call_result)
+        return json.loads(txt)
+
+    created = await server.create_workbook(
+        title="Local Model Test",
+        sheet_names=["Income Statement", "Assumptions"],
+    )
+    wb_id = created["workbook_id"]
+    try:
+        # 1. batch_format_workbook with operations as a JSON-encoded string (Qwen/Gemma quirk)
+        res_str_ops = _extract_payload(
+            await server.mcp.call_tool(
+                "batch_format_workbook",
+                {
+                    "workbook_id": wb_id,
+                    "operations": json.dumps(
+                        [{"sheet_order": ["Assumptions", "Income Statement"], "active_sheet": "Assumptions"}]
+                    ),
+                },
+            )
+        )
+        assert res_str_ops["status"] == "success"
+        assert res_str_ops["sheet_order"] == ["Assumptions", "Income Statement"]
+        assert res_str_ops["active_sheet"] == "Assumptions"
+
+        # 2. batch_format_workbook with a single dict instead of a 1-element list
+        res_dict_op = _extract_payload(
+            await server.mcp.call_tool(
+                "batch_format_workbook",
+                {
+                    "workbook_id": wb_id,
+                    "operations": {"sheet_name": "Assumptions", "tab_color": "#1F4E78"},
+                },
+            )
+        )
+        assert res_dict_op["status"] == "success"
+        assert res_dict_op["sheets_formatted"] == 1
+
+        # 3. inspect_workbook with single string sheet_names, string bool include_styles, string int max_rows_per_sheet
+        insp = _extract_payload(
+            await server.mcp.call_tool(
+                "inspect_workbook",
+                {
+                    "workbook_id": wb_id,
+                    "sheet_names": "Assumptions",
+                    "include_styles": "true",
+                    "max_rows_per_sheet": "25",
+                },
+            )
+        )
+        assert insp["status"] == "success"
+        assert [s["sheet_name"] for s in insp["sheets"]] == ["Assumptions"]
+        assert "style_profile" in insp["sheets"][0]
+    finally:
+        await server.close_workbook(wb_id)
+
+    # 4. excel_live_reorder_sheets with JSON-encoded string sheet_order
+    async def fake_list_sheets(workbook_name=None):
+        return {
+            "status": "success",
+            "workbook_name": workbook_name or "Model.xlsx",
+            "active_sheet": "Income Statement",
+            "worksheets": ["Income Statement", "Assumptions"],
+            "method": "applescript",
+        }
+
+    async def fake_exec_reorder(script: str, args=None, timeout=None) -> str:
+        us, rs = "\x1f", "\x1e"
+        return f"Model.xlsx{rs}Assumptions{rs}1{rs}Assumptions{us}Income Statement"
+
+    monkeypatch.setattr(server.applescript, "list_live_excel_worksheets", fake_list_sheets)
+    monkeypatch.setattr(server.applescript, "execute_applescript", fake_exec_reorder)
+
+    reord = _extract_payload(
+        await server.mcp.call_tool(
+            "excel_live_reorder_sheets",
+            {"sheet_order": '["Assumptions", "Income Statement"]', "active_sheet": "Assumptions"},
+        )
+    )
+    assert reord["status"] == "success"
+    assert reord["sheet_order"] == ["Assumptions", "Income Statement"]
+
+    # 5. excel_live_batch_write_cells with single spec dict + alignment shorthand + string boolean recalculate
+    captured_live = []
+
+    async def fake_exec_write(script: str, args=None, timeout=None) -> str:
+        captured_live.append(list(args or []))
+        us, rs, gs = "\x1f", "\x1e", "\x1d"
+        return f"Model.xlsx{gs}Audit_Log{us}A10{us}FIXED{gs}0"
+
+    monkeypatch.setattr(server.applescript, "execute_applescript", fake_exec_write)
+    lw = _extract_payload(
+        await server.mcp.call_tool(
+            "excel_live_batch_write_cells",
+            {
+                "cells": json.dumps(
+                    {
+                        "cell": "A10",
+                        "value": "FIXED",
+                        "sheet_name": "Audit_Log",
+                        "alignment": "center",
+                        "bold": True,
+                    }
+                ),
+                "recalculate": "false",
+            },
+        )
+    )
+    assert lw["status"] == "success"
+    assert lw["recalculated"] is False
+    assert "ha=center" in captured_live[0][1]
+    assert "b=1" in captured_live[0][1]
+
+
+
 
 @pytest.mark.asyncio
 async def test_excel_formatting_column_widths_borders_and_no_external_links(tmp_path: Path):

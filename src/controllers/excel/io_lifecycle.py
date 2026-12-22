@@ -38,6 +38,7 @@ from utils.validators import (
     has_invalid_excel_formula_quotes,
     is_within_trusted_project_dir,
     resolve_file_path,
+    resolve_sheet_name,
     sanitize_excel_write_value,
     sanitize_for_json,
 )
@@ -500,21 +501,20 @@ class ExcelIOMixin:
             )
         async with self._get_wb_lock(workbook_id):
             wb = entry["workbook_object"]
-            if old_name not in wb.sheetnames:
-                raise ValueError(f"Worksheet '{old_name}' not found")
-            if any(s.lower() == clean_new.lower() and s != old_name for s in wb.sheetnames):
+            resolved_old = resolve_sheet_name(old_name, list(wb.sheetnames))
+            if any(s.lower() == clean_new.lower() and s != resolved_old for s in wb.sheetnames):
                 raise ValueError(f"Worksheet '{clean_new}' already exists")
 
-            ws = wb[old_name]
-            if old_name != clean_new:
-                if old_name.lower() == clean_new.lower():
+            ws = wb[resolved_old]
+            if resolved_old != clean_new:
+                if resolved_old.lower() == clean_new.lower():
                     ws.title = f"_tmp_{uuid.uuid4().hex[:6]}"
                 ws.title = clean_new
                 for s_ws in wb.worksheets:
                     for cell_obj in s_ws._cells.values():
                         val = cell_obj.value
                         if isinstance(val, str) and val.startswith("=") and "!" in val:
-                            cell_obj.value = self._rewrite_formula_sheet_rename(val, old_name, ws.title)
+                            cell_obj.value = self._rewrite_formula_sheet_rename(val, resolved_old, ws.title)
             self._sync_metadata(entry)
             await self._save_working_copy(entry)
             names = list(wb.sheetnames)
@@ -522,7 +522,7 @@ class ExcelIOMixin:
         return {
             "status": "success",
             "workbook_id": workbook_id,
-            "old_name": old_name,
+            "old_name": resolved_old,
             "new_name": ws.title,
             "worksheets": names,
         }
@@ -532,19 +532,18 @@ class ExcelIOMixin:
         workbook_id = entry["metadata"]["workbook_id"]
         async with self._get_wb_lock(workbook_id):
             wb = entry["workbook_object"]
-            if sheet_name not in wb.sheetnames:
-                raise ValueError(f"Worksheet '{sheet_name}' not found")
+            resolved_name = resolve_sheet_name(sheet_name, list(wb.sheetnames))
             if len(wb.worksheets) <= 1:
                 raise ValueError("Cannot delete the only remaining worksheet in a workbook")
 
-            del wb[sheet_name]
+            del wb[resolved_name]
             self._sync_metadata(entry)
             await self._save_working_copy(entry)
 
         return {
             "status": "success",
             "workbook_id": workbook_id,
-            "deleted_sheet": sheet_name,
+            "deleted_sheet": resolved_name,
             "worksheets": list(wb.sheetnames),
             "active_sheet": wb.active.title,
         }
@@ -552,16 +551,23 @@ class ExcelIOMixin:
     async def set_active_worksheet(self, workbook_id: str, sheet_name: str) -> Dict[str, Any]:
         entry = self._get_entry(workbook_id)
         workbook_id = entry["metadata"]["workbook_id"]
-        wb = entry["workbook_object"]
-        if sheet_name not in wb.sheetnames:
-            raise ValueError(f"Worksheet '{sheet_name}' not found")
-        wb.active = wb.sheetnames.index(sheet_name)
-        self._sync_metadata(entry)
-        await self._save_working_copy(entry)
+        async with self._get_wb_lock(workbook_id):
+            wb = entry["workbook_object"]
+            resolved_name = resolve_sheet_name(sheet_name, list(wb.sheetnames))
+            target_idx = wb.sheetnames.index(resolved_name)
+            wb.active = target_idx
+            if getattr(wb, "views", None):
+                wb.views[0].activeTab = target_idx
+            for idx, ws in enumerate(wb._sheets):
+                if getattr(ws, "views", None) and getattr(ws.views, "sheetView", None):
+                    ws.views.sheetView[0].tabSelected = (idx == target_idx)
+            self._sync_metadata(entry)
+            await self._save_working_copy(entry)
+            active_title = wb.active.title
         return {
             "status": "success",
             "workbook_id": workbook_id,
-            "active_sheet": wb.active.title,
+            "active_sheet": active_title,
         }
 
     _warned_legacy_live_sync: bool = False

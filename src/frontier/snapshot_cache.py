@@ -382,6 +382,20 @@ class FrontierSnapshotCache:
         finally:
             wb_fml.close()
 
+    async def _snapshot_in_memory_locked(
+        self, excel_controller: Any, workbook_id: str
+    ) -> WorkbookSnapshot:
+        """Build an in-memory snapshot while holding the workbook mutation lock to prevent races."""
+        resolve_fn = getattr(excel_controller, "_resolve_workbook_id", None)
+        target_id = resolve_fn(workbook_id) if callable(resolve_fn) else workbook_id
+        lock_fn = getattr(excel_controller, "_get_wb_lock", None)
+        if callable(lock_fn):
+            async with lock_fn(target_id):
+                return await asyncio.to_thread(
+                    self._build_from_in_memory, excel_controller, target_id
+                )
+        return await asyncio.to_thread(self._build_from_in_memory, excel_controller, target_id)
+
     async def get_snapshot(
         self,
         excel_controller: Any,
@@ -390,7 +404,7 @@ class FrontierSnapshotCache:
     ) -> Tuple[WorkbookSnapshot, bool]:
         """Return (WorkbookSnapshot, cache_hit) for either an in-memory workbook or a disk file."""
         if workbook_id:
-            snap = await asyncio.to_thread(self._build_from_in_memory, excel_controller, workbook_id)
+            snap = await self._snapshot_in_memory_locked(excel_controller, workbook_id)
             return snap, False
 
         if not file_path:
@@ -400,7 +414,7 @@ class FrontierSnapshotCache:
             visible_wbs = visible_fn(raw_wbs) if callable(visible_fn) else raw_wbs
             if len(visible_wbs) == 1:
                 only_id = next(iter(visible_wbs))
-                snap = await asyncio.to_thread(self._build_from_in_memory, excel_controller, only_id)
+                snap = await self._snapshot_in_memory_locked(excel_controller, only_id)
                 return snap, False
             raise ValueError("Provide either file_path or workbook_id.")
 
