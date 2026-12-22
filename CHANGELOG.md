@@ -9,6 +9,34 @@ This project follows [Semantic Versioning (`MAJOR.MINOR.PATCH`)](https://semver.
 
 ---
 
+## [v3.4.0] - 2026-12-21
+
+### Added
+- **Multi-Range Rules & Slice Syntax (`batch_format_workbook`, `src/controllers/excel/formatter.py`):**
+  - Supports `"ranges": ["E12:E22", "P12:P22", ...]` alongside `"range"` in `styles` rules and flat range operations, reducing repeated formatting payloads by ~70% on multi-column summary schedules.
+  - Pairs cleanly with slice keys in `column_widths` (`{"L:AY": 17}`), `row_heights` (`{"12:19": 19}`), and list `clone_images_from`.
+- **Non-Overlapping Single-Column `<col>` Groups, Idempotent Resets & Palette Swap (`formatter.py`):**
+  - Splits multi-column `ColumnDimension` entries into sorted, non-overlapping single-column `<col min=idx max=idx>` OOXML elements so Microsoft Excel preserves exact widths and `outlineLevel` collapse buttons on save.
+  - Adds `replace_groups`, `replace_row_groups`, `replace_column_groups` (clearing stale `outlineLevel` automatically without touching standalone hidden rows/columns) and workbook- or sheet-level `replace_colors` (one-call fill, font, border, and conditional-formatting hex re-theming without tinting unstyled cells).
+- **Selective `inspect_workbook(sections=...)` (`src/controllers/excel/reader.py`):**
+  - Accepts `sections` (any subset of `["sheet_meta", "styles", "images", "merges", "tables", "values", "formulas"]`), skipping `data_only=True` disk reloads, layout scans, and 2D value grids when omitted (-72.8% response size on real 30-tab style audits).
+- **Combined Save, Close & Live Recalc Round-Trips (`io_lifecycle.py`, `excel_core.py`, `m365_mac_mcp_server.py`):**
+  - Adds `auto_close_live: bool = False` on `open_workbook` (closes a clean live Excel window for the same file before opening; refuses with `awaiting_user_action: true` if unsaved manual edits exist).
+  - Adds `close_after_save: bool = False` on `save_workbook` (across `.xlsx`/`.xlsm`, `.csv`, and `.pdf` saves).
+  - Adds `excel_live_recalc_and_save(file_path, workbook_name, check_ranges, close_after)` (registered in Frontier mode and non-compact `EXCEL`/`FULL` profiles while keeping `standard + EXCEL,COMPACT` locked at `26` tools with `0` `$defs`/`anyOf`), combining open-if-needed, single-script `calculate` + save, error/`"###"` range verification, and optional close in one call with write-fence and dirty-edit guards.
+- **Quiet / Delta Responses & Clean Accounting `display_values` (`excel_controller.py`, `io_lifecycle.py`, `writer.py`, `formatter.py`, `charts_tables.py`, `excel_io.py`):**
+  - Tracks session `modified_sheets` across all Excel write/format/sheet-CRUD paths and defaults `save_workbook` to `warnings_scope="modified"` (silencing untouched legacy tab warnings on opened existing models while keeping full cross-sheet checks on newly created models and flagging downstream sheets on `rename_worksheet`/`delete_worksheet`).
+  - Adds opt-in `verbose: bool = True` on `batch_write_ranges` (preserving `cell_map` and `workbook_progress` by default for local models) and `verbose: Optional[bool] = None` on `batch_format_workbook` (auto-compacting `>10`-sheet runs unless `verbose=True`).
+  - Collapses repeated interior accounting whitespace in live `display_values` (`" $            (1,095,664) "` -> `"$ (1,095,664)"`) after `"###"` clipping detection and error backfilling.
+
+### Fixed & Hardened
+- **Idempotent Multi-Save Image `BytesIO` Re-Hydration (`io_lifecycle.py`):** Consolidated `_save_workbook_ooxml` with cached-byte `BytesIO` stream re-hydration for `ws._images` across both `save_workbook` and PDF staging, preventing `openpyxl`'s `ValueError: I/O operation on closed file` on repeated saves of workbooks containing logos.
+- **Per-Workbook Concurrency Locking (`formatter.py`, `charts_tables.py`):** Wrapped all 8 remaining single-sheet Excel mutators (`set_column_widths`, `format_range`, `format_worksheet`, `apply_cell_style`, `update_table_style`, `create_chart`, `add_data_validation`, `clear_data_validations`) in `_get_wb_lock` (`0` unlocked mutators across `src/controllers/excel/`).
+- **Unified `v3.4.0` Versioning Across Server, Plugins, Docs & System Prompts:** Aligned `SYSTEM_PROMPT.md`, `SYSTEM_PROMPT_FRONTIER.md`, `SYSTEM_PROMPT_GEMMA4_31B.md`, `init_workspace.py`, Antigravity plugins/Settings Apps (with updated `TOOL_COUNT_MAP` for `33` Frontier+Compact / `52` EXCEL / `85` FULL / `91` Frontier+FULL), `README.md`, `skills/README.md`, `antigravity/README.md`, and `docs/HARDWARE_AND_PROFILE_GUIDE.md` to `v3.4.0`.
+- **Expanded Automated Test Suite:** Grew coverage to **103 passing tests** across all 5 suites with `0` MCP static audit findings.
+
+---
+
 ## [v3.3.0] - 2026-12-21
 
 ### Added

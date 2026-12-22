@@ -16,7 +16,7 @@ from typing import Any
 from urllib.parse import unquote, urlparse
 import uuid
 
-VERSION = "3.3.0"
+VERSION = "3.4.0"
 PLUGIN_DIRNAME = "word-ppt-365-mcp-sjr"
 PLUGIN_DISPLAY_NAME = "Sjr Word and PPT 365 MCP"
 SERVER_KEY = "word-ppt"
@@ -76,13 +76,13 @@ TOOL_COUNT_MAP: dict[tuple[str, str, str], int] = {
     ("POWERPOINT", "frontier", "false"): 9,
     ("POWERPOINT", "standard", "true"): 9,
     ("POWERPOINT", "standard", "false"): 9,
-    ("COMPACT", "frontier", "true"): 48,
-    ("COMPACT", "frontier", "false"): 31,
+    ("COMPACT", "frontier", "true"): 49,
+    ("COMPACT", "frontier", "false"): 34,
     ("COMPACT", "standard", "true"): 42,
-    ("COMPACT", "standard", "false"): 25,
-    ("FULL", "frontier", "true"): 90,
+    ("COMPACT", "standard", "false"): 28,
+    ("FULL", "frontier", "true"): 91,
     ("FULL", "frontier", "false"): 64,
-    ("FULL", "standard", "true"): 84,
+    ("FULL", "standard", "true"): 85,
     ("FULL", "standard", "false"): 58,
 }
 

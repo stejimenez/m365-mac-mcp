@@ -514,10 +514,58 @@ class ExcelReaderMixin:
         include_formulas: bool = True,
         include_evaluated: bool = True,
         include_styles: bool = False,
+        sections: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
-        """Inspect all (or selected) worksheets (structure, headers, sparse formulas, cached values, tables) in ONE read-only call."""
+        """Inspect all (or selected) worksheets (structure, headers, sparse formulas, cached values, tables, or selective sections) in ONE read-only call."""
         if not workbook_id and not file_path:
             raise ValueError("Provide either workbook_id or file_path to inspect_workbook")
+
+        _SECTION_ALIASES = {
+            "sheet_meta": "sheet_meta",
+            "meta": "sheet_meta",
+            "metadata": "sheet_meta",
+            "styles": "styles",
+            "style": "styles",
+            "style_profile": "styles",
+            "images": "images",
+            "image": "images",
+            "merges": "merges",
+            "merge": "merges",
+            "merged_ranges": "merges",
+            "tables": "tables",
+            "detected_tables": "tables",
+            "values": "values",
+            "formulas": "formulas",
+        }
+        active_sections: Optional[set[str]] = None
+        if sections is not None:
+            raw_secs = [sections] if isinstance(sections, str) else list(sections)
+            parsed_secs: set[str] = set()
+            unknown_secs: List[str] = []
+            for s_tok in raw_secs:
+                key = str(s_tok).strip().lower().replace("-", "_")
+                if not key:
+                    continue
+                if key in _SECTION_ALIASES:
+                    parsed_secs.add(_SECTION_ALIASES[key])
+                else:
+                    unknown_secs.append(str(s_tok))
+            if unknown_secs or not parsed_secs:
+                raise ValueError(
+                    f"Invalid sections {unknown_secs or raw_secs}. "
+                    "Allowed sections: sheet_meta, styles, images, merges, tables, values, formulas."
+                )
+            active_sections = parsed_secs
+
+        want_meta = active_sections is None or ("sheet_meta" in active_sections)
+        want_tables = active_sections is None or ("tables" in active_sections)
+        want_images = active_sections is None or ("images" in active_sections)
+        want_merges = active_sections is None or ("merges" in active_sections)
+        want_styles = include_styles or (active_sections is not None and "styles" in active_sections)
+        want_values = active_sections is None or ("values" in active_sections)
+        want_formulas = (
+            include_formulas if active_sections is None else ("formulas" in active_sections)
+        )
 
         owned_wb = None
         is_dirty = False
@@ -535,7 +583,14 @@ class ExcelReaderMixin:
 
         def _scan() -> Dict[str, Any]:
             wb_eval = None
-            if include_evaluated and not is_dirty and disk_path and disk_path.exists() and disk_path.suffix.lower() in (".xlsx", ".xlsm"):
+            if (
+                want_values
+                and include_evaluated
+                and not is_dirty
+                and disk_path
+                and disk_path.exists()
+                and disk_path.suffix.lower() in (".xlsx", ".xlsm")
+            ):
                 try:
                     wb_eval = load_workbook(str(disk_path), data_only=True, read_only=True)
                 except Exception:
@@ -571,7 +626,8 @@ class ExcelReaderMixin:
 
                 # Auto-scale preview rows on large (>6 tab) unfiltered workbooks to prevent 65K context overflow
                 auto_scaled_preview = (
-                    not sheet_names
+                    (want_values or want_formulas)
+                    and not sheet_names
                     and len(target_sheets) > 6
                     and max_rows_per_sheet == 50
                 )
@@ -579,106 +635,122 @@ class ExcelReaderMixin:
 
                 sheets_out: List[Dict[str, Any]] = []
                 for ws in target_sheets:
-                    max_r = min(ws.max_row or 0, eff_max_rows_per_sheet)
-                    max_c = min(ws.max_column or 0, max_cols_per_sheet)
-                    truncated_rows = (ws.max_row or 0) > eff_max_rows_per_sheet
-                    truncated_cols = (ws.max_column or 0) > max_cols_per_sheet
-
-                    raw_grid: List[List[Any]] = []
-                    if max_r > 0 and max_c > 0:
-                        raw_grid = [
-                            list(row)
-                            for row in ws.iter_rows(
-                                min_row=1, max_row=max_r, min_col=1, max_col=max_c, values_only=True
-                            )
-                        ]
-
-                    evaluated_grid: Optional[List[List[Any]]] = None
-                    if wb_eval is not None and ws.title in wb_eval.sheetnames and max_r > 0 and max_c > 0:
-                        ws_e = wb_eval[ws.title]
-                        evaluated_grid = [
-                            list(row)
-                            for row in ws_e.iter_rows(
-                                min_row=1, max_row=max_r, min_col=1, max_col=max_c, values_only=True
-                            )
-                        ]
-
-                    # Build ONE unified values grid + sparse A1->formula map (eliminates duplicating 2D matrices)
+                    actual_rows = 0
+                    actual_cols = 0
+                    truncated_rows = False
+                    truncated_cols = False
                     sparse_formulas: Dict[str, str] = {}
                     unified_values: List[List[Any]] = []
-                    for r_idx, raw_row in enumerate(raw_grid, start=1):
-                        eval_row = (
-                            evaluated_grid[r_idx - 1]
-                            if evaluated_grid is not None and r_idx - 1 < len(evaluated_grid)
-                            else None
-                        )
-                        out_row: List[Any] = []
-                        for c_idx, raw_val in enumerate(raw_row, start=1):
-                            is_formula = isinstance(raw_val, str) and raw_val.startswith("=")
-                            if is_formula:
-                                if include_formulas:
-                                    sparse_formulas[f"{get_column_letter(c_idx)}{r_idx}"] = raw_val
-                                eval_val = (
-                                    eval_row[c_idx - 1]
-                                    if eval_row is not None and c_idx - 1 < len(eval_row)
-                                    else None
+
+                    if want_values or want_formulas:
+                        max_r = min(ws.max_row or 0, eff_max_rows_per_sheet)
+                        max_c = min(ws.max_column or 0, max_cols_per_sheet)
+                        truncated_rows = (ws.max_row or 0) > eff_max_rows_per_sheet
+                        truncated_cols = (ws.max_column or 0) > max_cols_per_sheet
+
+                        raw_grid: List[List[Any]] = []
+                        if max_r > 0 and max_c > 0:
+                            raw_grid = [
+                                list(row)
+                                for row in ws.iter_rows(
+                                    min_row=1, max_row=max_r, min_col=1, max_col=max_c, values_only=True
                                 )
-                                out_row.append(eval_val if include_evaluated else None)
-                            else:
-                                out_row.append(raw_val)
-                        unified_values.append(out_row)
+                            ]
 
-                    unified_values = self._trim_2d_grid(unified_values)
-                    actual_rows = len(unified_values)
-                    actual_cols = len(unified_values[0]) if unified_values else 0
+                        evaluated_grid: Optional[List[List[Any]]] = None
+                        if want_values and wb_eval is not None and ws.title in wb_eval.sheetnames and max_r > 0 and max_c > 0:
+                            ws_e = wb_eval[ws.title]
+                            evaluated_grid = [
+                                list(row)
+                                for row in ws_e.iter_rows(
+                                    min_row=1, max_row=max_r, min_col=1, max_col=max_c, values_only=True
+                                )
+                            ]
 
-                    sheet_layout = analyze_worksheet_layout(ws)
-                    detected_tables = [b.to_summary_dict() for b in sheet_layout.data_blocks()]
-                    sheet_info: Dict[str, Any] = {
-                        "sheet_name": ws.title,
-                        "total_rows": ws.max_row or 0,
-                        "total_columns": ws.max_column or 0,
-                        "used_range": f"A1:{get_column_letter(max(actual_cols or ws.max_column or 1, 1))}{max(actual_rows or ws.max_row or 1, 1)}",
-                    }
-                    if detected_tables:
-                        sheet_info["detected_tables"] = detected_tables
-                    if ws.freeze_panes:
-                        sheet_info["freeze_panes"] = ws.freeze_panes
-                    tables_list = [{"name": t.name, "ref": t.ref} for t in ws.tables.values()]
-                    if tables_list:
-                        sheet_info["tables"] = tables_list
-                    dv_count = len(ws.data_validations.dataValidation)
-                    if dv_count:
-                        sheet_info["data_validation_count"] = dv_count
-                    ws_images = list(getattr(ws, "_images", []) or [])
-                    if ws_images:
-                        img_meta = []
-                        for idx, im in enumerate(ws_images):
-                            anc = getattr(im, "anchor", None)
-                            frm = getattr(anc, "_from", None)
-                            to = getattr(anc, "to", None)
-                            item_m: Dict[str, Any] = {
-                                "index": idx,
-                                "format": getattr(im, "format", None),
-                                "width": getattr(im, "width", None),
-                                "height": getattr(im, "height", None),
-                            }
-                            if frm is not None and hasattr(frm, "col") and hasattr(frm, "row"):
-                                item_m["from_cell"] = f"{get_column_letter(int(frm.col) + 1)}{int(frm.row) + 1}"
-                            if to is not None and hasattr(to, "col") and hasattr(to, "row"):
-                                item_m["to_cell"] = f"{get_column_letter(int(to.col) + 1)}{int(to.row) + 1}"
-                            img_meta.append(item_m)
-                        sheet_info["images"] = img_meta
-                    merged_list = [str(r) for r in ws.merged_cells.ranges]
-                    if merged_list:
-                        sheet_info["merged_ranges_count"] = len(merged_list)
-                        sheet_info["merged_ranges_sample"] = merged_list[:20]
-                    if include_styles:
+                        # Build ONE unified values grid + sparse A1->formula map (eliminates duplicating 2D matrices)
+                        for r_idx, raw_row in enumerate(raw_grid, start=1):
+                            eval_row = (
+                                evaluated_grid[r_idx - 1]
+                                if evaluated_grid is not None and r_idx - 1 < len(evaluated_grid)
+                                else None
+                            )
+                            out_row: List[Any] = []
+                            for c_idx, raw_val in enumerate(raw_row, start=1):
+                                is_formula = isinstance(raw_val, str) and raw_val.startswith("=")
+                                if is_formula:
+                                    if want_formulas:
+                                        sparse_formulas[f"{get_column_letter(c_idx)}{r_idx}"] = raw_val
+                                    if want_values:
+                                        eval_val = (
+                                            eval_row[c_idx - 1]
+                                            if eval_row is not None and c_idx - 1 < len(eval_row)
+                                            else None
+                                        )
+                                        out_row.append(eval_val if include_evaluated else None)
+                                elif want_values:
+                                    out_row.append(raw_val)
+                            if want_values:
+                                unified_values.append(out_row)
+
+                        if want_values:
+                            unified_values = self._trim_2d_grid(unified_values)
+                            actual_rows = len(unified_values)
+                            actual_cols = len(unified_values[0]) if unified_values else 0
+
+                    sheet_info: Dict[str, Any] = {"sheet_name": ws.title}
+                    if want_meta:
+                        sheet_info["total_rows"] = ws.max_row or 0
+                        sheet_info["total_columns"] = ws.max_column or 0
+                        sheet_info["used_range"] = (
+                            f"A1:{get_column_letter(max(actual_cols or ws.max_column or 1, 1))}"
+                            f"{max(actual_rows or ws.max_row or 1, 1)}"
+                        )
+                        if ws.freeze_panes:
+                            sheet_info["freeze_panes"] = ws.freeze_panes
+                        dv_count = len(ws.data_validations.dataValidation)
+                        if dv_count:
+                            sheet_info["data_validation_count"] = dv_count
+                    if want_tables:
+                        sheet_layout = analyze_worksheet_layout(ws)
+                        detected_tables = [b.to_summary_dict() for b in sheet_layout.data_blocks()]
+                        if detected_tables:
+                            sheet_info["detected_tables"] = detected_tables
+                    if want_meta or want_tables:
+                        tables_list = [{"name": t.name, "ref": t.ref} for t in ws.tables.values()]
+                        if tables_list:
+                            sheet_info["tables"] = tables_list
+                    if want_images:
+                        ws_images = list(getattr(ws, "_images", []) or [])
+                        if ws_images:
+                            img_meta = []
+                            for idx, im in enumerate(ws_images):
+                                anc = getattr(im, "anchor", None)
+                                frm = getattr(anc, "_from", None)
+                                to = getattr(anc, "to", None)
+                                item_m: Dict[str, Any] = {
+                                    "index": idx,
+                                    "format": getattr(im, "format", None),
+                                    "width": getattr(im, "width", None),
+                                    "height": getattr(im, "height", None),
+                                }
+                                if frm is not None and hasattr(frm, "col") and hasattr(frm, "row"):
+                                    item_m["from_cell"] = f"{get_column_letter(int(frm.col) + 1)}{int(frm.row) + 1}"
+                                if to is not None and hasattr(to, "col") and hasattr(to, "row"):
+                                    item_m["to_cell"] = f"{get_column_letter(int(to.col) + 1)}{int(to.row) + 1}"
+                                img_meta.append(item_m)
+                            sheet_info["images"] = img_meta
+                    if want_merges:
+                        merged_list = [str(r) for r in ws.merged_cells.ranges]
+                        if merged_list:
+                            sheet_info["merged_ranges_count"] = len(merged_list)
+                            sheet_info["merged_ranges_sample"] = merged_list[:20]
+                    if want_styles:
                         sheet_info["style_profile"] = self._extract_sheet_style_profile(ws)
-                    if truncated_rows or truncated_cols:
+                    if (want_values or want_formulas) and (truncated_rows or truncated_cols):
                         sheet_info["truncated"] = True
-                    sheet_info["values"] = unified_values
-                    if include_formulas and sparse_formulas:
+                    if want_values:
+                        sheet_info["values"] = unified_values
+                    if want_formulas and sparse_formulas:
                         sheet_info["formulas"] = sparse_formulas
                     sheets_out.append(sheet_info)
 
@@ -688,6 +760,8 @@ class ExcelReaderMixin:
                     "sheet_names": list(wb.sheetnames),
                     "sheets": sheets_out,
                 }
+                if active_sections is not None:
+                    out["sections"] = sorted(active_sections)
                 if sheet_names:
                     out["inspected_sheet_count"] = len(sheets_out)
                 if missing_sheets:

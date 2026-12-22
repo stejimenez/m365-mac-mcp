@@ -1455,6 +1455,7 @@ class AppleScriptExcelCoreMixin:
         workbook_name: Optional[str] = None,
         file_path: Optional[str] = None,
         file_format: str = "xlsx",
+        recalculate: bool = False,
     ) -> Dict[str, Any]:
         """Save a live Excel workbook in-place or Save As (.xlsx, .xlsm, .csv, .pdf)."""
         resolved_path = ""
@@ -1478,6 +1479,10 @@ class AppleScriptExcelCoreMixin:
             set posixOut to item 2 of argv
             set fmtKey to item 3 of argv
             set bgMode to item 4 of argv
+            set doRecalc to false
+            if (count of argv) >= 5 then
+                set doRecalc to (item 5 of argv) is "true"
+            end if
             set hfsPath to ""
             if posixOut is not "" then
                 set hfsPath to (POSIX file posixOut) as text
@@ -1511,6 +1516,11 @@ class AppleScriptExcelCoreMixin:
                 set prevAlerts to display alerts
                 set display alerts to false
                 try
+                    if doRecalc then
+                        try
+                            calculate
+                        end try
+                    end if
                     if hfsPath is "" then
                         save wb
                         set savedName to name of wb
@@ -1556,7 +1566,13 @@ class AppleScriptExcelCoreMixin:
         """
         saved_name = await self.execute_applescript(
             script,
-            args=[workbook_name or "", resolved_path, fmt_key, bg_mode],
+            args=[
+                workbook_name or "",
+                resolved_path,
+                fmt_key,
+                bg_mode,
+                "true" if recalculate else "false",
+            ],
             timeout=30.0,
         )
         return {
@@ -1566,6 +1582,119 @@ class AppleScriptExcelCoreMixin:
             "format": fmt_key,
             "method": "applescript",
         }
+
+    async def recalc_and_save_live_excel(
+        self,
+        file_path: Optional[str] = None,
+        workbook_name: Optional[str] = None,
+        check_ranges: Optional[List[Dict[str, Any]]] = None,
+        close_after: bool = False,
+    ) -> Dict[str, Any]:
+        """Open (if needed), recalculate, save cached values, optionally verify check_ranges, and optionally close in one call."""
+        from openpyxl.utils import get_column_letter
+        from openpyxl.utils.cell import range_boundaries
+
+        error_tokens = frozenset({
+            "#REF!", "#NAME?", "#VALUE!", "#DIV/0!", "#N/A", "#NUM!", "#NULL!", "#SPILL!", "#CALC!",
+        })
+        resolved_path = ""
+        opened_now = False
+        target_wb_name = workbook_name
+
+        if file_path:
+            resolved_path = str(
+                resolve_file_path(
+                    file_path,
+                    must_exist=True,
+                    for_write=True,
+                    extensions=[".xlsx", ".xlsm", ".csv"],
+                )
+            )
+            existing = await self.find_open_excel_workbook_by_path(resolved_path)
+            if existing is not None:
+                if not existing.get("saved", True):
+                    raise RuntimeError(
+                        f"Live Excel workbook '{existing.get('name') or Path(resolved_path).name}' has unsaved manual changes. "
+                        "Save or close it in Microsoft Excel first before running excel_live_recalc_and_save."
+                    )
+                target_wb_name = str(existing.get("name") or workbook_name or Path(resolved_path).name)
+            else:
+                open_res = await self.open_excel_file(
+                    resolved_path, read_only=False, activate=False
+                )
+                target_wb_name = str(open_res.get("workbook_name") or workbook_name or Path(resolved_path).name)
+                opened_now = True
+
+        save_res = await self.save_excel_workbook(
+            workbook_name=target_wb_name,
+            recalculate=True,
+        )
+        saved_wb_name = str(save_res.get("workbook_name") or target_wb_name or "")
+        saved_path = str(save_res.get("file_path") or resolved_path or "")
+
+        error_cells: List[Dict[str, Any]] = []
+        clipped_cells: List[str] = []
+        check_results: Optional[List[Dict[str, Any]]] = None
+
+        if check_ranges:
+            read_res = await self.batch_read_live_excel_ranges(
+                ranges=check_ranges,
+                workbook_name=saved_wb_name or None,
+                include_formulas=False,
+            )
+            check_results = read_res.get("results", [])
+            if read_res.get("clipped_cells"):
+                clipped_cells.extend(read_res["clipped_cells"])
+
+            for item in check_results:
+                sh_name = str(item.get("sheet_name") or "")
+                rng_str = str(item.get("range") or "")
+                start_col_idx, start_row_idx = 1, 1
+                if rng_str:
+                    try:
+                        c1, r1, _, _ = range_boundaries(rng_str)
+                        if c1 and r1:
+                            start_col_idx, start_row_idx = int(c1), int(r1)
+                    except (ValueError, TypeError):
+                        start_col_idx, start_row_idx = 1, 1
+                for r_i, row in enumerate(item.get("values") or []):
+                    if not isinstance(row, list):
+                        continue
+                    for c_i, val in enumerate(row):
+                        sval = str(val).strip().upper() if val is not None else ""
+                        if sval in error_tokens:
+                            coord = f"{get_column_letter(start_col_idx + c_i)}{start_row_idx + r_i}"
+                            error_cells.append({
+                                "sheet_name": sh_name,
+                                "cell": coord,
+                                "error": sval,
+                            })
+
+        if close_after:
+            await self.close_excel_workbook(
+                workbook_name=saved_wb_name or None,
+                save_changes="no",
+            )
+
+        out: Dict[str, Any] = {
+            "status": "success",
+            "workbook_name": saved_wb_name,
+            "file_path": saved_path,
+            "opened_in_excel": opened_now,
+            "recalculated": True,
+            "saved": True,
+            "closed": bool(close_after),
+            "error_count": len(error_cells),
+            "clipped_count": len(clipped_cells),
+            "method": "applescript",
+        }
+        if error_cells:
+            out["error_cells"] = error_cells[:50]
+        if clipped_cells:
+            out["clipped_cells"] = clipped_cells[:50]
+        if check_results is not None:
+            out["check_results"] = check_results
+        return sanitize_for_json(out)
 
     async def close_excel_workbook(
         self,

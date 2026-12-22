@@ -5467,6 +5467,166 @@ async def test_mcpaudit_p2_live_open_fast_fail_and_list_active_error_guards(tmp_
         assert err_res["action"] == action_name
 
 
+@pytest.mark.asyncio
+async def test_excel_live_recalc_and_save_auto_close_live_and_display_whitespace_trim(
+    tmp_path: Path, monkeypatch
+):
+    """Verify collapsed accounting display_values, open_workbook(auto_close_live=True), excel_live_recalc_and_save, and profile gating."""
+    import json
+    import os
+    import subprocess
+    import sys
+    from openpyxl import Workbook
+
+    # 1. Accounting padding collapsed in display_values while preserving ### clipping & error backfilling
+    us = "\x1f"
+    rs = "\x1e"
+    vals = [[-1095664, "", 999999999]]
+    str_block = us.join([" $            (1,095,664) ", "#DIV/0!", "########"])
+    disp, clipped = server.applescript._process_live_display_strings(
+        vals, str_block, "B2:D2", include_display_values=True
+    )
+    assert disp == [["$ (1,095,664)", "#DIV/0!", "########"]]
+    assert vals[0][1] == "#DIV/0!"
+    assert clipped == ["D2"]
+
+    # 2. open_workbook(auto_close_live=True): closes clean live Excel window, refuses unsaved live edits
+    model_path = tmp_path / "LiveFlow.xlsx"
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Summary"
+    ws["A1"] = "NPV"
+    ws["B1"] = "=100+250"
+    wb.save(str(model_path))
+    wb.close()
+
+    closed_calls = []
+
+    async def _find_unsaved(_fp):
+        return {"name": "LiveFlow.xlsx", "full_name": str(model_path), "saved": False}
+
+    async def _find_clean(_fp):
+        return {"name": "LiveFlow.xlsx", "full_name": str(model_path), "saved": True}
+
+    async def _fake_close(workbook_name=None, save_changes="no"):
+        closed_calls.append((workbook_name, save_changes))
+        return {"status": "success", "closed_workbook": workbook_name or "LiveFlow.xlsx"}
+
+    monkeypatch.setattr(server.applescript, "find_open_excel_workbook_by_path", _find_unsaved)
+    monkeypatch.setattr(server.applescript, "close_excel_workbook", _fake_close)
+    blocked_open = await server.open_workbook(str(model_path), auto_close_live=True)
+    assert blocked_open["status"] == "error"
+    assert blocked_open["awaiting_user_action"] is True
+    assert closed_calls == []
+
+    monkeypatch.setattr(server.applescript, "find_open_excel_workbook_by_path", _find_clean)
+    ok_open = await server.open_workbook(str(model_path), auto_close_live=True)
+    assert "workbook_id" in ok_open
+    assert ok_open.get("closed_live_excel") is True
+    assert closed_calls == [("LiveFlow.xlsx", "no")]
+
+    # 3. excel_live_recalc_and_save blocks when in-memory workbook has unsaved edits
+    wid = ok_open["workbook_id"]
+    await server.write_cell(wid, "Summary", "B2", 500)
+    dirty_err = await server.excel_live_recalc_and_save(file_path=str(model_path))
+    assert dirty_err["status"] == "error"
+    assert dirty_err["error_type"] == "UnsavedInMemoryEditsError"
+    await server.close_workbook(wid)
+
+    # 4. excel_live_recalc_and_save opens if closed, recalculates+saves, checks ranges, and closes
+    opened_calls = []
+    saved_calls = []
+    closed_calls.clear()
+
+    async def _find_none(_fp):
+        return None
+
+    async def _fake_open(fp, read_only=False, activate=False):
+        opened_calls.append((fp, read_only, activate))
+        return {"status": "success", "workbook_name": "LiveFlow.xlsx", "file_path": fp}
+
+    async def _fake_save(workbook_name=None, file_path=None, file_format="xlsx", recalculate=False):
+        saved_calls.append((workbook_name, recalculate))
+        return {"status": "success", "workbook_name": workbook_name or "LiveFlow.xlsx", "file_path": str(model_path)}
+
+    async def _fake_batch_read(ranges, workbook_name=None, include_formulas=False, include_display_values=None):
+        return {
+            "status": "success",
+            "workbook_name": workbook_name or "LiveFlow.xlsx",
+            "ranges_read": len(ranges),
+            "clipped_cells": ["Summary!C1"],
+            "results": [
+                {
+                    "sheet_name": "Summary",
+                    "range": "B1:C1",
+                    "rows": 1,
+                    "columns": 2,
+                    "values": [["#REF!", 999999]],
+                    "display_values": [["#REF!", "########"]],
+                    "clipped_cells": ["C1"],
+                }
+            ],
+        }
+
+    monkeypatch.setattr(server.applescript, "find_open_excel_workbook_by_path", _find_none)
+    monkeypatch.setattr(server.applescript, "open_excel_file", _fake_open)
+    monkeypatch.setattr(server.applescript, "save_excel_workbook", _fake_save)
+    monkeypatch.setattr(server.applescript, "batch_read_live_excel_ranges", _fake_batch_read)
+
+    recalc_res = await server.excel_live_recalc_and_save(
+        file_path=str(model_path),
+        check_ranges=[{"sheet_name": "Summary", "range_ref": "B1:C1"}],
+        close_after=True,
+    )
+    assert recalc_res["status"] == "success"
+    assert recalc_res["opened_in_excel"] is True
+    assert recalc_res["recalculated"] is True
+    assert recalc_res["saved"] is True
+    assert recalc_res["closed"] is True
+    assert recalc_res["error_count"] == 1
+    assert recalc_res["error_cells"] == [{"sheet_name": "Summary", "cell": "B1", "error": "#REF!"}]
+    assert recalc_res["clipped_count"] == 1
+    assert recalc_res["clipped_cells"] == ["Summary!C1"]
+    assert saved_calls == [("LiveFlow.xlsx", True)]
+    assert closed_calls == [("LiveFlow.xlsx", "no")]
+
+    # 4b. excel_live_recalc_and_save refuses write-fenced paths BEFORE touching live Excel
+    opened_calls.clear()
+    monkeypatch.setenv("M365_MCP_BLOCKED_DIRS", str(tmp_path))
+    blocked_recalc = await server.excel_live_recalc_and_save(file_path=str(model_path))
+    assert blocked_recalc["status"] == "error"
+    assert blocked_recalc.get("awaiting_user_action") is True
+    assert opened_calls == []
+    monkeypatch.delenv("M365_MCP_BLOCKED_DIRS", raising=False)
+
+    # 5. Profile gating: standard+EXCEL,COMPACT stays strictly at 26 tools (no recalc tool); frontier+EXCEL,COMPACT & standard+EXCEL expose it with 0 anyOf/$defs
+    src_dir = str(Path(__file__).resolve().parent.parent / "src")
+    probe = (
+        "import json, sys; "
+        f"sys.path.insert(0, {src_dir!r}); "
+        "import m365_mac_mcp_server as srv; "
+        "tools = getattr(getattr(srv.mcp, '_tool_manager', None), '_tools', {}); "
+        "bad = [n for n, t in tools.items() if 'anyOf' in json.dumps(getattr(t, 'parameters', {})) or '$defs' in json.dumps(getattr(t, 'parameters', {}))]; "
+        "print(json.dumps({'count': len(srv._REGISTERED_TOOL_NAMES), 'has_recalc': 'excel_live_recalc_and_save' in srv._REGISTERED_TOOL_NAMES, 'bad_schemas': bad}))"
+    )
+    for env_over, expected_has, expected_count in (
+        ({"M365_MCP_MODE": "standard", "M365_MCP_PROFILE": "EXCEL,COMPACT"}, False, 26),
+        ({"M365_MCP_MODE": "frontier", "M365_MCP_PROFILE": "EXCEL,COMPACT"}, True, 33),
+        ({"M365_MCP_MODE": "standard", "M365_MCP_PROFILE": "EXCEL"}, True, None),
+    ):
+        env = os.environ.copy()
+        env.pop("M365_MCP_MODE", None)
+        env.pop("M365_MCP_PROFILE", None)
+        env.update(env_over)
+        proc = subprocess.run([sys.executable, "-c", probe], env=env, capture_output=True, text=True, check=True)
+        info = json.loads(proc.stdout.strip())
+        assert info["has_recalc"] is expected_has, f"{env_over} -> {info}"
+        assert info["bad_schemas"] == [], f"Schema violation in {env_over}: {info['bad_schemas']}"
+        if expected_count is not None:
+            assert info["count"] == expected_count, f"{env_over} -> {info}"
+
+
+
 
 
 

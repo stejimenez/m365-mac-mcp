@@ -2,6 +2,7 @@
 
 import asyncio
 import csv
+import io
 import os
 import re
 import time
@@ -140,10 +141,19 @@ class ExcelIOMixin:
             return 0
 
     def _save_workbook_ooxml(self, wb: Any, target_path: Any) -> None:
-        """Run pre-save OOXML integrity guards, serialize with openpyxl, and normalize VML prefixes."""
+        """Run pre-save OOXML integrity guards, re-hydrate image streams, serialize with openpyxl, and normalize VML prefixes."""
         wb.template = False
         self._ensure_valid_excel_table_headers(wb)
         self._ensure_valid_external_links(wb)
+        # openpyxl's Image._data() closes BytesIO refs during save; cache raw bytes and re-hydrate
+        # fresh BytesIO streams so saving or PDF-staging the same open handle multiple times never crashes.
+        for _ws in wb.worksheets:
+            for _img in getattr(_ws, "_images", []) or []:
+                raw_b = getattr(_img, "_m365_raw_bytes", None)
+                if raw_b is None:
+                    raw_b = _img._data()
+                    _img._m365_raw_bytes = raw_b
+                _img.ref = io.BytesIO(raw_b)
         wb.save(str(target_path))
         self._normalize_saved_vml_namespaces(target_path)
 
@@ -299,18 +309,47 @@ class ExcelIOMixin:
             "working_path": temp_file,
             "temp_file": temp_file,
             "dirty": False,
+            "is_new_workbook": True,
+            "modified_sheets": set(wb.sheetnames),
             "header_metadata": resolved_header_meta,
             "session_id": self._current_session_id(),
         }
         logger.info(f"Created workbook '{title}' ({workbook_id})")
         return sanitize_for_json(metadata)
 
-    async def open_workbook(self, file_path: str) -> Dict[str, Any]:
-        """Open an existing Excel (.xlsx, .xlsm) or CSV (.csv) file."""
+    async def open_workbook(
+        self,
+        file_path: str,
+        auto_close_live: bool = False,
+    ) -> Dict[str, Any]:
+        """Open an existing Excel (.xlsx, .xlsm) or CSV (.csv) file.
+
+        If auto_close_live=True and the file is currently open in live Microsoft Excel with no
+        unsaved manual changes, closes it cleanly before loading; refuses if unsaved manual
+        edits exist so user work is never lost.
+        """
         self._evict_if_needed()
         resolved = resolve_file_path(
             file_path, must_exist=True, extensions=[".xlsx", ".xlsm", ".csv"]
         )
+        closed_live_excel = False
+        if auto_close_live:
+            from utils.config import DEFAULT_CONFIG
+
+            if DEFAULT_CONFIG.get("enable_applescript", True) and self.applescript is not None:
+                open_live_wb = await self.applescript.find_open_excel_workbook_by_path(str(resolved))
+                if open_live_wb is not None:
+                    wb_live_name = open_live_wb.get("name") or resolved.name
+                    if not open_live_wb.get("saved", False):
+                        raise RuntimeError(
+                            f"File '{wb_live_name}' is currently open in Microsoft Excel with unsaved "
+                            "manual changes. Save in Excel first (Cmd+S or excel_live_save) before "
+                            "calling open_workbook(auto_close_live=True)."
+                        )
+                    await self.applescript.close_excel_workbook(
+                        workbook_name=wb_live_name, save_changes="no"
+                    )
+                    closed_live_excel = True
         workbook_id = str(uuid.uuid4())
         suffix = resolved.suffix.lower()
         temp_file: Optional[Path] = None
@@ -355,6 +394,8 @@ class ExcelIOMixin:
             "active_sheet": wb.active.title if wb.active else None,
             "opened_at": time.time(),
         }
+        if closed_live_excel:
+            metadata["closed_live_excel"] = True
 
         self.active_workbooks[workbook_id] = {
             "metadata": metadata,
@@ -362,6 +403,8 @@ class ExcelIOMixin:
             "working_path": working_path,
             "temp_file": temp_file,
             "dirty": False,
+            "is_new_workbook": False,
+            "modified_sheets": set(),
             "session_id": self._current_session_id(),
         }
         logger.info(f"Opened workbook '{resolved}' ({workbook_id})")
@@ -452,7 +495,7 @@ class ExcelIOMixin:
 
             ws = wb.create_sheet(sheet_name, position) if position is not None else wb.create_sheet(sheet_name)
             self._sync_metadata(entry)
-            await self._save_working_copy(entry)
+            await self._save_working_copy(entry, sheet_names=ws.title)
             idx = wb.worksheets.index(ws)
             names = list(wb.sheetnames)
 
@@ -506,17 +549,27 @@ class ExcelIOMixin:
                 raise ValueError(f"Worksheet '{clean_new}' already exists")
 
             ws = wb[resolved_old]
+            affected_sheets: List[str] = [ws.title]
             if resolved_old != clean_new:
                 if resolved_old.lower() == clean_new.lower():
                     ws.title = f"_tmp_{uuid.uuid4().hex[:6]}"
                 ws.title = clean_new
+                affected_sheets = [ws.title]
                 for s_ws in wb.worksheets:
+                    sheet_rewritten = False
                     for cell_obj in s_ws._cells.values():
                         val = cell_obj.value
                         if isinstance(val, str) and val.startswith("=") and "!" in val:
-                            cell_obj.value = self._rewrite_formula_sheet_rename(val, resolved_old, ws.title)
+                            updated = self._rewrite_formula_sheet_rename(val, resolved_old, ws.title)
+                            if updated != val:
+                                cell_obj.value = updated
+                                sheet_rewritten = True
+                    if sheet_rewritten and s_ws.title not in affected_sheets:
+                        affected_sheets.append(s_ws.title)
+            if resolved_old != ws.title:
+                entry.setdefault("modified_sheets", set()).discard(resolved_old)
             self._sync_metadata(entry)
-            await self._save_working_copy(entry)
+            await self._save_working_copy(entry, sheet_names=affected_sheets)
             names = list(wb.sheetnames)
 
         return {
@@ -537,8 +590,20 @@ class ExcelIOMixin:
                 raise ValueError("Cannot delete the only remaining worksheet in a workbook")
 
             del wb[resolved_name]
+            entry.setdefault("modified_sheets", set()).discard(resolved_name)
+            del_low = resolved_name.lower()
+            del_q_low = resolved_name.replace("'", "''").lower()
+            affected_after_delete: List[str] = []
+            for s_ws in wb.worksheets:
+                for cell_obj in s_ws._cells.values():
+                    val = cell_obj.value
+                    if isinstance(val, str) and val.startswith("=") and "!" in val:
+                        vlow = val.lower()
+                        if f"{del_low}!" in vlow or f"'{del_q_low}'!" in vlow:
+                            affected_after_delete.append(s_ws.title)
+                            break
             self._sync_metadata(entry)
-            await self._save_working_copy(entry)
+            await self._save_working_copy(entry, sheet_names=affected_after_delete or None)
 
         return {
             "status": "success",
@@ -598,7 +663,9 @@ class ExcelIOMixin:
         )
         return "auto"
 
-    def _quick_save_sanity_warnings(self, wb: Workbook) -> List[str]:
+    def _quick_save_sanity_warnings(
+        self, wb: Workbook, target_sheets: Optional[set[str]] = None
+    ) -> List[str]:
         """Fast (~1-2ms) post-build linter run during save_workbook; returns [] when workbook is clean."""
         warnings: List[str] = []
         error_tokens = {"#REF!", "#NAME?", "#VALUE!", "#DIV/0!", "#N/A", "#NUM!", "#NULL!"}
@@ -608,6 +675,8 @@ class ExcelIOMixin:
         sheet_macro_min: Dict[str, float] = {}
 
         for ws in wb.worksheets:
+            if target_sheets is not None and ws.title not in target_sheets:
+                continue
             lay = analyze_worksheet_layout(ws)
             non_empty = 0
             unformatted_nums = 0
@@ -859,8 +928,21 @@ class ExcelIOMixin:
         file_path: Optional[str] = None,
         format: str = "xlsx",
         sheet_name: Optional[str] = None,
+        close_after_save: bool = False,
+        warnings_scope: str = "modified",
     ) -> Dict[str, Any]:
-        """Save workbook in-place or to a new path (.xlsx, .xlsm, .csv, .pdf)."""
+        """Save workbook in-place or to a new path (.xlsx, .xlsm, .csv, .pdf).
+
+        Args:
+            close_after_save: Close the in-memory workbook handle immediately after saving cleanly.
+            warnings_scope: 'modified' (default: lint only session-modified sheets on opened workbooks,
+                or all sheets on newly created workbooks), 'all' (lint every sheet), or 'none'.
+        """
+        scope_norm = str(warnings_scope or "modified").strip().lower()
+        if scope_norm not in ("modified", "all", "none"):
+            raise ValueError(
+                f"Invalid warnings_scope='{warnings_scope}'. Allowed values: 'modified', 'all', 'none'."
+            )
         workbook_id = self._resolve_workbook_id(workbook_id)
         entry = self._get_entry(workbook_id)
         workbook_id = entry["metadata"]["workbook_id"]
@@ -937,17 +1019,22 @@ class ExcelIOMixin:
                         open_live_wb = None
 
             async with self._get_wb_lock(workbook_id):
+                if scope_norm == "none":
+                    lint_targets: Optional[set[str]] = set()
+                elif scope_norm == "all" or entry.get("is_new_workbook"):
+                    lint_targets = None
+                else:
+                    lint_targets = set(entry.get("modified_sheets") or set())
+
                 def _prepare_and_save() -> List[str]:
-                    wb.template = False
-                    self._ensure_valid_excel_table_headers(wb)
-                    self._ensure_valid_external_links(wb)
-                    warnings_local = self._quick_save_sanity_warnings(wb)
-
-                    def _save_and_sanitize(tmp_p: str) -> None:
-                        wb.save(tmp_p)
-                        self._normalize_saved_vml_namespaces(tmp_p)
-
-                    atomic_save_via_temp(_save_and_sanitize, save_path)
+                    warnings_local = (
+                        []
+                        if (lint_targets is not None and len(lint_targets) == 0)
+                        else self._quick_save_sanity_warnings(wb, target_sheets=lint_targets)
+                    )
+                    atomic_save_via_temp(
+                        lambda tmp_p: self._save_workbook_ooxml(wb, tmp_p), save_path
+                    )
                     return warnings_local
 
                 sanity_warnings = await asyncio.to_thread(_prepare_and_save)
@@ -955,6 +1042,7 @@ class ExcelIOMixin:
                 entry["metadata"]["file_path"] = str(save_path)
                 entry["metadata"]["is_temporary"] = False
                 entry["dirty"] = False
+                entry.setdefault("modified_sheets", set()).clear()
                 entry.pop("_eval_cache", None)
             logger.info(f"Saved workbook to {save_path}")
 
@@ -1011,6 +1099,9 @@ class ExcelIOMixin:
                     "Saved outside the active Project Working Folder; opening this file live in Microsoft Excel "
                     "may prompt the user for macOS Grant Access."
                 )
+            if close_after_save and not reopen_timed_out:
+                await self.close_workbook(workbook_id)
+                out["closed_after_save"] = True
             return sanitize_for_json(out)
 
         if fmt == "csv":
@@ -1077,7 +1168,7 @@ class ExcelIOMixin:
                                 pass
 
                 rows_exported = await asyncio.to_thread(_export_csv)
-            return {
+            out_csv: Dict[str, Any] = {
                 "status": "success",
                 "workbook_id": workbook_id,
                 "sheet_name": ws.title,
@@ -1085,6 +1176,10 @@ class ExcelIOMixin:
                 "format": "csv",
                 "rows_exported": rows_exported,
             }
+            if close_after_save:
+                await self.close_workbook(workbook_id)
+                out_csv["closed_after_save"] = True
+            return out_csv
 
         if fmt == "pdf":
             from utils.config import DEFAULT_CONFIG
@@ -1150,13 +1245,17 @@ class ExcelIOMixin:
                         pdf_staging.unlink()
                     except OSError:
                         pass
-            return {
+            out_pdf: Dict[str, Any] = {
                 "status": "success",
                 "workbook_id": workbook_id,
                 "file_path": str(save_path),
                 "format": "pdf",
                 "method": "applescript_export",
             }
+            if close_after_save:
+                await self.close_workbook(workbook_id)
+                out_pdf["closed_after_save"] = True
+            return out_pdf
 
         raise ValueError(f"Unsupported format: '{format}'. Supported: xlsx, xlsm, csv, pdf.")
 

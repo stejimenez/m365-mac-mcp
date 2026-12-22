@@ -50,6 +50,371 @@ logger = setup_logger(__name__)
 class ExcelFormatterMixin:
     """Wall Street auto-coloring, cell/worksheet/batch formatting, named styles, and auto-fit widths."""
 
+    @staticmethod
+    def _clone_col_dim_attrs(src_cd: Any, dst_cd: Any) -> None:
+        """Copy ColumnDimension attributes from src_cd onto dst_cd."""
+        for attr in (
+            "width",
+            "bestFit",
+            "collapsed",
+            "hidden",
+            "outlineLevel",
+            "auto_size",
+        ):
+            val = getattr(src_cd, attr, None)
+            if val is not None:
+                setattr(dst_cd, attr, val)
+        if getattr(src_cd, "_style", None) is not None:
+            dst_cd._style = copy(src_cd._style)
+
+    @staticmethod
+    def _col_dim_bounds(key: Any, cd: Any) -> Optional[Tuple[int, int]]:
+        """Return (min_idx, max_idx) for a ColumnDimension entry, inferring from key when None."""
+        c_min = getattr(cd, "min", None)
+        c_max = getattr(cd, "max", None)
+        if c_min is None and c_max is None:
+            try:
+                k_idx = column_index_from_string(str(key).upper())
+            except Exception:
+                return None
+            return k_idx, k_idx
+        if c_min is None:
+            c_min = c_max
+        if c_max is None:
+            c_max = c_min
+        return int(c_min), int(c_max)
+
+    @classmethod
+    def _place_col_remainder(
+        cls, col_dims: Any, orig_cd: Any, lo: int, hi: int
+    ) -> None:
+        """Place a non-overlapping [lo..hi] remainder into col_dims without clobbering existing entries."""
+        if lo > hi:
+            return
+        occupied: List[Tuple[int, int]] = []
+        for k, existing_cd in list(col_dims.items()):
+            bounds = cls._col_dim_bounds(k, existing_cd)
+            if bounds is None:
+                continue
+            e_min, e_max = bounds
+            if e_max >= lo and e_min <= hi:
+                occupied.append((max(lo, e_min), min(hi, e_max)))
+                # Heal any missing width on pre-existing overlapping single-column entries
+                if existing_cd.width is None and orig_cd.width is not None:
+                    existing_cd.width = orig_cd.width
+        if not occupied:
+            rem_key = get_column_letter(lo)
+            rem_cd = col_dims[rem_key]
+            cls._clone_col_dim_attrs(orig_cd, rem_cd)
+            rem_cd.min = lo
+            rem_cd.max = hi
+            return
+
+        occupied.sort()
+        cursor = lo
+        for occ_lo, occ_hi in occupied:
+            if cursor < occ_lo:
+                gap_key = get_column_letter(cursor)
+                gap_cd = col_dims[gap_key]
+                cls._clone_col_dim_attrs(orig_cd, gap_cd)
+                gap_cd.min = cursor
+                gap_cd.max = occ_lo - 1
+            cursor = max(cursor, occ_hi + 1)
+        if cursor <= hi:
+            tail_key = get_column_letter(cursor)
+            tail_cd = col_dims[tail_key]
+            cls._clone_col_dim_attrs(orig_cd, tail_cd)
+            tail_cd.min = cursor
+            tail_cd.max = hi
+
+    @classmethod
+    def _ensure_single_column_dimension(cls, ws: Any, col_letter: str) -> Any:
+        """Return a non-overlapping single-column ColumnDimension (min == max == idx) for col_letter.
+
+        Splits any multi-column ColumnDimension covering idx into non-overlapping left, target,
+        and right segments so openpyxl never emits overlapping <col> elements that Excel drops.
+        """
+        idx = column_index_from_string(str(col_letter).upper())
+        target_key = get_column_letter(idx)
+        col_dims = ws.column_dimensions
+
+        overlapping: List[Tuple[Any, Any, int, int]] = []
+        for k, cd in list(col_dims.items()):
+            bounds = cls._col_dim_bounds(k, cd)
+            if bounds is None:
+                continue
+            c_min, c_max = bounds
+            if c_min <= idx <= c_max and c_min < c_max:
+                overlapping.append((k, cd, c_min, c_max))
+
+        for k, orig_cd, c_min, c_max in overlapping:
+            del col_dims[k]
+            if c_min < idx:
+                cls._place_col_remainder(col_dims, orig_cd, c_min, idx - 1)
+            if target_key in col_dims:
+                tgt_cd = col_dims[target_key]
+                if tgt_cd.width is None and orig_cd.width is not None:
+                    tgt_cd.width = orig_cd.width
+                if not getattr(tgt_cd, "outlineLevel", 0) and getattr(orig_cd, "outlineLevel", 0):
+                    tgt_cd.outlineLevel = orig_cd.outlineLevel
+            else:
+                tgt_cd = col_dims[target_key]
+                cls._clone_col_dim_attrs(orig_cd, tgt_cd)
+            tgt_cd.min = idx
+            tgt_cd.max = idx
+            if idx < c_max:
+                cls._place_col_remainder(col_dims, orig_cd, idx + 1, c_max)
+
+        cd = col_dims[target_key]
+        cd.min = idx
+        cd.max = idx
+        return cd
+
+    @classmethod
+    def _sort_column_dimensions(cls, ws: Any) -> None:
+        """Keep ws.column_dimensions sorted by ascending (min, max) for valid SpreadsheetML <cols> XML."""
+        col_dims = ws.column_dimensions
+        if len(col_dims) <= 1:
+            return
+        sortable: List[Tuple[int, int, Any, Any]] = []
+        for k, cd in list(col_dims.items()):
+            bounds = cls._col_dim_bounds(k, cd)
+            if bounds is None:
+                sortable.append((10**9, 10**9, k, cd))
+            else:
+                c_min, c_max = bounds
+                cd.min = c_min
+                cd.max = c_max
+                sortable.append((c_min, c_max, k, cd))
+        sortable.sort(key=lambda item: (item[0], item[1]))
+        col_dims.clear()
+        for _, _, k, cd in sortable:
+            col_dims[k] = cd
+
+    @staticmethod
+    def _extract_rgb6(color_obj: Any) -> Optional[str]:
+        """Return uppercase 6-char RGB hex for an explicit RGB color (ignoring theme/indexed/auto)."""
+        if color_obj is None:
+            return None
+        if getattr(color_obj, "type", None) != "rgb":
+            return None
+        raw = getattr(color_obj, "rgb", None)
+        if not isinstance(raw, str):
+            return None
+        cleaned = raw.strip().lstrip("#").upper()
+        if len(cleaned) == 8:
+            if cleaned == "00000000":
+                return None
+            return cleaned[2:]
+        if len(cleaned) == 6:
+            return cleaned
+        return None
+
+    @classmethod
+    def _apply_replace_colors(cls, ws: Any, raw_rules: Any) -> Dict[str, int]:
+        """Swap matching explicit hex fill, font, border, tab, and CF colors across styled cells on ws."""
+        rule_list = raw_rules if isinstance(raw_rules, list) else [raw_rules]
+        if not rule_list:
+            raise ValueError("replace_colors must be a non-empty dict or list of color-swap dicts")
+
+        fill_map: Dict[str, Optional[str]] = {}
+        font_map: Dict[str, str] = {}
+        border_map: Dict[str, str] = {}
+        tab_map: Dict[str, Optional[str]] = {}
+        pair_rules: List[Dict[str, Optional[str]]] = []
+        include_cf = True
+
+        def _norm_target_fill(val: Any) -> Optional[str]:
+            if val is None:
+                return None
+            s = str(val).strip()
+            if s == "" or s.lower() == "none":
+                return "NONE"
+            norm = cls._normalize_hex_color(s)
+            if not norm:
+                raise ValueError(f"Invalid target fill hex color: '{val}'")
+            return norm
+
+        for r in rule_list:
+            if not isinstance(r, dict):
+                raise ValueError("Each replace_colors entry must be a dict")
+            if r.get("include_conditional_formatting") is False:
+                include_cf = False
+            ff = cls._normalize_hex_color(r.get("from_fill") or r.get("from_bg") or r.get("from_fill_color"))
+            tf = _norm_target_fill(r.get("to_fill", r.get("to_bg", r.get("to_fill_color"))))
+            fn_from = cls._normalize_hex_color(r.get("from_font") or r.get("from_font_color"))
+            fn_to = cls._normalize_hex_color(r.get("to_font") or r.get("to_font_color"))
+            bd_from = cls._normalize_hex_color(r.get("from_border") or r.get("from_border_color"))
+            bd_to = cls._normalize_hex_color(r.get("to_border") or r.get("to_border_color"))
+            tb_from = cls._normalize_hex_color(r.get("from_tab_color"))
+            tb_to = _norm_target_fill(r.get("to_tab_color"))
+
+            matched_any_pair = False
+            if bool(r.get("require_both")) and ff and tf is not None and fn_from and fn_to:
+                pair_rules.append({"ff": ff, "tf": tf, "fn_from": fn_from, "fn_to": fn_to})
+                matched_any_pair = True
+            else:
+                if ff and tf is not None:
+                    fill_map[ff] = tf
+                    matched_any_pair = True
+                    if bool(r.get("include_tab_color")):
+                        tab_map[ff] = tf
+                if fn_from and fn_to:
+                    font_map[fn_from] = fn_to
+                    matched_any_pair = True
+            if bd_from and bd_to:
+                border_map[bd_from] = bd_to
+                matched_any_pair = True
+            if tb_from and tb_to is not None:
+                tab_map[tb_from] = tb_to
+                matched_any_pair = True
+            if not matched_any_pair:
+                raise ValueError(
+                    "replace_colors entry requires at least one valid pair: "
+                    "(from_fill/to_fill), (from_font/to_font), (from_border/to_border), or (from_tab_color/to_tab_color)"
+                )
+
+        fills_swapped = 0
+        fonts_swapped = 0
+        borders_swapped = 0
+        cells_touched = 0
+        cf_swapped = 0
+        tab_swapped = 0
+
+        for cell in ws._cells.values():
+            if not getattr(cell, "has_style", False):
+                continue
+            cell_changed = False
+
+            cur_fill = cell.fill
+            cur_fill_hex: Optional[str] = None
+            if cur_fill is not None and getattr(cur_fill, "fill_type", None):
+                cur_fill_hex = cls._extract_rgb6(cur_fill.start_color) or cls._extract_rgb6(cur_fill.fgColor)
+
+            cur_font = cell.font
+            cur_font_hex = cls._extract_rgb6(cur_font.color) if cur_font is not None else None
+
+            if pair_rules:
+                for pr in pair_rules:
+                    if cur_fill_hex == pr["ff"] and cur_font_hex == pr["fn_from"]:
+                        if pr["tf"] == "NONE":
+                            cell.fill = PatternFill(fill_type=None)
+                        else:
+                            cell.fill = PatternFill(
+                                fill_type=cur_fill.fill_type,
+                                start_color=pr["tf"],
+                                end_color=pr["tf"],
+                            )
+                        nf = copy(cur_font)
+                        nf.color = pr["fn_to"]
+                        cell.font = nf
+                        fills_swapped += 1
+                        fonts_swapped += 1
+                        cell_changed = True
+                        cur_fill_hex = None if pr["tf"] == "NONE" else pr["tf"]
+                        cur_font_hex = pr["fn_to"]
+                        break
+
+            if fill_map and cur_fill_hex in fill_map:
+                new_fill_hex = fill_map[cur_fill_hex]
+                if new_fill_hex == "NONE":
+                    cell.fill = PatternFill(fill_type=None)
+                else:
+                    cell.fill = PatternFill(
+                        fill_type=cur_fill.fill_type,
+                        start_color=new_fill_hex,
+                        end_color=new_fill_hex,
+                    )
+                fills_swapped += 1
+                cell_changed = True
+
+            if font_map and cur_font_hex in font_map:
+                nf = copy(cell.font)
+                nf.color = font_map[cur_font_hex]
+                cell.font = nf
+                fonts_swapped += 1
+                cell_changed = True
+
+            if border_map and cell.border is not None:
+                b = cell.border
+                new_sides: Dict[str, Any] = {}
+                b_changed = False
+                for side_name in ("left", "right", "top", "bottom"):
+                    side = getattr(b, side_name, None)
+                    if side is not None and getattr(side, "style", None):
+                        s_hex = cls._extract_rgb6(side.color)
+                        if s_hex in border_map:
+                            new_side = copy(side)
+                            new_side.color = border_map[s_hex]
+                            new_sides[side_name] = new_side
+                            b_changed = True
+                            borders_swapped += 1
+                        else:
+                            new_sides[side_name] = side
+                    else:
+                        new_sides[side_name] = side
+                if b_changed:
+                    cell.border = Border(
+                        left=new_sides["left"],
+                        right=new_sides["right"],
+                        top=new_sides["top"],
+                        bottom=new_sides["bottom"],
+                        diagonal=b.diagonal,
+                        diagonalUp=b.diagonalUp,
+                        diagonalDown=b.diagonalDown,
+                    )
+                    cell_changed = True
+
+            if cell_changed:
+                cells_touched += 1
+
+        if tab_map:
+            cur_tab_hex = cls._extract_rgb6(getattr(ws.sheet_properties, "tabColor", None))
+            if cur_tab_hex in tab_map:
+                new_tc = tab_map[cur_tab_hex]
+                ws.sheet_properties.tabColor = None if new_tc == "NONE" else new_tc
+                tab_swapped = 1
+
+        if include_cf and (fill_map or font_map):
+            for cf_block in ws.conditional_formatting:
+                for rule_obj in getattr(cf_block, "rules", []) or []:
+                    dxf = getattr(rule_obj, "dxf", None)
+                    if dxf is None:
+                        continue
+                    r_changed = False
+                    if fill_map and getattr(dxf, "fill", None) is not None:
+                        df = dxf.fill
+                        df_hex = cls._extract_rgb6(getattr(df, "bgColor", None)) or cls._extract_rgb6(
+                            getattr(df, "start_color", None)
+                        )
+                        if df_hex in fill_map and fill_map[df_hex] != "NONE":
+                            new_c = fill_map[df_hex]
+                            dxf.fill = PatternFill(
+                                fill_type=getattr(df, "fill_type", None) or "solid",
+                                start_color=new_c,
+                                end_color=new_c,
+                                bgColor=new_c,
+                            )
+                            r_changed = True
+                    if font_map and getattr(dxf, "font", None) is not None:
+                        dfn_hex = cls._extract_rgb6(getattr(dxf.font, "color", None))
+                        if dfn_hex in font_map:
+                            nf = copy(dxf.font)
+                            nf.color = font_map[dfn_hex]
+                            dxf.font = nf
+                            r_changed = True
+                    if r_changed:
+                        cf_swapped += 1
+
+        return {
+            "cells_touched": cells_touched,
+            "fills_swapped": fills_swapped,
+            "fonts_swapped": fonts_swapped,
+            "borders_swapped": borders_swapped,
+            "cf_rules_swapped": cf_swapped,
+            "tab_color_swapped": tab_swapped,
+        }
+
     async def set_column_widths(
         self,
         workbook_id: str,
@@ -63,31 +428,36 @@ class ExcelFormatterMixin:
         """Set explicit column widths (e.g. {'A': 42, 'B:G': 15}) and/or auto-fit columns."""
         entry = self._get_entry(workbook_id)
         workbook_id = entry["metadata"]["workbook_id"]
-        ws = self._get_sheet(entry, sheet_name)
+        async with self._get_wb_lock(workbook_id):
+            ws = self._get_sheet(entry, sheet_name)
 
-        applied: Dict[str, float] = {}
-        if auto_fit:
-            fitted = self._compute_auto_fit_widths(
-                ws, min_width=min_width, max_width=max_width, padding=padding
-            )
-            for col_letter, width in fitted.items():
-                ws.column_dimensions[col_letter].width = width
-                applied[col_letter] = width
+            applied: Dict[str, float] = {}
+            if auto_fit:
+                fitted = self._compute_auto_fit_widths(
+                    ws, min_width=min_width, max_width=max_width, padding=padding
+                )
+                for col_letter, width in fitted.items():
+                    self._ensure_single_column_dimension(ws, col_letter).width = width
+                    applied[col_letter] = width
 
-        if widths:
-            for col_spec, raw_width in widths.items():
-                width_val = float(raw_width)
-                if width_val <= 0:
-                    raise ValueError(f"Column width for '{col_spec}' must be positive")
-                for col_letter in self._expand_column_spec(col_spec):
-                    ws.column_dimensions[col_letter].width = width_val
-                    applied[col_letter] = width_val
+            if widths:
+                for col_spec, raw_width in widths.items():
+                    width_val = float(raw_width)
+                    if width_val <= 0:
+                        raise ValueError(f"Column width for '{col_spec}' must be positive")
+                    for col_letter in self._expand_column_spec(col_spec):
+                        self._ensure_single_column_dimension(ws, col_letter).width = width_val
+                        applied[col_letter] = width_val
 
-        await self._save_working_copy(entry)
+            if applied:
+                self._sort_column_dimensions(ws)
+
+            await self._save_working_copy(entry, sheet_names=ws.title)
+            sheet_title = ws.title
         return sanitize_for_json({
             "status": "success",
             "workbook_id": workbook_id,
-            "sheet_name": ws.title,
+            "sheet_name": sheet_title,
             "auto_fit": auto_fit,
             "column_widths": applied,
         })
@@ -103,27 +473,29 @@ class ExcelFormatterMixin:
         """Apply font, fill, border, alignment, and/or number_format to an existing range."""
         entry = self._get_entry(workbook_id)
         workbook_id = entry["metadata"]["workbook_id"]
-        ws = self._get_sheet(entry, sheet_name)
-        bounds_list = self._resolve_multi_format_bounds(ws, cell_range)
+        async with self._get_wb_lock(workbook_id):
+            ws = self._get_sheet(entry, sheet_name)
+            bounds_list = self._resolve_multi_format_bounds(ws, cell_range)
 
-        cells_formatted = 0
-        norm_refs: List[str] = []
-        for min_col, min_row, max_col, max_row, norm_ref in bounds_list:
-            norm_refs.append(norm_ref)
-            for r in range(min_row, max_row + 1):
-                for c in range(min_col, max_col + 1):
-                    cell_obj = ws.cell(row=r, column=c)
-                    if number_format:
-                        cell_obj.number_format = str(number_format)
-                    if formatting:
-                        self._apply_cell_formatting(cell_obj, formatting)
-                    cells_formatted += 1
+            cells_formatted = 0
+            norm_refs: List[str] = []
+            for min_col, min_row, max_col, max_row, norm_ref in bounds_list:
+                norm_refs.append(norm_ref)
+                for r in range(min_row, max_row + 1):
+                    for c in range(min_col, max_col + 1):
+                        cell_obj = ws.cell(row=r, column=c)
+                        if number_format:
+                            cell_obj.number_format = str(number_format)
+                        if formatting:
+                            self._apply_cell_formatting(cell_obj, formatting)
+                        cells_formatted += 1
 
-        await self._save_working_copy(entry)
+            await self._save_working_copy(entry, sheet_names=ws.title)
+            sheet_title = ws.title
         return sanitize_for_json({
             "status": "success",
             "workbook_id": workbook_id,
-            "sheet_name": ws.title,
+            "sheet_name": sheet_title,
             "range": ", ".join(norm_refs),
             "cells_formatted": cells_formatted,
         })
@@ -147,86 +519,93 @@ class ExcelFormatterMixin:
         """Batch-format a worksheet in a single call (styles, widths, heights, freeze panes, merges)."""
         entry = self._get_entry(workbook_id)
         workbook_id = entry["metadata"]["workbook_id"]
-        ws = self._get_sheet(entry, sheet_name)
+        async with self._get_wb_lock(workbook_id):
+            ws = self._get_sheet(entry, sheet_name)
 
-        styled_ranges = 0
-        cells_formatted = 0
-        if auto_color_financial_model:
-            cells_formatted += self._auto_color_financial_sheet(ws)
-        if styles:
-            for rule in styles:
-                ref, style_name, num_fmt, fmt = self._extract_style_rule(rule)
-                for min_col, min_row, max_col, max_row, _ in self._resolve_multi_format_bounds(ws, ref):
-                    for r in range(min_row, max_row + 1):
-                        for c in range(min_col, max_col + 1):
-                            cell_obj = ws.cell(row=r, column=c)
-                            if style_name:
-                                self._apply_named_style_to_cell(entry["workbook_object"], cell_obj, style_name)
-                            if num_fmt:
-                                cell_obj.number_format = str(num_fmt)
-                            if fmt:
-                                self._apply_cell_formatting(cell_obj, fmt)
-                            cells_formatted += 1
-                styled_ranges += 1
+            styled_ranges = 0
+            cells_formatted = 0
+            if auto_color_financial_model:
+                cells_formatted += self._auto_color_financial_sheet(ws)
+            if styles:
+                for rule in styles:
+                    ref, style_name, num_fmt, fmt = self._extract_style_rule(rule)
+                    for min_col, min_row, max_col, max_row, _ in self._resolve_multi_format_bounds(ws, ref):
+                        for r in range(min_row, max_row + 1):
+                            for c in range(min_col, max_col + 1):
+                                cell_obj = ws.cell(row=r, column=c)
+                                if style_name:
+                                    self._apply_named_style_to_cell(entry["workbook_object"], cell_obj, style_name)
+                                if num_fmt:
+                                    cell_obj.number_format = str(num_fmt)
+                                if fmt:
+                                    self._apply_cell_formatting(cell_obj, fmt)
+                                cells_formatted += 1
+                    styled_ranges += 1
 
-        applied_widths: Dict[str, float] = {}
-        if auto_fit_columns:
-            fitted = self._compute_auto_fit_widths(
-                ws, min_width=min_col_width, max_width=max_col_width, padding=col_padding
-            )
-            for col_letter, width in fitted.items():
-                ws.column_dimensions[col_letter].width = width
-                applied_widths[col_letter] = width
+            applied_widths: Dict[str, float] = {}
+            if auto_fit_columns:
+                fitted = self._compute_auto_fit_widths(
+                    ws, min_width=min_col_width, max_width=max_col_width, padding=col_padding
+                )
+                for col_letter, width in fitted.items():
+                    self._ensure_single_column_dimension(ws, col_letter).width = width
+                    applied_widths[col_letter] = width
 
-        if column_widths:
-            for col_spec, raw_width in column_widths.items():
-                width_val = float(raw_width)
-                if width_val <= 0:
-                    raise ValueError(f"Column width for '{col_spec}' must be positive")
-                for col_letter in self._expand_column_spec(col_spec):
-                    ws.column_dimensions[col_letter].width = width_val
-                    applied_widths[col_letter] = width_val
+            if column_widths:
+                for col_spec, raw_width in column_widths.items():
+                    width_val = float(raw_width)
+                    if width_val <= 0:
+                        raise ValueError(f"Column width for '{col_spec}' must be positive")
+                    for col_letter in self._expand_column_spec(col_spec):
+                        self._ensure_single_column_dimension(ws, col_letter).width = width_val
+                        applied_widths[col_letter] = width_val
 
-        applied_heights: Dict[str, float] = {}
-        if row_heights:
-            for row_spec, raw_height in row_heights.items():
-                height_val = float(raw_height)
-                if height_val <= 0:
-                    raise ValueError(f"Row height for '{row_spec}' must be positive")
-                for row_idx in self._expand_row_spec(row_spec):
-                    ws.row_dimensions[row_idx].height = height_val
-                    applied_heights[str(row_idx)] = height_val
+            if applied_widths:
+                self._sort_column_dimensions(ws)
 
-        if freeze_panes is not None:
-            if freeze_panes == "":
-                ws.freeze_panes = None
-            else:
-                ws.freeze_panes = validate_cell_ref(freeze_panes)
+            applied_heights: Dict[str, float] = {}
+            if row_heights:
+                for row_spec, raw_height in row_heights.items():
+                    height_val = float(raw_height)
+                    if height_val <= 0:
+                        raise ValueError(f"Row height for '{row_spec}' must be positive")
+                    for row_idx in self._expand_row_spec(row_spec):
+                        ws.row_dimensions[row_idx].height = height_val
+                        applied_heights[str(row_idx)] = height_val
 
-        merged: List[str] = []
-        if merge_ranges:
-            for mref in merge_ranges:
-                clean_mref = validate_range_ref(mref)
-                if ":" not in clean_mref:
-                    raise ValueError(f"Merge range '{mref}' must be a multi-cell range like 'A1:G1'")
-                ws.merge_cells(clean_mref)
-                merged.append(clean_mref)
+            if freeze_panes is not None:
+                if freeze_panes == "":
+                    ws.freeze_panes = None
+                else:
+                    ws.freeze_panes = validate_cell_ref(freeze_panes)
 
-        if show_gridlines is not None:
-            ws.views.sheetView[0].showGridLines = bool(show_gridlines)
+            merged: List[str] = []
+            if merge_ranges:
+                for mref in merge_ranges:
+                    clean_mref = validate_range_ref(mref)
+                    if ":" not in clean_mref:
+                        raise ValueError(f"Merge range '{mref}' must be a multi-cell range like 'A1:G1'")
+                    ws.merge_cells(clean_mref)
+                    merged.append(clean_mref)
 
-        await self._save_working_copy(entry)
+            if show_gridlines is not None:
+                ws.views.sheetView[0].showGridLines = bool(show_gridlines)
+
+            await self._save_working_copy(entry, sheet_names=ws.title)
+            sheet_title = ws.title
+            final_freeze = ws.freeze_panes
+            final_grid = ws.views.sheetView[0].showGridLines
         return sanitize_for_json({
             "status": "success",
             "workbook_id": workbook_id,
-            "sheet_name": ws.title,
+            "sheet_name": sheet_title,
             "styled_ranges": styled_ranges,
             "cells_formatted": cells_formatted,
             "column_widths": applied_widths,
             "row_heights": applied_heights,
-            "freeze_panes": ws.freeze_panes,
+            "freeze_panes": final_freeze,
             "merged_ranges": merged,
-            "show_gridlines": ws.views.sheetView[0].showGridLines,
+            "show_gridlines": final_grid,
         })
 
     @classmethod
@@ -275,16 +654,19 @@ class ExcelFormatterMixin:
         self,
         workbook_id: Optional[str] = None,
         operations: Optional[List[Dict[str, Any]]] = None,
+        verbose: Optional[bool] = None,
     ) -> Dict[str, Any]:
         """Batch-format multiple worksheets in a single call and save once.
 
         Each item in operations may contain:
           sheet_name, column_widths, row_heights, freeze_panes, auto_fit_columns,
-          min_col_width, max_col_width, col_padding, styles, merge_ranges/merge_cells,
-          unmerge_ranges/unmerge_cells, hidden_rows, unhide_rows, hidden_columns,
-          unhide_columns, row_groups, column_groups, outline_summary_below,
-          outline_summary_right, clone_images_from, show_gridlines, tab_color,
-          auto_filter, zoom, page_setup, conditional_formatting, or workbook-level
+          min_col_width, max_col_width, col_padding, styles (with range or ranges),
+          merge_ranges/merge_cells, unmerge_ranges/unmerge_cells, hidden_rows,
+          unhide_rows, hidden_columns, unhide_columns, row_groups, column_groups,
+          replace_groups/replace_row_groups/replace_column_groups,
+          outline_summary_below, outline_summary_right, clone_images_from,
+          show_gridlines, tab_color, auto_filter, zoom, page_setup,
+          conditional_formatting, replace_colors, or workbook-level
           sheet_order / active_sheet (no sheet_name required).
         """
         if not operations:
@@ -294,17 +676,21 @@ class ExcelFormatterMixin:
         entry = self._get_entry(workbook_id)
         workbook_id = entry["metadata"]["workbook_id"]
         async with self._get_wb_lock(workbook_id):
-            return await self._batch_format_workbook_locked(entry, workbook_id, operations)
+            return await self._batch_format_workbook_locked(
+                entry, workbook_id, operations, verbose=verbose
+            )
 
     async def _batch_format_workbook_locked(
         self,
         entry: Dict[str, Any],
         workbook_id: str,
         operations: List[Dict[str, Any]],
+        verbose: Optional[bool] = None,
     ) -> Dict[str, Any]:
         sheet_summaries: List[Dict[str, Any]] = []
         op_warnings: List[str] = []
         total_cells = 0
+        total_colors_replaced = 0
 
         known_op_keys = {
             "sheet_name", "sheet", "worksheet", "worksheet_name", "tab",
@@ -316,10 +702,12 @@ class ExcelFormatterMixin:
             "unhide_columns", "unhide_cols",
             "row_groups", "outline_rows", "column_groups", "col_groups",
             "outline_columns", "outline_cols",
+            "replace_groups", "replace_row_groups", "replace_column_groups", "replace_col_groups",
             "outline_summary_below", "outline_summary_right",
             "clone_images_from", "copy_images_from",
             "copy_style_from", "tab_color", "auto_filter",
             "zoom", "zoom_scale", "page_setup", "conditional_formatting",
+            "replace_colors",
             "sheet_order", "active_sheet",
             "styles", "rules", "cell_styles", "formats", "range_styles",
             "style_rules", "cell_formats", "formatting_rules", "number_formats",
@@ -334,11 +722,13 @@ class ExcelFormatterMixin:
         sheet_level_flags = (
             "auto_color_financial_model", "auto_fit_columns", "freeze_panes",
             "show_gridlines", "outline_summary_below", "outline_summary_right",
+            "replace_groups", "replace_row_groups", "replace_column_groups", "replace_col_groups",
+            "replace_colors",
             "clone_images_from", "copy_images_from",
             "tab_color", "zoom", "zoom_scale", "page_setup",
         )
         range_specific_keys = (
-            "range", "cells", "cell_range", "range_ref",
+            "range", "ranges", "cells", "cell_range", "range_ref",
             "column_widths", "column_width", "row_heights",
             "merge_ranges", "merge_cells", "unmerge_ranges", "unmerge_cells",
             "hidden_rows", "unhide_rows", "hidden_columns", "hidden_cols",
@@ -466,9 +856,10 @@ class ExcelFormatterMixin:
             ws = self._get_sheet(entry, self._extract_batch_sheet_name(op))
             styled_ranges = 0
             cells_formatted = 0
+            col_dims_touched = False
 
             is_flat_range_op = any(
-                k in op for k in ("range", "cells", "cell_range", "range_ref")
+                k in op for k in ("range", "ranges", "cells", "cell_range", "range_ref")
             )
             if not is_flat_range_op:
                 unknown_keys = sorted(set(op.keys()) - known_op_keys)
@@ -488,7 +879,7 @@ class ExcelFormatterMixin:
             if is_flat_range_op:
                 # Fallback: accept flat per-range op like {'sheet_name': 'IS', 'range': 'A1:G1', 'bold': True}
                 flat_rule = {k: v for k, v in op.items() if k not in known_op_keys}
-                if any(k not in ("range", "cells", "cell_range", "range_ref") for k in flat_rule):
+                if any(k not in ("range", "ranges", "cells", "cell_range", "range_ref") for k in flat_rule):
                     combined_rules.append(flat_rule)
             for skey in style_list_keys:
                 val = op.get(skey)
@@ -540,10 +931,21 @@ class ExcelFormatterMixin:
                                 styles_copied_cells += 1
                     if copy_widths:
                         for dc in range(s_c2 - s_c1 + 1):
-                            sc_let = get_column_letter(s_c1 + dc)
+                            sc_idx = s_c1 + dc
+                            sc_let = get_column_letter(sc_idx)
                             tc_let = get_column_letter(t_c1 + dc)
+                            src_w = None
                             if sc_let in src_ws.column_dimensions and src_ws.column_dimensions[sc_let].width is not None:
-                                ws.column_dimensions[tc_let].width = src_ws.column_dimensions[sc_let].width
+                                src_w = src_ws.column_dimensions[sc_let].width
+                            else:
+                                for sk, scd in src_ws.column_dimensions.items():
+                                    sb = self._col_dim_bounds(sk, scd)
+                                    if sb is not None and sb[0] <= sc_idx <= sb[1] and scd.width is not None:
+                                        src_w = scd.width
+                                        break
+                            if src_w is not None:
+                                self._ensure_single_column_dimension(ws, tc_let).width = src_w
+                                col_dims_touched = True
                 cells_formatted += styles_copied_cells
 
             for rule in combined_rules:
@@ -636,8 +1038,9 @@ class ExcelFormatterMixin:
                     layout=sh_lay,
                 )
                 for col_letter, width in fitted.items():
-                    ws.column_dimensions[col_letter].width = width
+                    self._ensure_single_column_dimension(ws, col_letter).width = width
                     applied_widths[col_letter] = width
+                    col_dims_touched = True
 
             if isinstance(raw_col_widths, list):
                 start_col_idx = 1
@@ -670,8 +1073,9 @@ class ExcelFormatterMixin:
                 if width_val <= 0:
                     raise ValueError(f"Column width for '{col_spec}' must be positive")
                 for col_letter in self._expand_column_spec(col_spec):
-                    ws.column_dimensions[col_letter].width = width_val
+                    self._ensure_single_column_dimension(ws, col_letter).width = width_val
                     applied_widths[col_letter] = width_val
+                    col_dims_touched = True
 
             for row_spec, raw_height in (op.get("row_heights") or {}).items():
                 height_val = float(raw_height)
@@ -739,32 +1143,57 @@ class ExcelFormatterMixin:
                     ws.row_dimensions[r_idx].hidden = False
                     rows_hidden_count += 1
 
-            # Hidden / unhidden columns
+            # Hidden / unhidden columns (non-overlapping single-column entries)
             cols_hidden_count = 0
             raw_hidden_cols = op.get("hidden_columns") if op.get("hidden_columns") is not None else op.get("hidden_cols")
             if isinstance(raw_hidden_cols, dict):
                 for c_spec, is_hid in raw_hidden_cols.items():
                     for c_let in self._expand_column_spec(c_spec):
-                        ws.column_dimensions[c_let].hidden = bool(is_hid)
+                        self._ensure_single_column_dimension(ws, c_let).hidden = bool(is_hid)
                         cols_hidden_count += 1
+                        col_dims_touched = True
             elif isinstance(raw_hidden_cols, (list, tuple)):
                 for c_spec in raw_hidden_cols:
                     for c_let in self._expand_column_spec(c_spec):
-                        ws.column_dimensions[c_let].hidden = True
+                        self._ensure_single_column_dimension(ws, c_let).hidden = True
                         cols_hidden_count += 1
+                        col_dims_touched = True
             elif raw_hidden_cols is not None:
                 for c_let in self._expand_column_spec(raw_hidden_cols):
-                    ws.column_dimensions[c_let].hidden = True
+                    self._ensure_single_column_dimension(ws, c_let).hidden = True
                     cols_hidden_count += 1
+                    col_dims_touched = True
             unhide_cols = op.get("unhide_columns") if op.get("unhide_columns") is not None else op.get("unhide_cols")
             for c_spec in (unhide_cols or []):
                 for c_let in self._expand_column_spec(c_spec):
-                    ws.column_dimensions[c_let].hidden = False
+                    self._ensure_single_column_dimension(ws, c_let).hidden = False
                     cols_hidden_count += 1
+                    col_dims_touched = True
 
-            # Row outline collapse groups (1 2 3 buttons)
+            # Row & column outline collapse groups (1 2 3 buttons) + optional idempotent replace_*_groups
             outline_groups_applied = 0
             row_groups = list(op.get("row_groups") or []) + list(op.get("outline_rows") or [])
+            col_groups = (
+                list(op.get("column_groups") or [])
+                + list(op.get("col_groups") or [])
+                + list(op.get("outline_columns") or [])
+                + list(op.get("outline_cols") or [])
+            )
+            replace_all_groups = bool(op.get("replace_groups", False))
+            do_replace_rows = bool(op.get("replace_row_groups", False)) or (
+                replace_all_groups and (bool(row_groups) or not col_groups)
+            )
+            do_replace_cols = bool(
+                op.get("replace_column_groups", op.get("replace_col_groups", False))
+            ) or (replace_all_groups and (bool(col_groups) or not row_groups))
+
+            if do_replace_rows:
+                for rd in ws.row_dimensions.values():
+                    if getattr(rd, "outlineLevel", 0):
+                        rd.outlineLevel = 0
+                        rd.hidden = False
+                        rd.collapsed = False
+
             for grp in row_groups:
                 if isinstance(grp, str):
                     r_indices = self._expand_row_spec(grp)
@@ -788,13 +1217,15 @@ class ExcelFormatterMixin:
                     ws.row_dimensions[r_idx].hidden = hid
                 outline_groups_applied += 1
 
-            # Column outline collapse groups (1 2 3 buttons, preserving per-column widths)
-            col_groups = (
-                list(op.get("column_groups") or [])
-                + list(op.get("col_groups") or [])
-                + list(op.get("outline_columns") or [])
-                + list(op.get("outline_cols") or [])
-            )
+            if do_replace_cols:
+                for cd in ws.column_dimensions.values():
+                    if getattr(cd, "outlineLevel", 0):
+                        cd.outlineLevel = 0
+                        cd.hidden = False
+                        cd.collapsed = False
+                        col_dims_touched = True
+
+            # Column outline collapse groups (non-overlapping single-column <col> entries preserve widths & outlineLevel)
             for grp in col_groups:
                 if isinstance(grp, str):
                     c_letters = self._expand_column_spec(grp)
@@ -814,9 +1245,14 @@ class ExcelFormatterMixin:
                 else:
                     raise ValueError("Each column_groups entry must be a dict or column-range string like 'L:O'")
                 for c_let in c_letters:
-                    ws.column_dimensions[c_let].outlineLevel = level
-                    ws.column_dimensions[c_let].hidden = hid
+                    cd = self._ensure_single_column_dimension(ws, c_let)
+                    cd.outlineLevel = level
+                    cd.hidden = hid
+                    col_dims_touched = True
                 outline_groups_applied += 1
+
+            if col_dims_touched:
+                self._sort_column_dimensions(ws)
 
             if outline_groups_applied > 0:
                 ws.views.sheetView[0].showOutlineSymbols = True
@@ -824,6 +1260,17 @@ class ExcelFormatterMixin:
                 ws.sheet_properties.outlinePr.summaryBelow = bool(op["outline_summary_below"])
             if "outline_summary_right" in op and op["outline_summary_right"] is not None:
                 ws.sheet_properties.outlinePr.summaryRight = bool(op["outline_summary_right"])
+
+            # Fast hex palette swap across existing styled cells (zero tinting of unstyled cells)
+            colors_replaced_stats: Optional[Dict[str, int]] = None
+            if op.get("replace_colors") is not None:
+                colors_replaced_stats = self._apply_replace_colors(ws, op["replace_colors"])
+                cells_formatted += colors_replaced_stats["cells_touched"]
+                total_colors_replaced += (
+                    colors_replaced_stats["fills_swapped"]
+                    + colors_replaced_stats["fonts_swapped"]
+                    + colors_replaced_stats["borders_swapped"]
+                )
 
             # Floating worksheet image cloning (fixed-size AbsoluteAnchor by default + SHA-256 deduplication)
             images_cloned = 0
@@ -1088,16 +1535,26 @@ class ExcelFormatterMixin:
                 sh_summary["images_skipped_duplicates"] = images_skipped_dups
             if cf_applied:
                 sh_summary["conditional_formatting_rules_added"] = cf_applied
+            if colors_replaced_stats is not None:
+                sh_summary["colors_replaced"] = colors_replaced_stats
             sheet_summaries.append(sh_summary)
 
-        await self._save_working_copy(entry)
+        sheets_modified = list(dict.fromkeys(s["sheet_name"] for s in sheet_summaries))
+        await self._save_working_copy(entry, sheet_names=sheets_modified)
+        use_compact = (verbose is False) or (verbose is None and len(sheet_summaries) > 10)
         out: Dict[str, Any] = {
             "status": "success",
             "workbook_id": workbook_id,
             "sheets_formatted": len(sheet_summaries),
             "total_cells_formatted": total_cells,
-            "sheets": sheet_summaries,
         }
+        if use_compact:
+            out["sheets_modified"] = sheets_modified
+            out["compact_summary"] = True
+        else:
+            out["sheets"] = sheet_summaries
+        if total_colors_replaced:
+            out["total_colors_replaced"] = total_colors_replaced
         if applied_sheet_order is not None:
             out["sheet_order"] = applied_sheet_order
             out["active_sheet"] = applied_active_sheet
@@ -1129,30 +1586,32 @@ class ExcelFormatterMixin:
         """Apply a named Excel cell style (e.g. 'Good', 'Input', 'Total', 'Heading 1') to a range."""
         entry = self._get_entry(workbook_id)
         workbook_id = entry["metadata"]["workbook_id"]
-        wb = entry["workbook_object"]
-        ws = self._get_sheet(entry, sheet_name)
+        async with self._get_wb_lock(workbook_id):
+            wb = entry["workbook_object"]
+            ws = self._get_sheet(entry, sheet_name)
 
-        resolved_style = self._ensure_named_style(wb, style_name)
-        min_col, min_row, max_col, max_row, normalized_ref = self._resolve_format_bounds(
-            ws, cell_range
-        )
+            resolved_style = self._ensure_named_style(wb, style_name)
+            min_col, min_row, max_col, max_row, normalized_ref = self._resolve_format_bounds(
+                ws, cell_range
+            )
 
-        cells_styled = 0
-        for r in range(min_row, max_row + 1):
-            for c in range(min_col, max_col + 1):
-                cell_obj = ws.cell(row=r, column=c)
-                cell_obj.style = resolved_style
-                if number_format:
-                    cell_obj.number_format = str(number_format)
-                if overrides:
-                    self._apply_cell_formatting(cell_obj, overrides)
-                cells_styled += 1
+            cells_styled = 0
+            for r in range(min_row, max_row + 1):
+                for c in range(min_col, max_col + 1):
+                    cell_obj = ws.cell(row=r, column=c)
+                    cell_obj.style = resolved_style
+                    if number_format:
+                        cell_obj.number_format = str(number_format)
+                    if overrides:
+                        self._apply_cell_formatting(cell_obj, overrides)
+                    cells_styled += 1
 
-        await self._save_working_copy(entry)
+            await self._save_working_copy(entry, sheet_names=ws.title)
+            sheet_title = ws.title
         return sanitize_for_json({
             "status": "success",
             "workbook_id": workbook_id,
-            "sheet_name": ws.title,
+            "sheet_name": sheet_title,
             "range": normalized_ref,
             "style_name": resolved_style,
             "cells_styled": cells_styled,
@@ -1801,17 +2260,18 @@ class ExcelFormatterMixin:
     def _extract_style_rule(
         rule: Dict[str, Any],
         sheet_title: Optional[str] = None,
-    ) -> Tuple[str, Optional[str], Optional[str], Optional[Dict[str, Any]]]:
-        """Accept both nested {'range', 'formatting': {...}} and flat {'range', 'bold': True, ...} style rules."""
+    ) -> Tuple[Union[str, List[str]], Optional[str], Optional[str], Optional[Dict[str, Any]]]:
+        """Accept nested {'range'/'ranges', 'formatting': {...}} and flat {'range'/'ranges', 'bold': True, ...} style rules."""
         ref = (
-            rule.get("range")
+            rule.get("ranges")
+            or rule.get("range")
             or rule.get("cells")
             or rule.get("cell_range")
             or rule.get("range_ref")
         )
         if not ref:
             loc = f" on sheet '{sheet_title}'" if sheet_title else ""
-            raise ValueError(f"Each style entry{loc} must include a 'range' (e.g. 'A1:G1')")
+            raise ValueError(f"Each style entry{loc} must include a 'range' or 'ranges' (e.g. 'A1:G1' or ['E12:E22', 'P12:P22'])")
         raw_style_val = rule.get("style")
         style_name = (
             rule.get("cell_style")
@@ -1825,7 +2285,7 @@ class ExcelFormatterMixin:
             or rule.get("format_code")
         )
         reserved = {
-            "range", "cells", "cell_range", "range_ref",
+            "range", "ranges", "cells", "cell_range", "range_ref",
             "formatting", "style", "format",
             "number_format", "num_format", "num_fmt", "format_code",
             "cell_style", "style_name",
@@ -1838,7 +2298,12 @@ class ExcelFormatterMixin:
             nested_val = rule.get(nested_key)
             if isinstance(nested_val, dict):
                 merged_fmt.update(nested_val)
-        return str(ref), style_name, num_fmt, (merged_fmt or None)
+        normalized_ref: Union[str, List[str]] = (
+            [str(p).strip() for p in ref if str(p).strip()]
+            if isinstance(ref, (list, tuple))
+            else str(ref)
+        )
+        return normalized_ref, style_name, num_fmt, (merged_fmt or None)
 
     @classmethod
     def _apply_named_style_to_cell(cls, wb, cell, style_name: str) -> None:

@@ -962,6 +962,443 @@ async def test_worksheet_crud_trailing_space_and_set_active_syncs_tab_selected(t
     assert [ws.views.sheetView[0].tabSelected for ws in wb_re.worksheets] == [False, True]
 
 
+@pytest.mark.asyncio
+async def test_column_group_non_overlapping_xml_replace_groups_and_replace_colors(tmp_path):
+    """Verify (1) zero overlapping <col> XML when combining column_groups + column_widths, (2) idempotent replace_row_groups/replace_column_groups, and (3) workbook-wide replace_colors palette swap."""
+    import xml.etree.ElementTree as ET
+    import zipfile
+    from openpyxl import Workbook, load_workbook
+    from openpyxl.formatting.rule import CellIsRule
+    from openpyxl.styles import Font, PatternFill
+
+    src = tmp_path / "palette_groups_src.xlsx"
+    out = tmp_path / "palette_groups_out.xlsx"
+
+    wb_in = Workbook()
+    ws_is = wb_in.active
+    ws_is.title = "Income Statement"
+    # Pre-seed an overlapping/multi-column range just like Excel emits on save
+    ws_is.column_dimensions.group("AK", "AN", outline_level=1, hidden=False)
+    ws_is.column_dimensions["AI"].min = 35
+    ws_is.column_dimensions["AI"].max = 45
+    ws_is.column_dimensions["AI"].width = 12.0
+
+    # Styled cells + unstyled blank separator + navy header + CF rule
+    ws_is["A1"] = "Section Heading"
+    ws_is["A1"].fill = PatternFill("solid", start_color="1F4E78", end_color="1F4E78")
+    ws_is["A1"].font = Font(name="Arial", size=11, bold=True, color="FFFFFF")
+
+    ws_is["A2"] = "Green Highlight"
+    ws_is["A2"].fill = PatternFill("solid", start_color="C6EFCE", end_color="C6EFCE")
+    ws_is["A2"].font = Font(name="Arial", size=11, bold=True, color="006100")
+
+    ws_is["A3"] = "Green Fill Only"
+    ws_is["A3"].fill = PatternFill("solid", start_color="C6EFCE", end_color="C6EFCE")
+    ws_is["A3"].font = Font(name="Arial", size=10, color="000000")
+
+    ws_is["A4"] = "Green Font Only"
+    ws_is["A4"].font = Font(name="Arial", size=10, color="006100")
+
+    ws_is["A5"] = "Unstyled Separator"  # No fill, default font -> MUST NOT be tinted!
+    ws_is.conditional_formatting.add(
+        "B2:B5",
+        CellIsRule(
+            operator="greaterThan",
+            formula=["0"],
+            font=Font(color="006100"),
+            fill=PatternFill("solid", start_color="C6EFCE", end_color="C6EFCE"),
+        ),
+    )
+
+    ws_cf = wb_in.create_sheet("Cash Flow")
+    ws_cf["A1"] = "CF Green"
+    ws_cf["A1"].fill = PatternFill("solid", start_color="C6EFCE", end_color="C6EFCE")
+    ws_cf["A1"].font = Font(name="Arial", size=11, color="006100")
+    ws_cf["A2"] = "CF Plain"
+    wb_in.save(str(src))
+
+    excel = ExcelController()
+    opened = await excel.open_workbook(str(src))
+    wid = opened["workbook_id"]
+    try:
+        # Step 1: Set column_widths + column_groups (AK..AN) + initial row_groups + standalone hidden row 20
+        r1 = await excel.batch_format_workbook(
+            workbook_id=wid,
+            operations=[
+                {
+                    "sheet_name": "Income Statement",
+                    "column_widths": {"AK": 17, "AL": 17, "AM": 17, "AN": 17},
+                    "column_groups": [
+                        {"start": "D", "end": "F", "level": 1, "collapsed": False},
+                        {"start": "AK", "end": "AN", "level": 1, "collapsed": True},
+                    ],
+                    "row_groups": [
+                        {"start": 5, "end": 8, "level": 1, "collapsed": True},
+                        {"start": 12, "end": 15, "level": 1, "collapsed": False},
+                    ],
+                    "hidden_rows": [20],
+                }
+            ],
+        )
+        assert r1["status"] == "success"
+
+        # Step 2: Idempotent replace_row_groups (leaves column_groups & standalone hidden row 20 intact)
+        r2 = await excel.batch_format_workbook(
+            workbook_id=wid,
+            operations=[
+                {
+                    "sheet_name": "Income Statement",
+                    "replace_row_groups": True,
+                    "row_groups": [{"start": 10, "end": 11, "level": 1, "collapsed": False}],
+                }
+            ],
+        )
+        assert r2["status"] == "success"
+
+        # Step 3: Idempotent replace_column_groups (drops D:F, keeps AK:AN with exact widths)
+        r3 = await excel.batch_format_workbook(
+            workbook_id=wid,
+            operations=[
+                {
+                    "sheet_name": "Income Statement",
+                    "replace_column_groups": True,
+                    "column_groups": [{"start": "AK", "end": "AN", "level": 1, "collapsed": True}],
+                }
+            ],
+        )
+        assert r3["status"] == "success"
+
+        # Step 4: Workbook-wide replace_colors (no sheet_name required!) across both sheets
+        r4 = await excel.batch_format_workbook(
+            workbook_id=wid,
+            operations=[
+                {
+                    "replace_colors": [
+                        {
+                            "from_fill": "#C6EFCE",
+                            "to_fill": "#D9EAF7",
+                            "from_font": "#006100",
+                            "to_font": "#004E89",
+                        }
+                    ]
+                }
+            ],
+        )
+        assert r4["status"] == "success"
+        assert r4["sheets_formatted"] == 2
+        assert r4["total_colors_replaced"] == 6  # IS: 2 fills + 2 fonts; CF: 1 fill + 1 font
+
+        await excel.save_workbook(wid, str(out))
+    finally:
+        await excel.close_workbook(wid)
+
+    # Verify raw OOXML <cols> has ZERO overlapping [min, max] entries and ascending order!
+    with zipfile.ZipFile(str(out), "r") as zf:
+        sheet1_xml = zf.read("xl/worksheets/sheet1.xml")
+    root = ET.fromstring(sheet1_xml)
+    ns = {"m": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
+    col_els = root.findall(".//m:cols/m:col", ns)
+    assert col_els, "Expected <col> elements in sheet1.xml"
+    intervals = []
+    ak_an_by_idx = {}
+    for el in col_els:
+        cmin, cmax = int(el.attrib["min"]), int(el.attrib["max"])
+        assert cmin <= cmax
+        intervals.append((cmin, cmax))
+        if cmin == cmax and 37 <= cmin <= 40:
+            ak_an_by_idx[cmin] = el.attrib
+    for prev, curr in zip(intervals, intervals[1:]):
+        assert prev[1] < curr[0], f"Overlapping or unsorted <col> intervals: {intervals}"
+    assert set(ak_an_by_idx.keys()) == {37, 38, 39, 40}
+    for idx in (37, 38, 39, 40):
+        assert float(ak_an_by_idx[idx]["width"]) == 17.0
+        assert ak_an_by_idx[idx].get("outlineLevel") == "1"
+        assert ak_an_by_idx[idx].get("hidden") == "1"
+
+    # Reload via openpyxl and check groups + palette swap
+    wb_re = load_workbook(str(out))
+    ws_re = wb_re["Income Statement"]
+    # Old row groups cleared, standalone row 20 stayed hidden, new rows 10..11 grouped
+    for r_old in (5, 6, 7, 8, 12, 13, 14, 15):
+        assert (ws_re.row_dimensions[r_old].outlineLevel or 0) == 0
+        assert not ws_re.row_dimensions[r_old].hidden
+    assert ws_re.row_dimensions[20].hidden is True
+    assert ws_re.row_dimensions[10].outlineLevel == 1
+    assert ws_re.row_dimensions[11].outlineLevel == 1
+    # Old column group D..F cleared, AK..AN preserved with width=17 & outlineLevel=1
+    for c_old in ("D", "E", "F"):
+        assert (ws_re.column_dimensions[c_old].outlineLevel or 0) == 0
+    for c_new in ("AK", "AL", "AM", "AN"):
+        assert ws_re.column_dimensions[c_new].width == 17.0
+        assert ws_re.column_dimensions[c_new].outlineLevel == 1
+        assert ws_re.column_dimensions[c_new].hidden is True
+
+    # Palette swap verified with zero tinting of unstyled or navy cells
+    assert ws_re["A1"].fill.start_color.rgb.endswith("1F4E78")
+    assert ws_re["A1"].font.color.rgb.endswith("FFFFFF")
+    assert ws_re["A2"].fill.start_color.rgb.endswith("D9EAF7")
+    assert ws_re["A2"].font.color.rgb.endswith("004E89")
+    assert ws_re["A2"].font.bold is True and ws_re["A2"].font.name == "Arial"
+    assert ws_re["A3"].fill.start_color.rgb.endswith("D9EAF7")
+    assert ws_re["A3"].font.color.rgb.endswith("000000")
+    assert ws_re["A4"].fill.fill_type is None
+    assert ws_re["A4"].font.color.rgb.endswith("004E89")
+    assert ws_re["A5"].fill.fill_type is None
+
+    ws_cf_re = wb_re["Cash Flow"]
+    assert ws_cf_re["A1"].fill.start_color.rgb.endswith("D9EAF7")
+    assert ws_cf_re["A1"].font.color.rgb.endswith("004E89")
+    assert ws_cf_re["A2"].fill.fill_type is None
+
+
+@pytest.mark.asyncio
+async def test_multirange_styles_selective_inspect_sections_and_modified_save_warnings(tmp_path):
+    """Verify multi-range 'ranges' styles, selective inspect_workbook sections, modified-only save warnings, close_after_save, and verbose controls."""
+    from openpyxl import Workbook, load_workbook
+
+    seed_path = tmp_path / "ExistingModel.xlsx"
+    wb_seed = Workbook()
+    ws_untouched = wb_seed.active
+    ws_untouched.title = "Untouched"
+    ws_untouched["A1"] = "Legacy Tab"
+    ws_untouched["B1"] = "#REF!"  # Pre-existing error on an untouched sheet
+
+    ws_edit = wb_seed.create_sheet("Summary")
+    ws_edit["A1"] = "Metric"
+    ws_edit["B1"] = "Y1"
+    ws_edit["C1"] = "Y2"
+    ws_edit["D1"] = "Y3"
+    ws_edit["A2"] = "Revenue"
+    ws_edit["B2"] = 100
+    ws_edit["C2"] = 120
+    ws_edit["D2"] = 150
+    ws_edit.merge_cells("A5:D5")
+    ws_edit["A5"] = "Notes"
+    wb_seed.save(str(seed_path))
+    wb_seed.close()
+
+    excel = ExcelController()
+    opened = await excel.open_workbook(str(seed_path))
+    wid = opened["workbook_id"]
+
+    # 1. Multi-range 'ranges' inside styles + flat multi-range op + slice column_widths & row_heights + verbose=False
+    fmt_res = await excel.batch_format_workbook(
+        workbook_id=wid,
+        operations=[
+            {
+                "sheet_name": "Summary",
+                "column_widths": {"B:D": 16},
+                "row_heights": {"2:3": 22},
+                "styles": [
+                    {
+                        "ranges": ["B2:B2", "D2:D2"],
+                        "bold": True,
+                        "bg_color": "#D9EAF7",
+                        "number_format": "$#,##0",
+                    }
+                ],
+            },
+            {
+                "sheet_name": "Summary",
+                "ranges": ["A1:A1", "D1:D1"],
+                "italic": True,
+            },
+        ],
+        verbose=False,
+    )
+    assert fmt_res["status"] == "success"
+    assert "sheets" not in fmt_res
+    assert fmt_res.get("compact_summary") is True
+    assert fmt_res["sheets_modified"] == ["Summary"]
+
+    # 2. batch_write_ranges(verbose=False) omits per-range results while verbose=True (default) keeps them
+    w_quiet = await excel.batch_write_ranges(
+        workbook_id=wid,
+        operations=[{"sheet_name": "Summary", "start_cell": "B3", "data": [[200, 220, 250]]}],
+        verbose=False,
+    )
+    assert w_quiet["status"] == "success"
+    assert w_quiet["total_cells_written"] == 3
+    assert "results" not in w_quiet
+    assert "workbook_progress" not in w_quiet
+
+    w_default = await excel.batch_write_ranges(
+        workbook_id=wid,
+        operations=[{"sheet_name": "Summary", "start_cell": "A3", "data": [["EBITDA"]]}],
+    )
+    assert w_default["status"] == "success"
+    assert "results" in w_default
+    assert "workbook_progress" in w_default
+
+    # 3. save_workbook default warnings_scope='modified' skips untouched tab's pre-existing #REF!
+    save_mod = await excel.save_workbook(wid, str(seed_path))
+    assert save_mod["status"] == "success"
+    assert "sanity_warnings" not in save_mod
+
+    # warnings_scope='all' surfaces the untouched tab's #REF! warning, and close_after_save=True releases the handle
+    save_all = await excel.save_workbook(
+        wid, str(seed_path), close_after_save=True, warnings_scope="all"
+    )
+    assert save_all["status"] == "success"
+    assert save_all.get("closed_after_save") is True
+    assert wid not in excel.active_workbooks
+    assert any("Untouched" in w and "#REF!" in w for w in save_all.get("sanity_warnings", []))
+
+    # 4. Selective sections on inspect_workbook returns compact metadata/styles without values/tables/formulas
+    insp_compact = await excel.inspect_workbook(
+        file_path=str(seed_path),
+        sheet_names=["Summary"],
+        sections=["sheet_meta", "styles", "merges", "images"],
+    )
+    assert insp_compact["status"] == "success"
+    assert insp_compact["sections"] == ["images", "merges", "sheet_meta", "styles"]
+    sh_info = insp_compact["sheets"][0]
+    assert sh_info["sheet_name"] == "Summary"
+    assert "style_profile" in sh_info
+    assert "A5:D5" in sh_info.get("merged_ranges_sample", [])
+    assert "values" not in sh_info
+    assert "formulas" not in sh_info
+    assert "detected_tables" not in sh_info
+
+    with pytest.raises(ValueError, match="Invalid sections"):
+        await excel.inspect_workbook(file_path=str(seed_path), sections=["bogus_section"])
+
+    # Verify multi-range formatting & slice dimensions persisted on disk
+    wb_check = load_workbook(str(seed_path))
+    ws_check = wb_check["Summary"]
+    assert ws_check["B2"].font.bold is True
+    assert ws_check["D2"].font.bold is True
+    assert ws_check["C2"].font.bold is not True
+    assert ws_check["B2"].fill.start_color.rgb.endswith("D9EAF7")
+    assert ws_check["D2"].fill.start_color.rgb.endswith("D9EAF7")
+    assert ws_check["A1"].font.italic is True
+    assert ws_check["D1"].font.italic is True
+    for col_l in ("B", "C", "D"):
+        assert ws_check.column_dimensions[col_l].width == 16.0
+    assert ws_check.row_dimensions[2].height == 22.0
+    assert ws_check.row_dimensions[3].height == 22.0
+    wb_check.close()
+
+    # 5. Auto-compact >10 sheets on batch_format_workbook when verbose is omitted
+    many_wb = await excel.create_workbook(
+        title="ManySheets", sheet_names=[f"Tab_{i:02d}" for i in range(1, 13)]
+    )
+    many_id = many_wb["workbook_id"]
+    try:
+        auto_compact = await excel.batch_format_workbook(
+            workbook_id=many_id,
+            operations=[{"show_gridlines": False}],
+        )
+        assert auto_compact["status"] == "success"
+        assert auto_compact["sheets_formatted"] == 12
+        assert "sheets" not in auto_compact
+        assert auto_compact.get("compact_summary") is True
+
+        explicit_verbose = await excel.batch_format_workbook(
+            workbook_id=many_id,
+            operations=[{"show_gridlines": True}],
+            verbose=True,
+        )
+        assert explicit_verbose["status"] == "success"
+        assert len(explicit_verbose["sheets"]) == 12
+    finally:
+        await excel.close_workbook(many_id)
+
+
+@pytest.mark.asyncio
+async def test_audit_fixes_image_resave_delete_rename_warnings_csv_close_and_ranges_noop(tmp_path):
+    """Regression locks for repeated image saves + _save_workbook_ooxml, delete/rename modified_sheets tracking, csv close_after_save, and flat ranges no-op."""
+    import io
+    from openpyxl import Workbook, load_workbook
+    from openpyxl.drawing.image import Image as XLImage
+    from PIL import Image as PILImage
+
+    # 1. Embedded image saved twice on the same open handle + staged via _save_workbook_ooxml
+    excel = ExcelController()
+    wb_created = await excel.create_workbook(title="ImageSaveTest", sheet_names=["Cover"])
+    wid_img = wb_created["workbook_id"]
+    wb_obj = excel.active_workbooks[wid_img]["workbook_object"]
+    buf = io.BytesIO()
+    PILImage.new("RGB", (8, 8), color=(31, 78, 120)).save(buf, format="PNG")
+    buf.seek(0)
+    wb_obj["Cover"].add_image(XLImage(buf), "A1")
+
+    out_xlsx = tmp_path / "WithLogo.xlsx"
+    stage_xlsx = tmp_path / "StageLogo.xlsx"
+    try:
+        r_s1 = await excel.save_workbook(wid_img, str(out_xlsx))
+        assert r_s1["status"] == "success"
+        r_s2 = await excel.save_workbook(wid_img, str(out_xlsx))
+        assert r_s2["status"] == "success"
+        excel._save_workbook_ooxml(wb_obj, stage_xlsx)
+        r_s3 = await excel.save_workbook(wid_img, str(out_xlsx))
+        assert r_s3["status"] == "success"
+    finally:
+        await excel.close_workbook(wid_img)
+
+    for check_p in (out_xlsx, stage_xlsx):
+        re_wb = load_workbook(str(check_p))
+        assert len(re_wb["Cover"]._images) == 1
+        re_wb.close()
+
+    # 2. delete_worksheet marks downstream referencing sheets so default warnings_scope='modified' catches broken refs
+    seed_refs = tmp_path / "CrossRefs.xlsx"
+    wb_seed = Workbook()
+    ws_in = wb_seed.active
+    ws_in.title = "Inputs"
+    ws_in["A1"] = "Rev"
+    ws_in["B1"] = 100
+    ws_sum = wb_seed.create_sheet("Summary")
+    ws_sum["A1"] = "Total"
+    ws_sum["B1"] = "=Inputs!B1"
+    wb_seed.save(str(seed_refs))
+    wb_seed.close()
+
+    op_ref = await excel.open_workbook(str(seed_refs))
+    wid_ref = op_ref["workbook_id"]
+    try:
+        await excel.rename_worksheet(wid_ref, "Inputs", "Drivers")
+        mod_after_ren = excel.active_workbooks[wid_ref]["modified_sheets"]
+        assert "Inputs" not in mod_after_ren
+        assert "Drivers" in mod_after_ren
+        assert "Summary" in mod_after_ren
+
+        # Flat op with 'ranges' + column_widths only (no style keys) must not run a spurious no-op style loop
+        noop_fmt = await excel.batch_format_workbook(
+            workbook_id=wid_ref,
+            operations=[
+                {"sheet_name": "Summary", "ranges": ["A1:B1"], "column_widths": {"A:B": 14}}
+            ],
+        )
+        assert noop_fmt["status"] == "success"
+        assert noop_fmt["total_cells_formatted"] == 0
+        assert noop_fmt["sheets"][0]["styled_ranges"] == 0
+
+        await excel.save_workbook(wid_ref, str(seed_refs))
+        assert excel.active_workbooks[wid_ref]["modified_sheets"] == set()
+
+        await excel.delete_worksheet(wid_ref, "Drivers")
+        assert "Summary" in excel.active_workbooks[wid_ref]["modified_sheets"]
+        broken_save = await excel.save_workbook(wid_ref, str(seed_refs))
+        assert any("Drivers" in w for w in broken_save.get("sanity_warnings", []))
+
+        # 3. CSV export honors close_after_save=True
+        csv_out = tmp_path / "Summary.csv"
+        csv_res = await excel.save_workbook(
+            wid_ref, str(csv_out), format="csv", sheet_name="Summary", close_after_save=True
+        )
+        assert csv_res["status"] == "success"
+        assert csv_res.get("closed_after_save") is True
+        assert wid_ref not in excel.active_workbooks
+        assert csv_out.exists()
+    finally:
+        if wid_ref in excel.active_workbooks:
+            await excel.close_workbook(wid_ref)
+
+
+
+
+
 
 
 

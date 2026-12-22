@@ -121,10 +121,27 @@ class ExcelController(
             return wb.active
         return wb[resolve_sheet_name(sheet_name, list(wb.sheetnames))]
 
-    async def _save_working_copy(self, entry: Dict[str, Any]) -> None:
+    @staticmethod
+    def _mark_sheet_modified(entry: Dict[str, Any], sheet_names: Optional[Any] = None) -> None:
+        """Record modified worksheet title(s) on an open workbook entry for scoped save warnings."""
+        if not sheet_names:
+            return
+        mod = entry.setdefault("modified_sheets", set())
+        if isinstance(sheet_names, str):
+            mod.add(sheet_names)
+        else:
+            for s in sheet_names:
+                if isinstance(s, str) and s:
+                    mod.add(s)
+
+    async def _save_working_copy(
+        self, entry: Dict[str, Any], sheet_names: Optional[Any] = None
+    ) -> None:
         """Mark workbook dirty in memory; defer disk serialization until save_workbook."""
         entry["dirty"] = True
         entry.pop("_eval_cache", None)
+        if sheet_names:
+            self._mark_sheet_modified(entry, sheet_names)
 
     def _sync_metadata(self, entry: Dict[str, Any]) -> None:
         wb = entry["workbook_object"]

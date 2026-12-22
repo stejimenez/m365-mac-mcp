@@ -243,7 +243,7 @@ class ExcelWriterMixin:
             if formatting:
                 self._apply_cell_formatting(cell_obj, formatting)
 
-            await self._save_working_copy(entry)
+            await self._save_working_copy(entry, sheet_names=ws.title)
             num_fmt_out = cell_obj.number_format
             ws_title = ws.title
 
@@ -333,7 +333,7 @@ class ExcelWriterMixin:
                     elif formatting:
                         self._apply_cell_formatting(cell_obj, formatting)
 
-            await self._save_working_copy(entry)
+            await self._save_working_copy(entry, sheet_names=ws.title)
             ws_title = ws.title
 
         end_row = start_row + len(data) - 1
@@ -581,6 +581,7 @@ class ExcelWriterMixin:
         operations: Optional[List[Dict[str, Any]]] = None,
         allow_formula_overwrite: bool = False,
         sheet_name: Optional[str] = None,
+        verbose: bool = True,
     ) -> Dict[str, Any]:
         """Write multiple 2D ranges across one or more worksheets in a single call and save once."""
         if not operations:
@@ -596,6 +597,7 @@ class ExcelWriterMixin:
                 operations=operations,
                 allow_formula_overwrite=allow_formula_overwrite,
                 default_sheet=sheet_name,
+                verbose=verbose,
             )
 
     async def _batch_write_ranges_locked(
@@ -605,6 +607,7 @@ class ExcelWriterMixin:
         operations: List[Dict[str, Any]],
         allow_formula_overwrite: bool,
         default_sheet: Optional[str],
+        verbose: bool = True,
     ) -> Dict[str, Any]:
         wb = entry["workbook_object"]
 
@@ -771,8 +774,28 @@ class ExcelWriterMixin:
                 res_item["cell_map"] = cmap
             results.append(res_item)
 
-        await self._save_working_copy(entry)
-        out: Dict[str, Any] = {
+        sheets_modified = list(dict.fromkeys(r["sheet_name"] for r in results if r.get("sheet_name")))
+        total_cells_written = sum(
+            int(r.get("rows_written", 0)) * int(r.get("columns_written", 0)) for r in results
+        )
+        await self._save_working_copy(entry, sheet_names=sheets_modified)
+        if not verbose:
+            out: Dict[str, Any] = {
+                "status": "success",
+                "workbook_id": workbook_id,
+                "operations_completed": len(results),
+                "total_cells_written": total_cells_written,
+                "sheets_modified": sheets_modified,
+            }
+            if formulas_updated:
+                out["formulas_updated"] = formulas_updated
+            if all_warnings:
+                out["formula_warnings"] = all_warnings
+            if range_warnings:
+                out["warnings"] = range_warnings
+            return sanitize_for_json(out)
+
+        out = {
             "status": "success",
             "workbook_id": workbook_id,
             "operations_completed": len(results),
@@ -851,7 +874,7 @@ class ExcelWriterMixin:
             if formatting:
                 self._apply_cell_formatting(cell_obj, formatting)
 
-            await self._save_working_copy(entry)
+            await self._save_working_copy(entry, sheet_names=ws.title)
             ws_title = ws.title
             num_fmt_out = cell_obj.number_format
 

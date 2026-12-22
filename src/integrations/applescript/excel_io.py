@@ -196,7 +196,15 @@ class AppleScriptExcelIOMixin:
             # 'auto' (default): attach formatted display strings on compact KPI/summary tables (<= 50 cells)
             want_display = total_cells <= 50 and (has_meaningful_format_diff or bool(clipped_cells))
 
-        return (str_rows if want_display else None), clipped_cells
+        if want_display:
+            cleaned_display: Optional[List[List[str]]] = [
+                [re.sub(r"\s+", " ", str(cell).strip()) if str(cell).strip() else "" for cell in srow]
+                for srow in str_rows
+            ]
+        else:
+            cleaned_display = None
+
+        return cleaned_display, clipped_cells
 
     @staticmethod
     def _trim_and_cap_live_grid(

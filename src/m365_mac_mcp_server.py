@@ -142,6 +142,15 @@ def _resolve_profile_env() -> str:
 _ACTIVE_PROFILE_LABEL, _PROFILE_APPS, _PROFILE_COMPACT = _parse_mcp_profile(
     _resolve_profile_env()
 )
+_RAW_MCP_MODE = os.environ.get("M365_MCP_MODE", "standard").strip().lower()
+if not _RAW_MCP_MODE or _RAW_MCP_MODE in ("standard", "local", "default"):
+    _ACTIVE_MODE = "standard"
+elif _RAW_MCP_MODE == "frontier":
+    _ACTIVE_MODE = "frontier"
+else:
+    raise ValueError(
+        f"Invalid M365_MCP_MODE='{_RAW_MCP_MODE}'. Valid values: standard, frontier."
+    )
 _REGISTERED_TOOL_NAMES: List[str] = []
 
 async def _sync_client_roots_from_context(ctx: Any) -> None:
@@ -471,6 +480,7 @@ _DESTRUCTIVE_TOOLS = frozenset({
     "excel_live_write_range",
     "excel_live_batch_write_cells",
     "excel_live_save",
+    "excel_live_recalc_and_save",
     "close_document",
     "close_workbook",
     "word_live_close",
@@ -1264,10 +1274,16 @@ async def create_workbook(
 
 
 @_tool(app="excel")
-async def open_workbook(file_path: str) -> Dict[str, Any]:
-    """Open an existing Excel (.xlsx, .xlsm with macro preservation) or CSV (.csv) file."""
+async def open_workbook(
+    file_path: str,
+    auto_close_live: bool = False,
+) -> Dict[str, Any]:
+    """Open an existing Excel (.xlsx, .xlsm with macro preservation) or CSV (.csv) file. Pass auto_close_live=True to close an already-saved live Excel window for the same file before opening (refuses if live Excel has unsaved edits)."""
     try:
-        return await excel.open_workbook(file_path=file_path)
+        return await excel.open_workbook(
+            file_path=file_path,
+            auto_close_live=auto_close_live,
+        )
     except Exception as exc:
         return _error_response("open_workbook", exc)
 
@@ -1422,8 +1438,9 @@ async def inspect_workbook(
     include_formulas: bool = True,
     include_evaluated: bool = True,
     include_styles: bool = False,
+    sections: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
-    """Inspect all (or selected via sheet_names) sheets (headers, sparse formulas, cached values, tables, images, merged ranges) in ONE call. Pass include_styles=True to also extract native fonts, hex/theme fill colors, borders, alignments, column widths, row heights, tab colors, and gridlines."""
+    """Inspect all (or selected via sheet_names) sheets in ONE call. Pass sections (subset of ['sheet_meta','styles','images','merges','tables','values','formulas']) for compact targeted audits without spilling large value grids; pass include_styles=True for native style profiles."""
     try:
         return await excel.inspect_workbook(
             workbook_id=workbook_id,
@@ -1434,6 +1451,7 @@ async def inspect_workbook(
             include_formulas=include_formulas,
             include_evaluated=include_evaluated,
             include_styles=include_styles,
+            sections=sections,
         )
     except Exception as exc:
         return _error_response("inspect_workbook", exc)
@@ -1624,14 +1642,16 @@ async def batch_write_ranges(
     operations: Optional[List[Dict[str, Any]]] = None,
     allow_formula_overwrite: bool = False,
     sheet_name: Optional[str] = None,
+    verbose: bool = True,
 ) -> Dict[str, Any]:
-    """Write multiple 2D ranges or drag-fill formulas across sheets in one call. workbook_id auto-resolves if 1 workbook is active; optional top-level sheet_name sets the default sheet for ops omitting sheet_name (and 'Sheet!A1:C3' prefixes in range are also parsed). Supports 2D data [[r1c1,r1c2]] or drag/fill via {'sheet_name':'...','range':'C4:H4','fill_formula':'=C2*C3'}."""
+    """Write multiple 2D ranges or drag-fill formulas across sheets in one call. workbook_id auto-resolves if 1 workbook is active; optional top-level sheet_name sets the default sheet for ops omitting sheet_name (and 'Sheet!A1:C3' prefixes in range are also parsed). Supports 2D data [[r1c1,r1c2]] or drag/fill via {'sheet_name':'...','range':'C4:H4','fill_formula':'=C2*C3'}. Pass verbose=False to return a compact summary without echoing per-range cell_map arrays."""
     try:
         return await excel.batch_write_ranges(
             workbook_id=workbook_id,
             operations=operations,
             allow_formula_overwrite=allow_formula_overwrite,
             sheet_name=sheet_name,
+            verbose=verbose,
         )
     except Exception as exc:
         return _error_response("batch_write_ranges", exc)
@@ -1641,11 +1661,12 @@ async def batch_write_ranges(
 async def batch_format_workbook(
     workbook_id: Optional[str] = None,
     operations: Optional[List[Dict[str, Any]]] = None,
+    verbose: Optional[bool] = None,
 ) -> Dict[str, Any]:
-    """Batch-format worksheets in one call (workbook_id auto-resolves if 1 active). Supports workbook-level sheet_order/active_sheet (no sheet_name needed), fonts, fills, borders/box_border, alignment/wrap_text/shrink_to_fit/indent/text_rotation, clear_formatting, number_formats, column_widths, row_heights, freeze_panes, show_gridlines, tab_color, auto_filter, zoom, page_setup, conditional_formatting, merge_cells/unmerge_cells, hidden_rows/columns, row_groups/column_groups, copy_style_from, clone_images_from (AbsoluteAnchor + dedup/replace_images), and auto_color_financial_model. Include sheet_name on range rules."""
+    """Batch-format worksheets in one call (workbook_id auto-resolves if 1 active). Supports workbook-level sheet_order/active_sheet and replace_colors (palette swap across styled cells, no sheet_name needed), multi-range 'ranges': [...] rules, slice keys in column_widths ('L:AY') and row_heights ('12:19'), list clone_images_from, fonts, fills, borders/box_border, alignment/wrap_text/shrink_to_fit/indent/text_rotation, clear_formatting, number_formats, freeze_panes, show_gridlines, tab_color, auto_filter, zoom, page_setup, conditional_formatting, merge_cells/unmerge_cells, hidden_rows/columns, row_groups/column_groups (with replace_groups/replace_row_groups/replace_column_groups), copy_style_from, and auto_color_financial_model. Pass verbose=False for a compact summary (auto-compacts >10-sheet runs unless verbose=True)."""
     try:
         return await excel.batch_format_workbook(
-            workbook_id=workbook_id, operations=operations
+            workbook_id=workbook_id, operations=operations, verbose=verbose
         )
     except Exception as exc:
         return _error_response("batch_format_workbook", exc)
@@ -1844,14 +1865,18 @@ async def save_workbook(
     file_path: Optional[str] = None,
     format: str = "xlsx",
     sheet_name: Optional[str] = None,
+    close_after_save: bool = False,
+    warnings_scope: str = "modified",
 ) -> Dict[str, Any]:
-    """Save a workbook in-place or to a new path (.xlsx, .xlsm, .csv, .pdf). workbook_id auto-resolves if 1 workbook is active."""
+    """Save a workbook in-place or to a new path (.xlsx, .xlsm, .csv, .pdf). Pass close_after_save=True to release the in-memory handle after saving. warnings_scope='modified' (default) suppresses untouched-tab sanity warnings on existing models; pass 'all' or 'none' to override."""
     try:
         return await excel.save_workbook(
             workbook_id=workbook_id,
             file_path=file_path,
             format=format,
             sheet_name=sheet_name,
+            close_after_save=close_after_save,
+            warnings_scope=warnings_scope,
         )
     except Exception as exc:
         return _error_response("save_workbook", exc)
@@ -2156,6 +2181,41 @@ async def excel_live_save(
         return _error_response("excel_live_save", exc)
 
 
+@_tool(app="excel", compact=(_ACTIVE_MODE == "frontier"))
+async def excel_live_recalc_and_save(
+    file_path: Optional[str] = None,
+    workbook_name: Optional[str] = None,
+    check_ranges: Optional[List[Dict[str, Any]]] = None,
+    close_after: bool = False,
+) -> Dict[str, Any]:
+    """Open (if needed), recalculate all formulas in live Excel, save cached values to disk, optionally verify check_ranges for #REF!/#NAME?/### clipping, and optionally close in ONE call."""
+    try:
+        dirty_wb_id = _find_dirty_in_memory_workbook(workbook_name=workbook_name, file_path=file_path)
+        if dirty_wb_id:
+            return {
+                "status": "error",
+                "action": "excel_live_recalc_and_save",
+                "error_type": "UnsavedInMemoryEditsError",
+                "error": (
+                    f"In-memory workbook '{dirty_wb_id}' has unsaved file-level edits "
+                    "(from batch_write_ranges/write_cell/batch_format_workbook). "
+                    "Calling excel_live_recalc_and_save would save Excel's stale copy over disk and lose those edits."
+                ),
+                "hint": (
+                    f"Call save_workbook(workbook_id='{dirty_wb_id}', close_after_save=True) first, "
+                    "then call excel_live_recalc_and_save."
+                ),
+            }
+        return await applescript.recalc_and_save_live_excel(
+            file_path=file_path,
+            workbook_name=workbook_name,
+            check_ranges=check_ranges,
+            close_after=close_after,
+        )
+    except Exception as exc:
+        return _error_response("excel_live_recalc_and_save", exc)
+
+
 @_tool(app="excel")
 async def excel_live_close(
     workbook_name: Optional[str] = None,
@@ -2256,11 +2316,7 @@ async def excel_view_capabilities() -> Dict[str, Any]:
 # Never imported or registered in standard/local mode.
 # ======================================================================
 
-_RAW_MCP_MODE = os.environ.get("M365_MCP_MODE", "standard").strip().lower()
-if not _RAW_MCP_MODE or _RAW_MCP_MODE in ("standard", "local", "default"):
-    _ACTIVE_MODE = "standard"
-elif _RAW_MCP_MODE == "frontier":
-    _ACTIVE_MODE = "frontier"
+if _ACTIVE_MODE == "frontier":
     from frontier.register import register_frontier_tools as _register_frontier_tools
 
     _FRONTIER_TOOLS = _register_frontier_tools(
@@ -2271,10 +2327,6 @@ elif _RAW_MCP_MODE == "frontier":
         read_only_tools_set=_READ_ONLY_TOOLS,
     )
     globals().update(_FRONTIER_TOOLS)
-else:
-    raise ValueError(
-        f"Invalid M365_MCP_MODE='{_RAW_MCP_MODE}'. Valid values: standard, frontier."
-    )
 
 
 # ======================================================================
