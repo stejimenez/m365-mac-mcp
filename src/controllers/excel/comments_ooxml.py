@@ -638,7 +638,7 @@ def apply_comment_operations(
         "cell", "cell_ref", "ref", "range",
         "text", "comment", "note", "value",
         "author", "type", "comment_type",
-        "reply", "resolved", "delete", "remove", "clear",
+        "action", "reply", "resolved", "delete", "remove", "clear",
     }
     updated = 0
     deleted = 0
@@ -649,16 +649,42 @@ def apply_comment_operations(
         if unknown:
             warnings.append(
                 f"Sheet '{ws.title}' comments ignored unrecognized keys {unknown}; "
-                "supported keys: cell, text, author, type ('note'|'threaded'), reply, resolved, delete."
+                "supported keys: cell, text, action, author, type ('note'|'threaded'), reply, resolved, delete."
             )
         raw_cell = sp.get("cell") or sp.get("cell_ref") or sp.get("ref") or sp.get("range")
         if not raw_cell:
             raise ValueError("Each comment operation requires 'cell' (e.g. 'E12')")
         cell_ref = validate_cell_ref(str(raw_cell))
 
-        do_delete = bool(sp.get("delete") or sp.get("remove") or sp.get("clear"))
+        action_norm = str(sp.get("action") or "").strip().lower()
+        if action_norm and action_norm not in (
+            "add", "set", "update", "upsert", "edit",
+            "delete", "remove", "clear",
+            "reply", "resolve", "reopen", "unresolve",
+        ):
+            warnings.append(
+                f"Sheet '{ws.title}' comments ignored unrecognized action '{sp.get('action')}'; "
+                "supported actions: add, update, reply, resolve, reopen, delete."
+            )
+
+        do_delete = bool(
+            sp.get("delete")
+            or sp.get("remove")
+            or sp.get("clear")
+            or action_norm in ("delete", "remove", "clear")
+        )
         raw_text = sp.get("text", sp.get("comment", sp.get("note", sp.get("value"))))
-        if not do_delete and raw_text is None and sp.get("resolved") is None:
+        resolved_opt = sp.get("resolved")
+        if resolved_opt is None:
+            if action_norm == "resolve":
+                resolved_opt = True
+            elif action_norm in ("reopen", "unresolve"):
+                resolved_opt = False
+        if not do_delete and raw_text is None and resolved_opt is None:
+            if action_norm in ("add", "set", "update", "upsert", "edit", "reply"):
+                raise ValueError(
+                    f"Comment action '{sp.get('action')}' on '{ws.title}!{cell_ref}' requires non-empty 'text'."
+                )
             do_delete = True
 
         existing_tc_for_cell = [r for r in sheet_recs if str(r.get("ref") or "").upper() == cell_ref]
@@ -676,8 +702,7 @@ def apply_comment_operations(
         explicit_author = str(sp.get("author") or "").strip()
         author = explicit_author or "Analyst"
         req_type = str(sp.get("type") or sp.get("comment_type") or "").strip().lower()
-        is_reply = bool(sp.get("reply", False))
-        resolved_opt = sp.get("resolved")
+        is_reply = bool(sp.get("reply", False) or action_norm == "reply")
         text_str = "" if raw_text is None else str(raw_text)
 
         if req_type and req_type not in ("note", "threaded"):
@@ -692,6 +717,12 @@ def apply_comment_operations(
 
         if use_threaded:
             if existing_root is None:
+                if raw_text is None and resolved_opt is not None:
+                    warnings.append(
+                        f"Sheet '{ws.title}' cell '{cell_ref}' has no threaded comment to "
+                        f"{'resolve' if resolved_opt else 'reopen'}; skipped."
+                    )
+                    continue
                 pid = _ensure_person(persons, author)
                 root_id = _new_guid()
                 rec: Dict[str, Any] = {

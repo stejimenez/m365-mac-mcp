@@ -159,12 +159,13 @@ _KV_FIRST_COL_WORDS: Set[str] = {
 
 
 def collect_data_validation_cells(ws) -> Set[Tuple[int, int]]:
-    """Return bounded (row, col) coordinates covered by any Excel Data Validation rule on `ws`."""
+    """Return bounded (row, col) coordinates covered by any Excel Data Validation rule (standard or x14) on `ws`."""
+    from openpyxl.worksheet.cell_range import MultiCellRange
+
     coords: Set[Tuple[int, int]] = set()
-    dvs = getattr(getattr(ws, "data_validations", None), "dataValidation", None) or []
-    for rule in dvs:
-        sqref = getattr(rule, "sqref", None)
-        for rng in getattr(sqref, "ranges", None) or []:
+
+    def _add_sqref(sqref_obj) -> None:
+        for rng in getattr(sqref_obj, "ranges", None) or []:
             r_min = getattr(rng, "min_row", None)
             r_max = getattr(rng, "max_row", None)
             c_min = getattr(rng, "min_col", None)
@@ -176,6 +177,23 @@ def collect_data_validation_cells(ws) -> Set[Tuple[int, int]]:
             for rr in range(r_min, r_max + 1):
                 for cc in range(c_min, c_max + 1):
                     coords.add((rr, cc))
+
+    dvs = getattr(getattr(ws, "data_validations", None), "dataValidation", None) or []
+    for rule in dvs:
+        _add_sqref(getattr(rule, "sqref", None))
+
+    ext_map = getattr(getattr(ws, "parent", None), "_m365_sheet_extensions", None)
+    if isinstance(ext_map, dict):
+        sh_ext = ext_map.get(getattr(ws, "title", ""))
+        if isinstance(sh_ext, dict):
+            for xrule in sh_ext.get("x14_dvs") or []:
+                sq_str = str(xrule.get("sqref") or "").strip()
+                if not sq_str:
+                    continue
+                try:
+                    _add_sqref(MultiCellRange(sq_str))
+                except Exception:
+                    continue
     return coords
 
 

@@ -47,6 +47,10 @@ from controllers.excel.comments_ooxml import (
     finalize_saved_comments_and_vml,
     sync_openpyxl_fallback_comments,
 )
+from controllers.excel.extensions_ooxml import (
+    finalize_saved_extensions_in_zip,
+    rewrite_extensions_sheet_rename,
+)
 from controllers.excel.scenarios_ooxml import (
     finalize_saved_scenarios_in_zip,
     load_workbook_scenario_safe,
@@ -92,6 +96,7 @@ class ExcelIOMixin:
         persons = getattr(wb, "_m365_comment_persons", None)
         threaded = getattr(wb, "_m365_threaded_comments", None)
         scenarios_map = getattr(wb, "_m365_scenarios", None)
+        extensions_map = getattr(wb, "_m365_sheet_extensions", None)
         sync_openpyxl_fallback_comments(wb, threaded, persons)
         # openpyxl's Image._data() closes BytesIO refs during save; cache raw bytes and re-hydrate
         # fresh BytesIO streams so saving or PDF-staging the same open handle multiple times never crashes.
@@ -117,6 +122,8 @@ class ExcelIOMixin:
         finalize_saved_comments_and_vml(target_path, wb, persons=persons, threaded_by_sheet=threaded)
         if isinstance(scenarios_map, dict):
             finalize_saved_scenarios_in_zip(target_path, wb, scenarios_map)
+        if isinstance(extensions_map, dict):
+            finalize_saved_extensions_in_zip(target_path, wb, extensions_map)
 
     async def create_workbook(
         self,
@@ -301,6 +308,7 @@ class ExcelIOMixin:
             file_path, must_exist=True, extensions=[".xlsx", ".xlsm", ".csv"]
         )
         closed_live_excel = False
+        live_dirty_flag_recalc_only = False
         if auto_close_live:
             from utils.config import DEFAULT_CONFIG
 
@@ -309,11 +317,21 @@ class ExcelIOMixin:
                 if open_live_wb is not None:
                     wb_live_name = open_live_wb.get("name") or resolved.name
                     if not open_live_wb.get("saved", False):
-                        raise RuntimeError(
-                            f"File '{wb_live_name}' is currently open in Microsoft Excel with unsaved "
-                            "manual changes. Save in Excel first (Cmd+S or excel_live_save) before "
-                            "calling open_workbook(auto_close_live=True)."
-                        )
+                        has_real_edits = True
+                        diff_reason = ""
+                        checker = getattr(self.applescript, "has_real_live_excel_edits", None)
+                        if callable(checker):
+                            has_real_edits, diff_reason = await checker(
+                                str(resolved), workbook_name=wb_live_name
+                            )
+                        if has_real_edits:
+                            detail = f" ({diff_reason})" if diff_reason else ""
+                            raise RuntimeError(
+                                f"File '{wb_live_name}' is currently open in Microsoft Excel with unsaved "
+                                f"manual changes{detail}. Save in Excel first (Cmd+S or excel_live_save) before "
+                                "calling open_workbook(auto_close_live=True)."
+                            )
+                        live_dirty_flag_recalc_only = True
                     await self.applescript.close_excel_workbook(
                         workbook_name=wb_live_name, save_changes="no"
                     )
@@ -371,6 +389,8 @@ class ExcelIOMixin:
         }
         if closed_live_excel:
             metadata["closed_live_excel"] = True
+        if live_dirty_flag_recalc_only:
+            metadata["live_dirty_flag_recalc_only"] = True
 
         self.active_workbooks[workbook_id] = {
             "metadata": metadata,
@@ -546,6 +566,17 @@ class ExcelIOMixin:
                                 sheet_rewritten = True
                     if sheet_rewritten and s_ws.title not in affected_sheets:
                         affected_sheets.append(s_ws.title)
+                    for dv_obj in getattr(getattr(s_ws, "data_validations", None), "dataValidation", None) or []:
+                        for attr_k in ("formula1", "formula2"):
+                            fv = getattr(dv_obj, attr_k, None)
+                            if isinstance(fv, str) and "!" in fv:
+                                had_eq = fv.startswith("=")
+                                pref = fv if had_eq else "=" + fv
+                                upd = self._rewrite_formula_sheet_rename(pref, resolved_old, ws.title)
+                                if upd != pref:
+                                    setattr(dv_obj, attr_k, upd if had_eq else upd[1:])
+                                    if s_ws.title not in affected_sheets:
+                                        affected_sheets.append(s_ws.title)
             if resolved_old != ws.title:
                 entry.setdefault("modified_sheets", set()).discard(resolved_old)
                 tc_map = getattr(wb, "_m365_threaded_comments", None)
@@ -554,6 +585,14 @@ class ExcelIOMixin:
                 sc_map = getattr(wb, "_m365_scenarios", None)
                 if isinstance(sc_map, dict) and resolved_old in sc_map:
                     sc_map[ws.title] = sc_map.pop(resolved_old)
+                ext_map = getattr(wb, "_m365_sheet_extensions", None)
+                if isinstance(ext_map, dict):
+                    ext_affected = rewrite_extensions_sheet_rename(
+                        ext_map, resolved_old, ws.title, self._rewrite_formula_sheet_rename
+                    )
+                    for sh_t in ext_affected:
+                        if sh_t not in affected_sheets:
+                            affected_sheets.append(sh_t)
             self._sync_metadata(entry)
             await self._save_working_copy(entry, sheet_names=affected_sheets)
             names = list(wb.sheetnames)
@@ -583,6 +622,9 @@ class ExcelIOMixin:
             sc_map = getattr(wb, "_m365_scenarios", None)
             if isinstance(sc_map, dict):
                 sc_map.pop(resolved_name, None)
+            ext_map = getattr(wb, "_m365_sheet_extensions", None)
+            if isinstance(ext_map, dict):
+                ext_map.pop(resolved_name, None)
             del_low = resolved_name.lower()
             del_q_low = resolved_name.replace("'", "''").lower()
             affected_after_delete: List[str] = []
@@ -921,13 +963,21 @@ class ExcelIOMixin:
         sheet_name: Optional[str] = None,
         close_after_save: bool = False,
         warnings_scope: str = "modified",
+        recalc_after_save: bool = False,
+        keep_open: bool = True,
+        check_ranges: Optional[List[Dict[str, Any]]] = None,
+        assert_checks: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
-        """Save workbook in-place or to a new path (.xlsx, .xlsm, .csv, .pdf).
+        """Save workbook in-place or to a new path (.xlsx, .xlsm, .csv, .pdf), optionally chaining live Excel recalc & checks.
 
         Args:
             close_after_save: Close the in-memory workbook handle immediately after saving cleanly.
             warnings_scope: 'modified' (default: lint only session-modified sheets on opened workbooks,
                 or all sheets on newly created workbooks), 'all' (lint every sheet), or 'none'.
+            recalc_after_save: Chain live Excel recalculation + cache persistence right after saving .xlsx/.xlsm.
+            keep_open: When recalc_after_save=True, keep the workbook open in live Excel (True) or close it after recalc (False).
+            check_ranges: Optional ranges to read back during recalc_after_save=True.
+            assert_checks: Optional declarative tie-out assertions evaluated during recalc_after_save=True.
         """
         scope_norm = str(warnings_scope or "modified").strip().lower()
         if scope_norm not in ("modified", "all", "none"):
@@ -941,6 +991,21 @@ class ExcelIOMixin:
         fmt = format.lower().lstrip(".")
         if fmt not in ("xlsx", "xlsm", "csv", "pdf"):
             raise ValueError(f"Unsupported format: '{format}'. Supported: xlsx, xlsm, csv, pdf.")
+        if recalc_after_save and fmt not in ("xlsx", "xlsm"):
+            raise ValueError(
+                f"recalc_after_save=True is only supported for 'xlsx' and 'xlsm' saves (got format='{fmt}')."
+            )
+        if (check_ranges or assert_checks) and not recalc_after_save:
+            raise ValueError(
+                "check_ranges and assert_checks on save_workbook require recalc_after_save=True."
+            )
+        if recalc_after_save:
+            from utils.config import DEFAULT_CONFIG as _DEF_CFG
+
+            if not _DEF_CFG.get("enable_applescript", True) or self.applescript is None:
+                raise RuntimeError(
+                    "recalc_after_save=True requires live AppleScript automation (M365_MCP_ENABLE_APPLESCRIPT=true)."
+                )
 
         if file_path:
             save_path = resolve_file_path(file_path, must_exist=False, for_write=True)
@@ -982,26 +1047,38 @@ class ExcelIOMixin:
             live_sync_warning: Optional[str] = None
             open_live_wb: Optional[Dict[str, Any]] = None
             captured_view: Dict[str, Any] = {}
+            live_dirty_flag_recalc_only = False
 
-            if live_sync_mode == "auto":
-                try:
-                    open_live_wb = await self.applescript.find_open_excel_workbook_by_path(
-                        str(save_path)
-                    )
-                except (TimeoutError, PermissionError):
-                    raise
-                except Exception as exc:
-                    live_sync_warning = f"Could not check live Excel open state: {exc}"
-                    logger.warning(live_sync_warning)
+            if live_sync_mode == "auto" or recalc_after_save:
+                if self.applescript is not None and DEFAULT_CONFIG.get("enable_applescript", True):
+                    try:
+                        open_live_wb = await self.applescript.find_open_excel_workbook_by_path(
+                            str(save_path)
+                        )
+                    except (TimeoutError, PermissionError):
+                        raise
+                    except Exception as exc:
+                        live_sync_warning = f"Could not check live Excel open state: {exc}"
+                        logger.warning(live_sync_warning)
 
                 if open_live_wb is not None:
                     wb_live_name = open_live_wb.get("name") or save_path.name
                     if not open_live_wb.get("saved", False):
-                        raise RuntimeError(
-                            f"File '{wb_live_name}' is currently open in Microsoft Excel with unsaved "
-                            "manual changes. Save in Excel first (Cmd+S or excel_live_save) before "
-                            "running save_workbook so your unsaved edits are not lost."
-                        )
+                        has_real_edits = True
+                        diff_reason = ""
+                        checker = getattr(self.applescript, "has_real_live_excel_edits", None)
+                        if callable(checker):
+                            has_real_edits, diff_reason = await checker(
+                                str(save_path), workbook_name=wb_live_name
+                            )
+                        if has_real_edits:
+                            detail = f" ({diff_reason})" if diff_reason else ""
+                            raise RuntimeError(
+                                f"File '{wb_live_name}' is currently open in Microsoft Excel with unsaved "
+                                f"manual changes{detail}. Save in Excel first (Cmd+S or excel_live_save) before "
+                                "running save_workbook so your unsaved edits are not lost."
+                            )
+                        live_dirty_flag_recalc_only = True
                     try:
                         captured_view = await self.applescript.capture_excel_workbook_view_state(
                             wb_live_name
@@ -1052,7 +1129,48 @@ class ExcelIOMixin:
             logger.info(f"Saved workbook to {save_path}")
 
             reopen_timed_out = False
-            if open_live_wb is not None:
+            recalc_result: Optional[Dict[str, Any]] = None
+            focus_blocked_recalc = False
+            if recalc_after_save:
+                if not DEFAULT_CONFIG.get("enable_applescript", True) or self.applescript is None:
+                    raise RuntimeError(
+                        "recalc_after_save=True requires live AppleScript automation (M365_MCP_ENABLE_APPLESCRIPT=true)."
+                    )
+                try:
+                    recalc_result = await self.applescript.recalc_and_save_live_excel(
+                        file_path=str(save_path),
+                        check_ranges=check_ranges,
+                        assert_checks=assert_checks,
+                        close_after=(not bool(keep_open)),
+                    )
+                    reloaded_in_excel = bool(keep_open)
+                    if keep_open and captured_view:
+                        reopened_name = recalc_result.get("workbook_name") or save_path.name
+                        try:
+                            view_restored = await self.applescript.restore_excel_workbook_view_state(
+                                reopened_name, captured_view
+                            )
+                        except Exception as view_exc:
+                            logger.warning(f"Non-fatal view-state restore failure after recalc_after_save: {view_exc}")
+                except TimeoutError as exc:
+                    reopen_timed_out = True
+                    live_sync_warning = (
+                        f"Saved to disk cleanly, but live Excel recalculation timed out on '{save_path.name}' "
+                        f"(likely waiting on a macOS 'Grant Access' or modal dialog): {exc}"
+                    )
+                    logger.warning(live_sync_warning)
+                except Exception as exc:
+                    if type(exc).__name__ == "FocusCollisionError":
+                        focus_blocked_recalc = True
+                        live_sync_warning = (
+                            f"Saved to disk cleanly, but skipped live recalculation of '{save_path.name}' "
+                            f"to avoid stealing keyboard focus from '{getattr(exc, 'active_document', 'your active workbook')}' "
+                            "in Microsoft Excel."
+                        )
+                        logger.warning(live_sync_warning)
+                    else:
+                        raise
+            elif open_live_wb is not None:
                 try:
                     reopen_res = await self.applescript.open_excel_file(
                         str(save_path), read_only=False, activate=False
@@ -1089,17 +1207,32 @@ class ExcelIOMixin:
                 "file_path": str(save_path),
                 "format": fmt,
             }
+            if live_dirty_flag_recalc_only:
+                out["live_dirty_flag_recalc_only"] = True
             if reloaded_in_excel:
                 out["reloaded_in_excel"] = True
                 out["view_restored"] = view_restored
+            if recalc_result is not None:
+                out["recalculated"] = True
+                out["live_closed"] = bool(recalc_result.get("closed", False))
+                out["error_count"] = recalc_result.get("error_count", 0)
+                out["clipped_count"] = recalc_result.get("clipped_count", 0)
+                if recalc_result.get("error_cells"):
+                    out["error_cells"] = recalc_result["error_cells"]
+                if recalc_result.get("clipped_cells"):
+                    out["clipped_cells"] = recalc_result["clipped_cells"]
+                if "check_results" in recalc_result:
+                    out["check_results"] = recalc_result["check_results"]
+                if "assertions" in recalc_result:
+                    out["assertions"] = recalc_result["assertions"]
             if live_sync_warning:
                 out["live_sync_warning"] = live_sync_warning
-            if reopen_timed_out:
+            if reopen_timed_out or focus_blocked_recalc:
                 out["awaiting_user_action"] = True
                 out["hint"] = (
                     "HARD STOP IMMEDIATELY: the file saved to disk, but Microsoft Excel is likely waiting on a "
-                    "macOS 'Grant Access' or modal dialog while reloading. Do NOT run live reads or downstream steps; "
-                    "ask the user to click 'Grant Access' / dismiss the Excel dialog and reply 'continue'."
+                    "macOS 'Grant Access' / modal dialog or focus clearance. Do NOT run live reads or downstream steps; "
+                    "ask the user to resolve Excel and reply 'continue'."
                 )
             if sanity_warnings:
                 out["sanity_warnings"] = sanity_warnings
@@ -1111,7 +1244,7 @@ class ExcelIOMixin:
                     "Saved outside the active Project Working Folder; opening this file live in Microsoft Excel "
                     "may prompt the user for macOS Grant Access."
                 )
-            if close_after_save and not reopen_timed_out:
+            if close_after_save and not reopen_timed_out and not focus_blocked_recalc:
                 await self.close_workbook(workbook_id)
                 out["closed_after_save"] = True
             return sanitize_for_json(out)
@@ -1215,10 +1348,20 @@ class ExcelIOMixin:
             if not needs_staging:
                 open_existing = await self.applescript.find_open_excel_workbook_by_path(str(source_for_pdf))
                 if open_existing is not None and not open_existing.get("saved", True):
-                    raise RuntimeError(
-                        f"File '{open_existing.get('name') or source_for_pdf.name}' is currently open in Microsoft Excel "
-                        "with unsaved manual changes. Save in Excel first (Cmd+S or excel_live_save) before exporting PDF."
-                    )
+                    wb_pdf_name = open_existing.get("name") or source_for_pdf.name
+                    has_real_edits = True
+                    diff_reason = ""
+                    checker = getattr(self.applescript, "has_real_live_excel_edits", None)
+                    if callable(checker):
+                        has_real_edits, diff_reason = await checker(
+                            str(source_for_pdf), workbook_name=wb_pdf_name
+                        )
+                    if has_real_edits:
+                        detail = f" ({diff_reason})" if diff_reason else ""
+                        raise RuntimeError(
+                            f"File '{wb_pdf_name}' is currently open in Microsoft Excel "
+                            f"with unsaved manual changes{detail}. Save in Excel first (Cmd+S or excel_live_save) before exporting PDF."
+                        )
             live_name = ""
             was_already_open = True
             try:

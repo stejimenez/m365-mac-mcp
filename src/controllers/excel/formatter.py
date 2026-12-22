@@ -723,6 +723,7 @@ class ExcelFormatterMixin:
             "sheet_order", "active_sheet",
             "styles", "rules", "cell_styles", "formats", "range_styles",
             "style_rules", "cell_formats", "formatting_rules", "number_formats",
+            "fonts", "fills", "borders", "alignment", "alignments",
         }
         style_list_keys = (
             "styles", "rules", "cell_styles", "formats",
@@ -748,7 +749,8 @@ class ExcelFormatterMixin:
             "row_groups", "outline_rows", "column_groups", "col_groups",
             "outline_columns", "outline_cols",
             "copy_style_from", "auto_filter", "conditional_formatting",
-            "number_formats", "comments", "notes",
+            "number_formats", "fonts", "fills", "borders", "alignment", "alignments",
+            "comments", "notes",
             "scenarios", "copy_scenarios_from", "apply_scenario",
         ) + style_list_keys
 
@@ -906,6 +908,63 @@ class ExcelFormatterMixin:
             if isinstance(num_fmts_map, dict):
                 for nf_range, nf_code in num_fmts_map.items():
                     combined_rules.append({"range": str(nf_range), "number_format": str(nf_code)})
+
+            # Normalize top-level shorthand keys (fonts, fills, borders, alignment/alignments) into style rules
+            shorthand_style_map = (
+                ("fonts", "font"),
+                ("fills", "fill"),
+                ("borders", "border"),
+                ("alignment", "alignment"),
+                ("alignments", "alignment"),
+            )
+            range_key_names = ("range", "ranges", "cells", "cell_range", "range_ref")
+            for top_key, target_field in shorthand_style_map:
+                raw_sh = op.get(top_key)
+                if raw_sh is None:
+                    continue
+                if isinstance(raw_sh, str) and is_flat_range_op:
+                    rk = next((k for k in range_key_names if op.get(k) is not None), None)
+                    if rk is not None:
+                        if target_field == "fill":
+                            combined_rules.append({rk: op[rk], "bg_color": raw_sh})
+                        elif target_field == "alignment":
+                            combined_rules.append({rk: op[rk], "horizontal": raw_sh})
+                        elif target_field == "border":
+                            combined_rules.append({rk: op[rk], "border": raw_sh})
+                elif isinstance(raw_sh, list):
+                    for item in raw_sh:
+                        if not isinstance(item, dict):
+                            continue
+                        rk = next((k for k in range_key_names if k in item), None)
+                        if rk is None:
+                            continue
+                        if target_field in item or "formatting" in item:
+                            combined_rules.append(dict(item))
+                        else:
+                            nested_spec = {k: v for k, v in item.items() if k not in range_key_names}
+                            if nested_spec:
+                                combined_rules.append({rk: item[rk], target_field: nested_spec})
+                elif isinstance(raw_sh, dict):
+                    if is_flat_range_op and not any(
+                        re.match(r"^\$?[A-Za-z]{1,3}\$?\d+(?::\$?[A-Za-z]{1,3}\$?\d+)?$", str(k).strip())
+                        for k in raw_sh.keys()
+                    ):
+                        rk = next((k for k in range_key_names if op.get(k) is not None), None)
+                        if rk is not None:
+                            combined_rules.append({rk: op[rk], target_field: raw_sh})
+                    else:
+                        for rng_k, spec_v in raw_sh.items():
+                            rng_s = str(rng_k).strip()
+                            if not rng_s:
+                                continue
+                            if target_field == "fill" and isinstance(spec_v, str):
+                                combined_rules.append({"range": rng_s, "bg_color": spec_v})
+                            elif target_field == "alignment" and isinstance(spec_v, str):
+                                combined_rules.append({"range": rng_s, "horizontal": spec_v})
+                            elif target_field == "border" and isinstance(spec_v, str):
+                                combined_rules.append({"range": rng_s, "border": spec_v})
+                            elif isinstance(spec_v, dict):
+                                combined_rules.append({"range": rng_s, target_field: spec_v})
 
             # Copy native range styles directly from another sheet/range BEFORE applying local overrides
             styles_copied_cells = 0
@@ -1504,22 +1563,51 @@ class ExcelFormatterMixin:
 
             # Conditional formatting rules (cell_is, contains_text, formula, color_scale, data_bar)
             cf_applied = 0
-            for cf_spec in (op.get("conditional_formatting") or []):
-                if not isinstance(cf_spec, dict):
+            for raw_cf_spec in (op.get("conditional_formatting") or []):
+                if not isinstance(raw_cf_spec, dict):
                     raise ValueError("Each conditional_formatting entry must be a dict")
+                cf_spec = dict(raw_cf_spec)
+                # Normalize nested shorthand specs like {"range": "L94:AY94", "cell_is": {"operator": "notEqual", "formula": 0, ...}}
+                for nested_cf_type in ("cell_is", "contains_text", "formula", "color_scale", "data_bar"):
+                    if isinstance(cf_spec.get(nested_cf_type), dict):
+                        nested_val = cf_spec.pop(nested_cf_type)
+                        cf_spec.setdefault("type", nested_cf_type)
+                        for nk, nv in nested_val.items():
+                            cf_spec.setdefault(nk, nv)
+                        break
                 cf_range = validate_range_ref(str(cf_spec.get("range") or cf_spec.get("cell_range") or ""))
                 cf_type = str(cf_spec.get("type", "cell_is")).strip().lower().replace("-", "_")
 
                 def _build_cf_style(spec: Dict[str, Any]):
-                    f_color = self._normalize_hex_color(spec.get("font_color") or spec.get("color"))
-                    b_color = self._normalize_hex_color(spec.get("bg_color") or spec.get("fill_color"))
+                    merged = dict(spec)
+                    for sub_k in ("style", "formatting"):
+                        if isinstance(spec.get(sub_k), dict):
+                            for sk, sv in spec[sub_k].items():
+                                merged.setdefault(sk, sv)
+                    font_sub = merged.get("font") if isinstance(merged.get("font"), dict) else {}
+                    fill_sub = merged.get("fill") if isinstance(merged.get("fill"), dict) else {}
+                    f_color = self._normalize_hex_color(
+                        merged.get("font_color") or font_sub.get("color") or merged.get("color")
+                    )
+                    b_color = self._normalize_hex_color(
+                        merged.get("bg_color")
+                        or merged.get("fill_color")
+                        or fill_sub.get("bg_color")
+                        or fill_sub.get("fg_color")
+                        or fill_sub.get("color")
+                        or (merged.get("fill") if isinstance(merged.get("fill"), str) else None)
+                    )
+                    has_bold = ("bold" in merged) or ("bold" in font_sub)
+                    has_italic = ("italic" in merged) or ("italic" in font_sub)
+                    bold_v = bool(merged["bold"]) if "bold" in merged else (bool(font_sub["bold"]) if "bold" in font_sub else None)
+                    italic_v = bool(merged["italic"]) if "italic" in merged else (bool(font_sub["italic"]) if "italic" in font_sub else None)
                     cf_font = (
                         Font(
                             color=f_color,
-                            bold=bool(spec["bold"]) if "bold" in spec else None,
-                            italic=bool(spec["italic"]) if "italic" in spec else None,
+                            bold=bold_v,
+                            italic=italic_v,
                         )
-                        if (f_color or "bold" in spec or "italic" in spec)
+                        if (f_color or has_bold or has_italic)
                         else None
                     )
                     cf_fill = (
@@ -2529,6 +2617,10 @@ class ExcelFormatterMixin:
                 fill_type = str(raw_fill.get("fill_type", raw_fill.get("patternType", "solid")))
                 color_val = (
                     raw_fill.get("color")
+                    or raw_fill.get("bg_color")
+                    or raw_fill.get("fill_color")
+                    or raw_fill.get("background_color")
+                    or raw_fill.get("fg_color")
                     or raw_fill.get("start_color")
                     or raw_fill.get("fgColor")
                     or raw_fill.get("bgColor")

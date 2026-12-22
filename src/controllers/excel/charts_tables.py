@@ -1,17 +1,67 @@
 """Excel Tables (ListObjects), Charts, and Data Validation management."""
 
-from typing import Any, Dict, Optional
+import re
+from typing import Any, Dict, List, Optional, Tuple
 
 from openpyxl.chart import BarChart, LineChart, PieChart, Reference
 from openpyxl.utils import range_boundaries
 from openpyxl.worksheet.datavalidation import DataValidation
 from openpyxl.worksheet.table import Table, TableStyleInfo
 
+from controllers.excel.comments_ooxml import _new_guid
 from controllers.excel.constants import _TABLE_STYLE_RE
+from controllers.excel.extensions_ooxml import (
+    ensure_sheet_ext_entry,
+    get_sheet_x14_dvs,
+    has_cross_sheet_ref,
+)
 from utils.logger import setup_logger
 from utils.validators import sanitize_for_json, validate_cell_ref, validate_range_ref
 
 logger = setup_logger(__name__)
+
+_SHEET_REF_FORMULA_RE = re.compile(r"^(?:'(?:''|[^'])+'|[^,'\"]+)![A-Za-z_$]")
+
+
+def _norm_dv_token(tok: str) -> str:
+    return str(tok or "").strip().upper().replace("$", "")
+
+
+def _prune_dv_tokens(ws: Any, wb: Any, target_tokens: set) -> Tuple[int, Optional[str]]:
+    """Remove `target_tokens` from both standard and x14 DV rules on `ws`; returns (removed_rules, matched_x14_uid)."""
+    removed = 0
+    matched_uid: Optional[str] = None
+    kept_std = []
+    for dv in list(ws.data_validations.dataValidation):
+        ranges = str(dv.sqref).split()
+        if any(_norm_dv_token(r) in target_tokens for r in ranges):
+            remaining = [r for r in ranges if _norm_dv_token(r) not in target_tokens]
+            if remaining:
+                dv.sqref = " ".join(remaining)
+                kept_std.append(dv)
+            removed += 1
+        else:
+            kept_std.append(dv)
+    ws.data_validations.dataValidation = kept_std
+
+    x14_existing = get_sheet_x14_dvs(wb, ws.title)
+    if x14_existing:
+        kept_x14 = []
+        for xrule in x14_existing:
+            ranges = str(xrule.get("sqref") or "").split()
+            norm_ranges = {_norm_dv_token(r) for r in ranges}
+            if norm_ranges & target_tokens:
+                if norm_ranges == target_tokens and matched_uid is None:
+                    matched_uid = xrule.get("uid")
+                remaining = [r for r in ranges if _norm_dv_token(r) not in target_tokens]
+                if remaining:
+                    xrule["sqref"] = " ".join(remaining)
+                    kept_x14.append(xrule)
+                removed += 1
+            else:
+                kept_x14.append(xrule)
+        x14_existing[:] = kept_x14
+    return removed, matched_uid
 
 
 class ExcelChartsTablesMixin:
@@ -380,7 +430,15 @@ class ExcelChartsTablesMixin:
         async with self._get_wb_lock(workbook_id):
             wb = entry["workbook_object"]
             ws = self._get_sheet(entry, sheet_name)
-            _, _, _, _, normalized_ref = self._resolve_format_bounds(ws, cell_range)
+            raw_tokens = [tok for tok in re.split(r"[\s,]+", str(cell_range or "").strip()) if tok]
+            if not raw_tokens:
+                raise ValueError("cell_range must be a non-empty cell or range reference (e.g. 'E226' or 'K197:K201 K206:K222').")
+            normalized_tokens: List[str] = []
+            for tok in raw_tokens:
+                _, _, _, _, norm_tok = self._resolve_format_bounds(ws, tok)
+                if norm_tok not in normalized_tokens:
+                    normalized_tokens.append(norm_tok)
+            normalized_ref = " ".join(normalized_tokens)
 
             # Format formula1 cleanly for 'list' validations (both Python lists and comma-separated strings)
             f1_str: Optional[str] = None
@@ -394,43 +452,86 @@ class ExcelChartsTablesMixin:
                         f1_str = self._normalize_formula_sheet_refs(wb, f1_str)
                     elif vtype == "list" and f1_str and not (f1_str.startswith('"') and f1_str.endswith('"')):
                         # Excel OOXML requires literal dropdown lists to be double-quoted ("Base,Upside,Downside");
-                        # leave range references (e.g. "Sheet1!A1:A3" or "$A$1:$A$3") unquoted.
-                        looks_like_range = ("!" in f1_str) or (":" in f1_str and "," not in f1_str)
+                        # leave range references (e.g. "Sheet1!A1:A3" or "$A$1:$A$3") unquoted, while still quoting
+                        # comma-separated literals containing '!' (e.g. "Yes!,No!").
+                        is_sheet_ref = bool(_SHEET_REF_FORMULA_RE.match(f1_str))
+                        looks_like_range = is_sheet_ref or (":" in f1_str and "," not in f1_str)
                         if not looks_like_range:
                             f1_str = f'"{f1_str.replace(chr(34), "")}"'
+                        elif is_sheet_ref:
+                            f1_str = self._normalize_formula_sheet_refs(wb, "=" + f1_str)[1:]
+                    elif f1_str and has_cross_sheet_ref(f1_str):
+                        f1_str = self._normalize_formula_sheet_refs(wb, "=" + f1_str)[1:]
 
-            f2_str: Optional[str] = str(formula2) if formula2 is not None else None
+            f2_str: Optional[str] = str(formula2).strip() if formula2 is not None else None
             if f2_str and f2_str.startswith("="):
                 f2_str = self._normalize_formula_sheet_refs(wb, f2_str)
+            elif f2_str and has_cross_sheet_ref(f2_str):
+                f2_str = self._normalize_formula_sheet_refs(wb, "=" + f2_str)[1:]
 
-            # Note: openpyxl's showDropDown is inverted in OOXML (False shows the dropdown arrow!)
-            dv = DataValidation(
-                type=vtype,
-                operator=operator,
-                formula1=f1_str,
-                formula2=f2_str,
-                allow_blank=bool(allow_blank),
-                showDropDown=(not bool(show_dropdown)) if vtype == "list" else None,
-                errorStyle=error_style if error_style in ("stop", "warning", "information") else "stop",
-            )
-            if prompt_title or prompt:
-                dv.showInputMessage = True
-                if prompt_title:
-                    dv.promptTitle = str(prompt_title)
-                if prompt:
-                    dv.prompt = str(prompt)
-            if error_title or error:
-                dv.showErrorMessage = True
-                if error_title:
-                    dv.errorTitle = str(error_title)
-                if error:
-                    dv.error = str(error)
+            is_cross_sheet = has_cross_sheet_ref(f1_str) or has_cross_sheet_ref(f2_str)
+            safe_error_style = error_style if error_style in ("stop", "warning", "information") else "stop"
 
-            ws.add_data_validation(dv)
-            dv.add(normalized_ref)
+            # Prune matching range tokens from both standard and x14 stores to prevent duplicate/conflicting rules
+            target_token_set = {_norm_dv_token(t) for t in normalized_tokens}
+            _, prev_uid = _prune_dv_tokens(ws, wb, target_token_set)
+
+            if is_cross_sheet:
+                ext_entry = ensure_sheet_ext_entry(wb, ws.title)
+                x14_list: List[Dict[str, Any]] = ext_entry["x14_dvs"]
+                clean_f1 = f1_str[1:] if (f1_str and f1_str.startswith("=")) else f1_str
+                clean_f2 = f2_str[1:] if (f2_str and f2_str.startswith("=")) else f2_str
+                new_rule: Dict[str, Any] = {
+                    "type": vtype,
+                    "operator": operator,
+                    "allow_blank": bool(allow_blank),
+                    "show_dropdown": bool(show_dropdown) if vtype == "list" else True,
+                    "show_input_message": bool(prompt_title or prompt),
+                    "show_error_message": True,
+                    "error_style": safe_error_style,
+                    "prompt_title": str(prompt_title) if prompt_title is not None else None,
+                    "prompt": str(prompt) if prompt is not None else None,
+                    "error_title": str(error_title) if error_title is not None else None,
+                    "error": str(error) if error is not None else None,
+                    "formula1": clean_f1,
+                    "formula2": clean_f2,
+                    "sqref": normalized_ref,
+                    "uid": prev_uid or _new_guid(),
+                }
+                x14_list.append(new_rule)
+                f1_str = clean_f1
+                f2_str = clean_f2
+            else:
+                # Note: openpyxl's showDropDown is inverted in OOXML (False shows the dropdown arrow!)
+                dv = DataValidation(
+                    type=vtype,
+                    operator=operator,
+                    formula1=f1_str,
+                    formula2=f2_str,
+                    allow_blank=bool(allow_blank),
+                    showDropDown=(not bool(show_dropdown)) if vtype == "list" else None,
+                    errorStyle=safe_error_style,
+                )
+                if prompt_title or prompt:
+                    dv.showInputMessage = True
+                    if prompt_title:
+                        dv.promptTitle = str(prompt_title)
+                    if prompt:
+                        dv.prompt = str(prompt)
+                if error_title or error:
+                    dv.showErrorMessage = True
+                    if error_title:
+                        dv.errorTitle = str(error_title)
+                    if error:
+                        dv.error = str(error)
+
+                ws.add_data_validation(dv)
+                for tok in normalized_tokens:
+                    dv.add(tok)
+
             await self._save_working_copy(entry, sheet_names=ws.title)
             sheet_title = ws.title
-            total_dvs = len(ws.data_validations.dataValidation)
+            total_dvs = len(ws.data_validations.dataValidation) + len(get_sheet_x14_dvs(wb, ws.title))
 
         return sanitize_for_json({
             "status": "success",
@@ -442,6 +543,7 @@ class ExcelChartsTablesMixin:
             "formula1": f1_str,
             "formula2": f2_str,
             "allow_blank": bool(allow_blank),
+            "extension": is_cross_sheet,
             "total_validations_on_sheet": total_dvs,
         })
 
@@ -450,11 +552,12 @@ class ExcelChartsTablesMixin:
         workbook_id: str,
         sheet_name: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """List all data validation rules defined on a worksheet."""
+        """List all data validation rules (standard and x14 cross-sheet) defined on a worksheet."""
         entry = self._get_entry(workbook_id)
         workbook_id = entry["metadata"]["workbook_id"]
 
         async with self._get_wb_lock(workbook_id):
+            wb = entry["workbook_object"]
             ws = self._get_sheet(entry, sheet_name)
             sheet_title = ws.title
             rules = []
@@ -473,6 +576,22 @@ class ExcelChartsTablesMixin:
                     "error": dv.error,
                     "error_style": dv.errorStyle,
                 })
+            for xrule in get_sheet_x14_dvs(wb, sheet_title):
+                rules.append({
+                    "index": len(rules),
+                    "type": xrule.get("type"),
+                    "operator": xrule.get("operator"),
+                    "formula1": xrule.get("formula1"),
+                    "formula2": xrule.get("formula2"),
+                    "ranges": xrule.get("sqref"),
+                    "allow_blank": bool(xrule.get("allow_blank")),
+                    "prompt_title": xrule.get("prompt_title"),
+                    "prompt": xrule.get("prompt"),
+                    "error_title": xrule.get("error_title"),
+                    "error": xrule.get("error"),
+                    "error_style": xrule.get("error_style"),
+                    "extension": True,
+                })
 
         return sanitize_for_json({
             "status": "success",
@@ -488,35 +607,34 @@ class ExcelChartsTablesMixin:
         sheet_name: Optional[str] = None,
         cell_range: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Clear all data validations on a sheet, or only rules matching a specific range."""
+        """Clear all data validations (standard and x14) on a sheet, or only rules matching a specific range."""
         entry = self._get_entry(workbook_id)
         workbook_id = entry["metadata"]["workbook_id"]
         async with self._get_wb_lock(workbook_id):
+            wb = entry["workbook_object"]
             ws = self._get_sheet(entry, sheet_name)
             existing = list(ws.data_validations.dataValidation)
+            x14_existing = get_sheet_x14_dvs(wb, ws.title)
+            clean_range = str(cell_range or "").strip()
 
-            if not cell_range:
-                removed = len(existing)
+            if not clean_range:
+                removed = len(existing) + len(x14_existing)
                 ws.data_validations.dataValidation = []
+                if x14_existing:
+                    x14_existing.clear()
             else:
-                _, _, _, _, normalized_ref = self._resolve_format_bounds(ws, cell_range)
-                kept = []
-                removed = 0
-                for dv in existing:
-                    ranges = str(dv.sqref).split()
-                    if normalized_ref in ranges:
-                        remaining = [r for r in ranges if r != normalized_ref]
-                        if remaining:
-                            dv.sqref = " ".join(remaining)
-                            kept.append(dv)
-                        removed += 1
-                    else:
-                        kept.append(dv)
-                ws.data_validations.dataValidation = kept
+                raw_tokens = [tok for tok in re.split(r"[\s,]+", clean_range) if tok]
+                if not raw_tokens:
+                    raise ValueError("cell_range must contain at least one valid cell or range reference.")
+                target_tokens = set()
+                for tok in raw_tokens:
+                    _, _, _, _, norm_tok = self._resolve_format_bounds(ws, tok)
+                    target_tokens.add(_norm_dv_token(norm_tok))
+                removed, _ = _prune_dv_tokens(ws, wb, target_tokens)
 
             await self._save_working_copy(entry, sheet_names=ws.title)
             sheet_title = ws.title
-            rem_count = len(ws.data_validations.dataValidation)
+            rem_count = len(ws.data_validations.dataValidation) + len(get_sheet_x14_dvs(wb, ws.title))
         return sanitize_for_json({
             "status": "success",
             "workbook_id": workbook_id,

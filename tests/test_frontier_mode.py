@@ -249,15 +249,19 @@ async def test_frontier_25_sheet_map_read_search_trace_audit(tmp_path: Path):
         for d in tr_rng["dependents"]
     )
 
-    # 5. Full 25-tab audit
-    aud = await analyzer.audit_workbook(file_path=str(wb_path))
-    assert aud["status"] == "success"
-    assert aud["sheets_audited"] == 25
-    assert aud["clean"] is False
-    assert aud["summary"]["error_cells"] >= 1
-    assert any(e["cell"] == "B4" and e["error"] == "#REF!" for e in aud["error_cells"])
-    assert any(b["missing_sheet"] == "NonExistentTab" for b in aud["broken_sheet_refs"])
-    assert any(c["cell"] == "B5" for c in aud["self_circular_refs"])
+    # 5. Compact default 25-tab audit (heuristics omitted by default) + full heuristics opt-in
+    aud_compact = await analyzer.audit_workbook(file_path=str(wb_path))
+    assert aud_compact["status"] == "success"
+    assert aud_compact["sheets_audited"] == 25
+    assert aud_compact["clean"] is False
+    assert aud_compact["summary"]["error_cells"] >= 1
+    assert "r1c1_inconsistencies" not in aud_compact
+    assert "suspicious_literals" not in aud_compact
+    assert any(e["cell"] == "B4" and e["error"] == "#REF!" for e in aud_compact["error_cells"])
+    assert any(b["missing_sheet"] == "NonExistentTab" for b in aud_compact["broken_sheet_refs"])
+    assert any(c["cell"] == "B5" for c in aud_compact["self_circular_refs"])
+
+    aud = await analyzer.audit_workbook(file_path=str(wb_path), include_heuristics=True)
     assert any(r["cell"] == "J3" for r in aud["r1c1_inconsistencies"])
     assert any(h["cell"] == "K3" and h["value"] == 999 for h in aud["suspicious_literals"])
 

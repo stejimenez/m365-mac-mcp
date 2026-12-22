@@ -102,6 +102,8 @@ _EXCEL_ERROR_TOKENS = {
     "#N/A",
     "#NUM!",
     "#NULL!",
+    "#SPILL!",
+    "#CALC!",
 }
 
 _TOTAL_COL_KEYWORDS = (
@@ -743,15 +745,28 @@ class FrontierExcelAnalyzer:
         file_path: Optional[str] = None,
         workbook_id: Optional[str] = None,
         sheet_names: Optional[List[str]] = None,
-        include_r1c1_inconsistencies: bool = True,
-        include_hardcode_checks: bool = True,
+        sheets: Optional[List[str]] = None,
+        include_heuristics: bool = False,
+        include_r1c1_inconsistencies: Optional[bool] = None,
+        include_hardcode_checks: Optional[bool] = None,
         max_findings_per_category: int = 100,
     ) -> Dict[str, Any]:
-        """Full 25-tab institutional audit in one pass over the cached snapshot."""
+        """Compact institutional audit over cached snapshot; gates legacy R1C1/hardcode heuristics behind include_heuristics=True."""
+        effective_sheets = sheet_names if sheet_names is not None else sheets
+        run_r1c1 = (
+            bool(include_r1c1_inconsistencies)
+            if include_r1c1_inconsistencies is not None
+            else bool(include_heuristics)
+        )
+        run_hardcode = (
+            bool(include_hardcode_checks)
+            if include_hardcode_checks is not None
+            else bool(include_heuristics)
+        )
         snap, cache_hit = await self.cache.get_snapshot(
             self.excel, file_path=file_path, workbook_id=workbook_id
         )
-        targets, missing = _resolve_target_sheets(snap, sheet_names)
+        targets, missing = _resolve_target_sheets(snap, effective_sheets)
         target_names = {sh.name for sh in targets}
         cap = max(10, min(int(max_findings_per_category), 500))
         abort_event = threading.Event()
@@ -783,6 +798,9 @@ class FrontierExcelAnalyzer:
                             }
                         )
 
+                if not (run_r1c1 or run_hardcode):
+                    continue
+
                 # Group formulas and numeric literals by row for R1C1 & hardcode checks
                 row_formulas: Dict[int, List[Tuple[int, str, str]]] = {}
                 row_numerics: Dict[int, List[Tuple[int, Any]]] = {}
@@ -794,7 +812,7 @@ class FrontierExcelAnalyzer:
                         row_numerics.setdefault(r, []).append((c, val))
 
                 # 2. R1C1 horizontal formula consistency checks across wide schedules
-                if include_r1c1_inconsistencies:
+                if run_r1c1:
                     for r, entries in sorted(row_formulas.items()):
                         if len(entries) < 3:
                             continue
@@ -825,7 +843,7 @@ class FrontierExcelAnalyzer:
                                 )
 
                 # 3. Suspicious hardcoded numeric literals inside formula rows or calc-labeled rows
-                if include_hardcode_checks:
+                if run_hardcode:
                     for r, num_entries in sorted(row_numerics.items()):
                         fml_in_row = len(row_formulas.get(r, []))
                         rlbl = (_row_label(sh, r, max(c for c, _ in num_entries)) or "").lower()
@@ -858,9 +876,21 @@ class FrontierExcelAnalyzer:
                 len(error_cells)
                 + len(broken_refs)
                 + len(self_circ)
-                + len(r1c1_inconsistencies)
-                + len(suspicious_literals)
+                + (len(r1c1_inconsistencies) if run_r1c1 else 0)
+                + (len(suspicious_literals) if run_hardcode else 0)
             )
+            summary: Dict[str, Any] = {
+                "error_cells": len(error_cells),
+                "broken_sheet_refs": len(broken_refs),
+                "self_circular_refs": len(self_circ),
+                "external_links": snap.external_links_count,
+                "uncached_formulas": sum(uncached_by_sheet.values()),
+            }
+            if run_r1c1:
+                summary["r1c1_inconsistencies"] = len(r1c1_inconsistencies)
+            if run_hardcode:
+                summary["suspicious_literals"] = len(suspicious_literals)
+
             res_out: Dict[str, Any] = {
                 "status": "success",
                 "mode": "frontier",
@@ -869,35 +899,26 @@ class FrontierExcelAnalyzer:
                 "sheets_audited": len(targets),
                 "total_formulas": total_formulas,
                 "clean": total_issues == 0,
-                "summary": {
-                    "error_cells": len(error_cells),
-                    "broken_sheet_refs": len(broken_refs),
-                    "self_circular_refs": len(self_circ),
-                    "r1c1_inconsistencies": len(r1c1_inconsistencies),
-                    "suspicious_literals": len(suspicious_literals),
-                    "external_links": snap.external_links_count,
-                    "uncached_formulas": sum(uncached_by_sheet.values()),
-                },
+                "summary": summary,
                 "error_cells": error_cells[:cap],
                 "broken_sheet_refs": broken_refs[:cap],
                 "self_circular_refs": self_circ[:cap],
-                "r1c1_inconsistencies": r1c1_inconsistencies[:cap],
-                "suspicious_literals": suspicious_literals[:cap],
+                "external_links": snap.external_links_count,
             }
+            if run_r1c1:
+                res_out["r1c1_inconsistencies"] = r1c1_inconsistencies[:cap]
+            if run_hardcode:
+                res_out["suspicious_literals"] = suspicious_literals[:cap]
             if uncached_by_sheet:
                 res_out["uncached_by_sheet"] = uncached_by_sheet
             if missing:
                 res_out["missing_sheets"] = missing
-            if any(
-                len(lst) > cap
-                for lst in (
-                    error_cells,
-                    broken_refs,
-                    self_circ,
-                    r1c1_inconsistencies,
-                    suspicious_literals,
-                )
-            ):
+            checked_lists = [error_cells, broken_refs, self_circ]
+            if run_r1c1:
+                checked_lists.append(r1c1_inconsistencies)
+            if run_hardcode:
+                checked_lists.append(suspicious_literals)
+            if any(len(lst) > cap for lst in checked_lists):
                 res_out["truncated"] = True
             return res_out
 

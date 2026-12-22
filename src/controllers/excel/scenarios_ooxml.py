@@ -7,6 +7,7 @@ import io
 import os
 import re
 import uuid
+import warnings
 import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
@@ -19,6 +20,7 @@ from controllers.excel.comments_ooxml import (
     _MAIN_NS,
     _map_sheet_titles_to_zip_parts,
 )
+from controllers.excel.extensions_ooxml import extract_workbook_extensions_from_zip
 from utils.logger import setup_logger
 from utils.validators import (
     resolve_file_path,
@@ -28,6 +30,14 @@ from utils.validators import (
 )
 
 logger = setup_logger(__name__)
+
+# Worksheet <extLst> blocks are extracted & preserved by extensions_ooxml; suppress openpyxl's noisy warning safely once at module import.
+warnings.filterwarnings(
+    "ignore",
+    message=r".*extension is not supported and will be removed",
+    category=UserWarning,
+    module=r"openpyxl\..*",
+)
 
 # Standard OOXML built-in number format codes (ECMA-376 Part 1 §18.8.30)
 _BUILTIN_NUMFMTS: Dict[int, str] = {
@@ -271,9 +281,15 @@ def load_workbook_scenario_safe(
     p = Path(xlsx_path)
     load_fn = loader or load_workbook
     scenarios_by_sheet, has_missing_val = extract_workbook_scenarios_from_zip(p)
+    extensions_by_sheet = (
+        extract_workbook_extensions_from_zip(p) if (not read_only and not data_only) else {}
+    )
+
     if not has_missing_val:
         wb = load_fn(str(p), keep_vba=keep_vba, data_only=data_only, read_only=read_only)
         setattr(wb, "_m365_scenarios", scenarios_by_sheet)
+        if not read_only and not data_only:
+            setattr(wb, "_m365_sheet_extensions", extensions_by_sheet)
         return wb, scenarios_by_sheet
 
     # Sanitize bare <inputCells r="..."/> -> add val="" in an in-memory ZIP so openpyxl does not crash
@@ -291,6 +307,8 @@ def load_workbook_scenario_safe(
     buf.seek(0)
     wb = load_fn(buf, keep_vba=keep_vba, data_only=data_only, read_only=read_only)
     setattr(wb, "_m365_scenarios", scenarios_by_sheet)
+    if not read_only and not data_only:
+        setattr(wb, "_m365_sheet_extensions", extensions_by_sheet)
     return wb, scenarios_by_sheet
 
 

@@ -89,7 +89,7 @@ Whenever you open a new project folder in Antigravity where you want an autonomo
 2. Type **`/sjr-agwsofficeinit`** in chat (in **English**, **French**, or **Spanish**).
 3. Select your preferences in the 1-turn setup prompt:
    - **Work Agent Persona:**
-     - **Institutional Finance & Valuation Specialist (`v3.4.3 + Frontier`):** Enforces IFRS / US GAAP / SOX 404 discipline, 4-line institutional `header_metadata`, pure-input `Assumptions` tabs in exact base currency, Smart Halt (`0` tools) when core numeric drivers are missing, Smart Split native style discovery, Smart Hybrid Live-First editing, and 15 to 30 tab Frontier analysis.
+     - **Institutional Finance & Valuation Specialist (`v3.5.0 + Frontier`):** Enforces IFRS / US GAAP / SOX 404 discipline, 4-line institutional `header_metadata`, pure-input `Assumptions` tabs in exact base currency, Smart Halt (`0` tools) when core numeric drivers are missing, Smart Split native style discovery, Smart Hybrid Live-First editing, and 15 to 30 tab Frontier analysis.
      - **Executive M365 Office & Operations Analyst (`Frontier`):** General business spreadsheets, tables, charts, executive Word memos/PDFs, PowerPoint decks, and Frontier large-workbook reads without strict DCF/GAAP halts on casual spreadsheets.
      - **Custom Domain Work Agent:** Injects your custom business role alongside full Frontier and AFK safety guards.
    - **9 Finance Playbooks Toggle (`Yes` / `No`):**
@@ -106,7 +106,7 @@ Whenever you open a new project folder in Antigravity where you want an autonomo
 ## 3. Left-Panel Settings Apps (`Excel MCP Settings` & `Word and PPT MCP Settings`)
 
 While enabled, each plugin registers a dedicated interactive configuration panel in Antigravity's left sidebar and `+` side-pane menu:
-- **Excel MCP Settings** (`open_excel_mcp_settings`): Configure `M365_MCP_MODE` (`frontier` / `standard`), `M365_MCP_PROFILE` (`EXCEL,COMPACT` 33 tools / `EXCEL` 58 tools), `M365_MCP_BACKGROUND_MODE` (`no_focus` / `strict` / `off`), `M365_MCP_LIVE_SYNC`, `M365_MCP_FORMULA_GUARD`, timeouts, write fences, and optional `M365_MCP_DEBUG_LOG`.
+- **Excel MCP Settings** (`open_excel_mcp_settings`): Configure `M365_MCP_MODE` (`frontier` / `standard`), `M365_MCP_PROFILE` (`EXCEL,COMPACT` 34 tools / `EXCEL` 59 tools), `M365_MCP_BACKGROUND_MODE` (`no_focus` / `strict` / `off`), `M365_MCP_LIVE_SYNC`, `M365_MCP_FORMULA_GUARD`, timeouts, write fences, and optional `M365_MCP_DEBUG_LOG`.
 - **Word and PPT MCP Settings** (`open_word_ppt_mcp_settings`): Configure `M365_MCP_MODE`, `M365_MCP_PROFILE`, `M365_MCP_BACKGROUND_MODE`, corporate `.dotx`/`.potx` template directories, timeouts, and debug logging.
 
 After clicking **Save** in either Settings panel, click **Restart** (or toggle Off -> On) on that plugin under **MCP Servers** so the updated environment variables take effect.

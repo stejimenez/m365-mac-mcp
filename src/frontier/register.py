@@ -146,16 +146,20 @@ def register_frontier_tools(
         file_path: Optional[str] = None,
         workbook_id: Optional[str] = None,
         sheet_names: Optional[List[str]] = None,
-        include_r1c1_inconsistencies: bool = True,
-        include_hardcode_checks: bool = True,
+        sheets: Optional[List[str]] = None,
+        include_heuristics: bool = False,
+        include_r1c1_inconsistencies: Optional[bool] = None,
+        include_hardcode_checks: Optional[bool] = None,
         max_findings_per_category: int = 100,
     ) -> Dict[str, Any]:
-        """Frontier Mode: Full 15-25 tab audit for Excel errors, broken cross-sheet links, circular refs, R1C1 row-formula breaks across wide schedules, hardcoded literals, external links, and uncached formulas."""
+        """Frontier Mode: Compact workbook audit returning summary, error_cells, broken_sheet_refs, self_circular_refs, external_links, and uncached_by_sheet by default. Filter tabs with sheets/sheet_names; pass include_heuristics=True for legacy r1c1_inconsistencies and suspicious_literals."""
         try:
+            effective_sheets = sheet_names if sheet_names is not None else sheets
             return await analyzer.audit_workbook(
                 file_path=file_path,
                 workbook_id=workbook_id,
-                sheet_names=sheet_names,
+                sheet_names=effective_sheets,
+                include_heuristics=include_heuristics,
                 include_r1c1_inconsistencies=include_r1c1_inconsistencies,
                 include_hardcode_checks=include_hardcode_checks,
                 max_findings_per_category=max_findings_per_category,

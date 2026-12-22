@@ -5616,7 +5616,7 @@ async def test_excel_live_recalc_and_save_auto_close_live_and_display_whitespace
     )
     for env_over, expected_has, expected_count in (
         ({"M365_MCP_MODE": "standard", "M365_MCP_PROFILE": "EXCEL,COMPACT"}, False, 26),
-        ({"M365_MCP_MODE": "frontier", "M365_MCP_PROFILE": "EXCEL,COMPACT"}, True, 33),
+        ({"M365_MCP_MODE": "frontier", "M365_MCP_PROFILE": "EXCEL,COMPACT"}, True, 34),
         ({"M365_MCP_MODE": "standard", "M365_MCP_PROFILE": "EXCEL"}, True, None),
     ):
         env = os.environ.copy()

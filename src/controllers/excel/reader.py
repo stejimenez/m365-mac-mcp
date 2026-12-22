@@ -20,6 +20,7 @@ from controllers.excel.comments_ooxml import (
     collect_sheet_comments,
     extract_workbook_comments_from_zip,
 )
+from controllers.excel.extensions_ooxml import get_sheet_x14_dvs
 from controllers.excel.scenarios_ooxml import (
     collect_sheet_scenarios,
     extract_workbook_scenarios_from_zip,
@@ -798,7 +799,9 @@ class ExcelReaderMixin:
                         )
                         if ws.freeze_panes:
                             sheet_info["freeze_panes"] = ws.freeze_panes
-                        dv_count = len(ws.data_validations.dataValidation)
+                        dv_count = len(ws.data_validations.dataValidation) + len(
+                            get_sheet_x14_dvs(wb, ws.title)
+                        )
                         if dv_count:
                             sheet_info["data_validation_count"] = dv_count
                     if want_tables:

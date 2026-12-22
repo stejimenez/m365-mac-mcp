@@ -9,6 +9,7 @@ Supports both:
 """
 
 import argparse
+import copy
 import functools
 import hmac
 import inspect
@@ -298,7 +299,10 @@ class _M365MCPServer(_ServerClass):  # type: ignore[misc,valid-type]
     async def call_tool(
         self, name: str, arguments: Optional[Dict[str, Any]] = None, *args: Any, **kwargs: Any
     ) -> Any:
-        normalized_args = self._coerce_local_llm_arguments(name, arguments or {})
+        raw_args = arguments or {}
+        if name == "read_range":
+            _validate_read_range_kwargs(raw_args)
+        normalized_args = self._coerce_local_llm_arguments(name, raw_args)
         return await super().call_tool(name, normalized_args, *args, **kwargs)
 
     async def _handle_call_tool(self, ctx: Any, params: Any) -> Any:
@@ -330,6 +334,108 @@ applescript = AppleScriptBridge(default_timeout=config.get("applescript_timeout"
 word = WordController(max_documents=config.get("max_documents", 20), applescript=applescript)
 excel = ExcelController(max_workbooks=config.get("max_workbooks", 20), applescript=applescript)
 powerpoint = PowerPointController(max_presentations=config.get("max_presentations", 20))
+
+
+_READ_RANGE_ACCEPTED_ARGS = frozenset({
+    "workbook_id",
+    "sheet_name",
+    "cell_range",
+    "range_ref",
+    "range",
+    "evaluate_formulas",
+    "include_formulas",
+    "max_rows",
+    "max_cols",
+    "include_comments",
+})
+
+_BATCH_FORMAT_OP_SUBSCHEMA: Dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "sheet_name": {"type": "string"},
+        "styles": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "range": {"type": "string"},
+                    "ranges": {"type": "array", "items": {"type": "string"}},
+                    "bold": {"type": "boolean"},
+                    "italic": {"type": "boolean"},
+                    "font_name": {"type": "string"},
+                    "font_size": {"type": "number"},
+                    "font_color": {"type": "string"},
+                    "bg_color": {"type": "string"},
+                    "number_format": {"type": "string"},
+                    "horizontal": {"type": "string"},
+                    "vertical": {"type": "string"},
+                    "wrap_text": {"type": "boolean"},
+                    "border": {"description": "Border preset string or per-side dict"},
+                    "box_border": {"description": "Outer box border style string or boolean"},
+                    "formatting": {"type": "object"},
+                },
+            },
+        },
+        "fonts": {"description": "Map of range->font spec or list of {range, ...} rules"},
+        "fills": {"description": "Map of range->hex/fill spec or list of {range, ...} rules"},
+        "borders": {"description": "Map of range->border spec or list of {range, ...} rules"},
+        "alignment": {"description": "Map of range->alignment spec, string shorthand, or list of rules"},
+        "number_formats": {"type": "object"},
+        "column_widths": {"description": "Dict mapping col/slice ('A', 'L:AY') to width, or ordered list of widths"},
+        "row_heights": {"type": "object"},
+        "freeze_panes": {"type": "string"},
+        "auto_fit_columns": {"type": "boolean"},
+        "auto_color_financial_model": {"type": "boolean"},
+        "show_gridlines": {"type": "boolean"},
+        "tab_color": {"type": "string"},
+        "merge_cells": {"type": "array", "items": {"type": "string"}},
+        "unmerge_cells": {"type": "array", "items": {"type": "string"}},
+        "conditional_formatting": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "range": {"type": "string"},
+                    "type": {"type": "string"},
+                    "operator": {"type": "string"},
+                    "formula": {"description": "Formula string, scalar threshold, or 2-item list for between"},
+                    "text": {"type": "string"},
+                    "font_color": {"type": "string"},
+                    "bg_color": {"type": "string"},
+                    "bold": {"type": "boolean"},
+                    "cell_is": {"type": "object"},
+                },
+            },
+        },
+        "comments": {"description": "Dict {cell: text} or list of {cell, text, action, type, author, reply, resolved, delete}"},
+        "scenarios": {"description": "List of scenario dicts or {name: {cell: value}} mapping"},
+        "copy_scenarios_from": {"description": "Source .xlsx path string or {source_file, source_sheet} dict"},
+        "apply_scenario": {"type": "string"},
+        "copy_style_from": {"description": "Style-copy spec dict or list of dicts"},
+        "replace_colors": {"description": "Palette replacement dict or list of {old, new} dicts"},
+        "sheet_order": {"type": "array", "items": {"type": "string"}},
+        "active_sheet": {"type": "string"},
+    },
+}
+
+
+def _validate_read_range_kwargs(arguments: Dict[str, Any]) -> None:
+    """Fail fast when read_range receives unrecognized keys (e.g. start_cell/end_cell) instead of dumping the full sheet."""
+    unknown = sorted(k for k in arguments.keys() if k not in _READ_RANGE_ACCEPTED_ARGS)
+    if unknown:
+        raise ValueError(
+            f"read_range received unrecognized parameter(s): {unknown}. "
+            "Use cell_range, range_ref, or range (e.g. cell_range='A1:G25'). "
+            f"Accepted parameters: {sorted(_READ_RANGE_ACCEPTED_ARGS)}."
+        )
+
+
+def _enrich_tool_schema(tool_name: str, schema: Dict[str, Any]) -> None:
+    """Attach compact explicit sub-schemas for high-frequency complex parameters without breaking Gemini validation."""
+    if tool_name == "batch_format_workbook" and isinstance(schema, dict):
+        props = schema.get("properties")
+        if isinstance(props, dict) and isinstance(props.get("operations"), dict):
+            props["operations"]["items"] = copy.deepcopy(_BATCH_FORMAT_OP_SUBSCHEMA)
 
 
 def _compact_json_schema(node: Any, is_properties_map: bool = False) -> None:
@@ -482,6 +588,7 @@ _DESTRUCTIVE_TOOLS = frozenset({
     "excel_live_batch_write_cells",
     "excel_live_save",
     "excel_live_recalc_and_save",
+    "excel_live_test_scenarios",
     "close_document",
     "close_workbook",
     "word_live_close",
@@ -544,6 +651,7 @@ def _tool(app: str = "core", compact: bool = True):
             tools_map = getattr(tool_mgr, "_tools", None)
             if isinstance(tools_map, dict) and fn.__name__ in tools_map:
                 _compact_json_schema(tools_map[fn.__name__].parameters)
+                _enrich_tool_schema(fn.__name__, tools_map[fn.__name__].parameters)
         # Return original fn so direct Python callers/tests continue receiving structured dicts
         return fn
     return decorator
@@ -591,12 +699,19 @@ def _error_response(action: str, exc: Exception) -> Dict[str, Any]:
             f"and steal keyboard input. Do NOT retry automatically; ask the user to switch out of {exc.app_name} "
             f"(or finish typing in '{exc.active_document}') and reply 'continue'."
         )
+    elif "formula_guard_blocked" in msg.lower():
+        awaiting_user_action = True
+        hint = (
+            "HARD STOP IMMEDIATELY: M365_MCP_FORMULA_GUARD blocked overwriting one or more formula cells. "
+            "Do NOT retry blindly or overwrite formulas; report the blocked cell(s) to the user and target pure input cells instead."
+        )
     elif isinstance(exc, TimeoutError):
         awaiting_user_action = True
         is_live_excel_write = bool(getattr(exc, "partial_write_possible", False)) or action in (
             "excel_live_batch_write_cells",
             "excel_live_write_range",
             "excel_live_write_cell",
+            "excel_live_test_scenarios",
         )
         if is_live_excel_write:
             ui_restored = getattr(exc, "ui_state_restored", None)
@@ -1924,8 +2039,12 @@ async def save_workbook(
     sheet_name: Optional[str] = None,
     close_after_save: bool = False,
     warnings_scope: str = "modified",
+    recalc_after_save: bool = False,
+    keep_open: bool = True,
+    check_ranges: Optional[List[Dict[str, Any]]] = None,
+    assert_checks: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
-    """Save a workbook in-place or to a new path (.xlsx, .xlsm, .csv, .pdf). Pass close_after_save=True to release the in-memory handle after saving. warnings_scope='modified' (default) suppresses untouched-tab sanity warnings on existing models; pass 'all' or 'none' to override."""
+    """Save a workbook in-place or to a new path (.xlsx, .xlsm, .csv, .pdf). Pass recalc_after_save=True (with optional keep_open=True, check_ranges, and assert_checks) to chain live Excel recalculation, cache persistence, and range/tie-out verification in ONE call. Pass close_after_save=True to release the in-memory handle after saving. warnings_scope='modified' (default) suppresses untouched-tab sanity warnings on existing models; pass 'all' or 'none' to override."""
     try:
         return await excel.save_workbook(
             workbook_id=workbook_id,
@@ -1934,6 +2053,10 @@ async def save_workbook(
             sheet_name=sheet_name,
             close_after_save=close_after_save,
             warnings_scope=warnings_scope,
+            recalc_after_save=recalc_after_save,
+            keep_open=keep_open,
+            check_ranges=check_ranges,
+            assert_checks=assert_checks,
         )
     except Exception as exc:
         return _error_response("save_workbook", exc)
@@ -2243,9 +2366,10 @@ async def excel_live_recalc_and_save(
     file_path: Optional[str] = None,
     workbook_name: Optional[str] = None,
     check_ranges: Optional[List[Dict[str, Any]]] = None,
+    assert_checks: Optional[List[Dict[str, Any]]] = None,
     close_after: bool = False,
 ) -> Dict[str, Any]:
-    """Open (if needed), recalculate all formulas in live Excel, save cached values to disk, optionally verify check_ranges for #REF!/#NAME?/### clipping, and optionally close in ONE call."""
+    """Open (if needed), recalculate all formulas in live Excel, save cached values to disk, optionally verify check_ranges for #REF!/#NAME?/### clipping and evaluate declarative assert_checks (e.g. {'range': 'Cashflow!L57:AY57', 'equals': 0, 'tolerance': 0.01} or {'lhs': 'Capital Structure!B8+B9', 'rhs': 'B11+B12'}) returning a compact PASS/FAIL ledger, and optionally close in ONE call."""
     try:
         dirty_wb_id = _find_dirty_in_memory_workbook(workbook_name=workbook_name, file_path=file_path)
         if dirty_wb_id:
@@ -2259,18 +2383,44 @@ async def excel_live_recalc_and_save(
                     "Calling excel_live_recalc_and_save would save Excel's stale copy over disk and lose those edits."
                 ),
                 "hint": (
-                    f"Call save_workbook(workbook_id='{dirty_wb_id}', close_after_save=True) first, "
-                    "then call excel_live_recalc_and_save."
+                    f"Call save_workbook(workbook_id='{dirty_wb_id}', close_after_save=True, recalc_after_save=True) "
+                    "to save and recalculate in one step."
                 ),
             }
         return await applescript.recalc_and_save_live_excel(
             file_path=file_path,
             workbook_name=workbook_name,
             check_ranges=check_ranges,
+            assert_checks=assert_checks,
             close_after=close_after,
         )
     except Exception as exc:
         return _error_response("excel_live_recalc_and_save", exc)
+
+
+@_tool(app="excel", compact=(_ACTIVE_MODE == "frontier"))
+async def excel_live_test_scenarios(
+    scenarios: List[Dict[str, Any]],
+    watch_ranges: Optional[List[Any]] = None,
+    workbook_name: Optional[str] = None,
+    file_path: Optional[str] = None,
+    restore_original: bool = True,
+    include_base: bool = True,
+    assert_checks: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Live single-call scenario stress-tester: snapshots original inputs, evaluates each scenario's overrides ({name, overrides}) in live Excel, captures watch_ranges (and optional assert_checks), and automatically restores original Base inputs when restore_original=True."""
+    try:
+        return await applescript.test_live_excel_scenarios(
+            scenarios=scenarios,
+            watch_ranges=watch_ranges or [],
+            workbook_name=workbook_name,
+            file_path=file_path,
+            restore_original=restore_original,
+            include_base=include_base,
+            assert_checks=assert_checks,
+        )
+    except Exception as exc:
+        return _error_response("excel_live_test_scenarios", exc)
 
 
 @_tool(app="excel")

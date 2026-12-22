@@ -23,7 +23,7 @@ A **9-Phase (0A-0D Baseline + 1-8 Institutional) / 13-Chat** stress-test suite p
      - `M365_MCP_BACKGROUND_MODE=no_focus` | `M365_MCP_APPLESCRIPT_TIMEOUT=30` | `timeoutSeconds=60`
 
 3. **Initialize Hidden Workspace Rules via `/sjr-agwsofficeinit` (`<WORKSPACE>/.agents/rules/work-agent.md`):**
-   In `<WORKSPACE>`, run `/sjr-agwsofficeinit` and choose the recommended defaults (**Institutional Finance & Valuation Specialist v3.4.3 + Frontier**, **9 Finance Playbooks: Yes**, **Flat Workspace**, **Full M365 Suite**). This generates `<WORKSPACE>/.agents/rules/work-agent.md` (hidden in Finder, auto-discovered as an always-on rule by Antigravity) so the agent:
+   In `<WORKSPACE>`, run `/sjr-agwsofficeinit` and choose the recommended defaults (**Institutional Finance & Valuation Specialist v3.5.0 + Frontier**, **9 Finance Playbooks: Yes**, **Flat Workspace**, **Full M365 Suite**). This generates `<WORKSPACE>/.agents/rules/work-agent.md` (hidden in Finder, auto-discovered as an always-on rule by Antigravity) so the agent:
    - Stores and reads all Excel, Word, PowerPoint, and PDF deliverables flat inside `<WORKSPACE>` (obeying external paths only for intentional boundary tests such as `~/AFK_External_Test/...` or the MCP server folder write-block check).
    - Routes all Office operations exclusively through `call_mcp_tool` on `excel-365-mac-mcp-sjr_excel` and `word-ppt-365-mcp-sjr_word-ppt` (never using `run_command`, Python/`openpyxl`, `read_file`, `write_file`, or `edit_file` on Office files).
    - Loads live Finance playbooks on Turn 1 via `check_office_status(working_dir="<WORKSPACE>", skill_name="<matching_skill>")` when building, auditing, formatting, or running what-if scenarios.

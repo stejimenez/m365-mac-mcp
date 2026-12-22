@@ -1,6 +1,8 @@
 """Live Microsoft Excel workbook, worksheet, view-state, and table-style automation."""
 
 import asyncio
+import math
+import re
 from pathlib import Path
 from typing import (
     Any,
@@ -17,16 +19,24 @@ from utils.validators import (
     is_within_trusted_project_dir,
     resolve_file_path,
     resolve_sheet_name,
+    sanitize_excel_formula_quotes,
     sanitize_for_json,
+    validate_cell_ref,
 )
 
 logger = setup_logger(__name__)
 from integrations.applescript.base import (
     FocusCollisionError,
     _AS_EXCEL_CALC_PRESERVE_SAVED,
+    _FS,
     _GS,
     _RS,
     _US,
+)
+from integrations.applescript.excel_assertions import (
+    collect_assert_ranges,
+    evaluate_assert_checks,
+    parse_sheet_and_ref,
 )
 
 class AppleScriptExcelCoreMixin:
@@ -1699,22 +1709,838 @@ class AppleScriptExcelCoreMixin:
             "method": "applescript",
         }
 
+    async def has_real_live_excel_edits(
+        self,
+        file_path: str,
+        workbook_name: Optional[str] = None,
+        max_cells: int = 100_000,
+    ) -> Tuple[bool, str]:
+        """Distinguish Excel's harmless recalc-on-open dirty flag from actual user edits.
+
+        Compares live worksheet names and per-sheet `formula of used range` (which returns
+        formulas for formula cells and literal values for input cells) against the on-disk
+        `.xlsx`/`.xlsm` file (`data_only=False`). Fails closed (returns `(True, reason)`)
+        on any mismatch, timeout, unsupported format, or workbook exceeding `max_cells`.
+        """
+        from datetime import date, datetime
+        from integrations.applescript.excel_io import _AS_MATRIX_TO_TEXT_HANDLER
+        from openpyxl import load_workbook
+        from openpyxl.utils import get_column_letter
+        from openpyxl.utils.datetime import to_excel
+
+        p = Path(file_path).expanduser().resolve()
+        if not p.is_file() or p.suffix.lower() not in (".xlsx", ".xlsm"):
+            return True, "unsupported or missing disk file for dirty comparison"
+
+        def _read_disk_snapshot() -> Tuple[Optional[List[str]], Optional[Dict[str, Dict[Tuple[int, int], Any]]], Any, str]:
+            try:
+                wb = load_workbook(str(p), data_only=False, read_only=True)
+            except Exception as exc:
+                return None, None, None, f"disk read failed: {exc}"
+            try:
+                wb_epoch = getattr(wb, "epoch", None)
+                sheet_names = list(wb.sheetnames)
+                sheets_data: Dict[str, Dict[Tuple[int, int], Any]] = {}
+                cell_count = 0
+                for sname in sheet_names:
+                    ws = wb[sname]
+                    cells: Dict[Tuple[int, int], Any] = {}
+                    for r_idx, row in enumerate(ws.iter_rows(values_only=True), start=1):
+                        for c_idx, val in enumerate(row, start=1):
+                            if val is not None and val != "":
+                                # Unwrap openpyxl ArrayFormula / DataTableFormula objects to their formula string
+                                if hasattr(val, "text") and isinstance(getattr(val, "text", None), str):
+                                    val = val.text
+                                cells[(r_idx, c_idx)] = val
+                                cell_count += 1
+                                if cell_count > max_cells:
+                                    return None, None, None, f"workbook exceeds {max_cells} populated cells"
+                    sheets_data[sname] = cells
+                return sheet_names, sheets_data, wb_epoch, ""
+            finally:
+                wb.close()
+
+        disk_sheets, disk_cells, wb_epoch, disk_err = await asyncio.to_thread(_read_disk_snapshot)
+        if disk_sheets is None or disk_cells is None:
+            return True, disk_err or "disk snapshot unavailable"
+
+        script = """
+        on run argv
+            set wbTarget to item 1 of argv
+            set maxCellCap to (item 2 of argv) as integer
+            set us to character id 31
+            set rs to character id 30
+            set gs to character id 29
+            set fs to character id 28
+            set outBlocks to {}
+            set totalCells to 0
+            tell application "Microsoft Excel"
+                if (count of workbooks) is 0 then
+                    error "No open Excel workbooks"
+                end if
+                if wbTarget is "" then
+                    set wb to active workbook
+                else
+                    set wb to workbook wbTarget
+                end if
+                set shCount to count of worksheets of wb
+                repeat with i from 1 to shCount
+                    set sh to worksheet i of wb
+                    set shName to name of sh
+                    set ur to used range of sh
+                    set urCount to count of cells of ur
+                    set totalCells to totalCells + urCount
+                    if totalCells > maxCellCap then
+                        error "OVERSIZED_USED_RANGE"
+                    end if
+                    set firstR to first row index of ur
+                    set firstC to first column index of ur
+                    set fData to formula of ur
+                    set fText to my matrix_to_text(fData, us, rs)
+                    set end of outBlocks to (shName & us & (firstR as text) & us & (firstC as text) & gs & fText)
+                end repeat
+            end tell
+            set prevDelims to AppleScript's text item delimiters
+            set AppleScript's text item delimiters to fs
+            set joined to outBlocks as text
+            set AppleScript's text item delimiters to prevDelims
+            return joined
+        end run
+        """ + _AS_MATRIX_TO_TEXT_HANDLER
+
+        try:
+            raw = await self.execute_applescript(
+                script,
+                args=[workbook_name or "", str(max_cells)],
+                timeout=15.0,
+            )
+        except Exception as exc:
+            return True, f"live dirty comparison failed: {exc}"
+
+        if not raw:
+            return True, "empty live workbook snapshot"
+
+        def _norm_formula(s: str) -> str:
+            cleaned = re.sub(r"_xlfn\.(?:_xlws\.)?", "", s, flags=re.IGNORECASE)
+            return re.sub(r"\s+", "", cleaned).upper()
+
+        def _values_equal(disk_val: Any, live_str: str) -> bool:
+            ls = live_str.strip()
+            if isinstance(disk_val, bool):
+                return ls.upper() == ("TRUE" if disk_val else "FALSE")
+            if isinstance(disk_val, (datetime, date)):
+                try:
+                    serial = float(to_excel(disk_val, epoch=wb_epoch)) if wb_epoch is not None else float(to_excel(disk_val))
+                    lf = float(ls)
+                    return abs(serial - lf) <= 1e-5
+                except (ValueError, TypeError):
+                    return str(disk_val).strip() == ls
+            if isinstance(disk_val, (int, float)):
+                try:
+                    lf = float(ls)
+                    if math.isnan(disk_val) or math.isnan(lf):
+                        return False
+                    return abs(float(disk_val) - lf) <= max(1e-9, 1e-9 * abs(float(disk_val)))
+                except ValueError:
+                    return False
+            ds = str(disk_val).strip()
+            if ds.startswith("=") and ls.startswith("="):
+                return _norm_formula(ds) == _norm_formula(ls)
+            if ds == ls:
+                return True
+            try:
+                return abs(float(ds) - float(ls)) <= max(1e-9, 1e-9 * abs(float(ds)))
+            except ValueError:
+                return False
+
+        live_sheets: List[str] = []
+        blocks = raw.split(_FS)
+        for blk in blocks:
+            if not blk:
+                continue
+            secs = blk.split(_GS)
+            hdr = secs[0].split(_US)
+            if len(hdr) < 3:
+                return True, "malformed live worksheet header"
+            sh_name = hdr[0]
+            live_sheets.append(sh_name)
+            if sh_name not in disk_cells:
+                return True, f"worksheet '{sh_name}' added or renamed in live Excel"
+            try:
+                first_r = int(hdr[1])
+                first_c = int(hdr[2])
+            except ValueError:
+                return True, f"invalid used range bounds on '{sh_name}'"
+
+            f_text = secs[1] if len(secs) > 1 else ""
+            live_map: Dict[Tuple[int, int], str] = {}
+            if f_text:
+                for dr, row_str in enumerate(f_text.split(_RS)):
+                    for dc, cell_str in enumerate(row_str.split(_US)):
+                        if cell_str != "":
+                            live_map[(first_r + dr, first_c + dc)] = cell_str
+
+            d_map = disk_cells[sh_name]
+            if len(live_map) != len(d_map):
+                # Find first differing cell for an actionable diagnostic
+                extra_live = set(live_map.keys()) - set(d_map.keys())
+                missing_live = set(d_map.keys()) - set(live_map.keys())
+                sample_rc = next(iter(extra_live or missing_live))
+                coord = f"{get_column_letter(sample_rc[1])}{sample_rc[0]}"
+                return True, f"cell edit detected at '{sh_name}'!{coord}"
+            for rc, d_val in d_map.items():
+                l_val = live_map.get(rc)
+                if l_val is None or not _values_equal(d_val, l_val):
+                    coord = f"{get_column_letter(rc[1])}{rc[0]}"
+                    return True, f"cell edit detected at '{sh_name}'!{coord}"
+
+        if live_sheets != disk_sheets:
+            return True, "worksheet order or sheet list changed in live Excel"
+        return False, "recalc-only dirty flag; all sheets, formulas, and input values match disk"
+
+    async def test_live_excel_scenarios(
+        self,
+        scenarios: List[Dict[str, Any]],
+        watch_ranges: List[Any],
+        workbook_name: Optional[str] = None,
+        file_path: Optional[str] = None,
+        restore_original: bool = True,
+        include_base: bool = True,
+        assert_checks: Optional[List[Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        """Snapshot original inputs, evaluate N override scenarios + watch_ranges in ONE AppleScript call, and restore Base."""
+        from integrations.applescript.excel_io import _AS_MATRIX_TO_TEXT_HANDLER
+
+        if not scenarios or not isinstance(scenarios, list):
+            raise ValueError("scenarios must be a non-empty list of {'name': ..., 'overrides': [...]} dicts")
+        if (not watch_ranges or not isinstance(watch_ranges, list)) and not assert_checks:
+            raise ValueError("watch_ranges (or assert_checks) must be a non-empty list")
+
+        # 1. Normalize watch_ranges + merge any assert_checks ranges into one read list
+        norm_watches: List[Dict[str, str]] = []
+        seen_watches = set()
+
+        def _add_watch(sh: str, ref: str, explicit: bool) -> None:
+            key = (sh.strip().lower(), ref.strip().upper())
+            if key not in seen_watches:
+                seen_watches.add(key)
+                norm_watches.append({"sheet_name": sh, "range_ref": ref, "explicit": explicit})
+            elif explicit:
+                for w in norm_watches:
+                    if (w["sheet_name"].strip().lower(), w["range_ref"].strip().upper()) == key:
+                        w["explicit"] = True
+                        break
+
+        for item in (watch_ranges or []):
+            if isinstance(item, str):
+                sh, ref = parse_sheet_and_ref(item)
+                _add_watch(sh, ref, explicit=True)
+            elif isinstance(item, dict):
+                raw_ref = (
+                    item.get("range_ref")
+                    or item.get("range")
+                    or item.get("cell_range")
+                    or item.get("cell_ref")
+                    or item.get("cell")
+                )
+                if not raw_ref:
+                    raise ValueError("Each watch_ranges entry must specify 'range' / 'range_ref' / 'cell'")
+                def_sh = str(
+                    item.get("sheet_name") or item.get("sheet") or item.get("worksheet") or item.get("tab") or ""
+                ).strip()
+                sh, ref = parse_sheet_and_ref(str(raw_ref), def_sh)
+                _add_watch(sh, ref, explicit=True)
+            else:
+                raise ValueError("Each watch_ranges entry must be a dict or 'Sheet!Range' string")
+
+        if assert_checks:
+            for ar in collect_assert_ranges(assert_checks):
+                _add_watch(ar["sheet_name"], ar["range_ref"], explicit=False)
+
+        # 2. Normalize scenarios and collect unique override cells for baseline snapshot/restore
+        def _strip_ctrl(text: str) -> str:
+            return re.sub(r"[\x1b-\x1f]", " ", text)
+
+        def _encode_typed_val(val: Any) -> Tuple[str, str]:
+            if val is None or val == "":
+                return "empty", ""
+            if isinstance(val, bool):
+                return "bool", ("true" if val else "false")
+            if isinstance(val, (int, float)):
+                return "num", str(val)
+            s = _strip_ctrl(str(val))
+            if s.startswith("="):
+                return "formula", sanitize_excel_formula_quotes(s)
+            return "str", s
+
+        unique_cells: List[Tuple[str, str]] = []
+        seen_cells = set()
+        norm_scenarios: List[Dict[str, Any]] = []
+
+        for idx, sc in enumerate(scenarios):
+            if not isinstance(sc, dict):
+                raise ValueError(f"scenarios[{idx}] must be a dict with 'name' and 'overrides'")
+            sc_name = _strip_ctrl(str(sc.get("name") or f"Scenario {idx + 1}").strip())
+            default_sh = str(sc.get("sheet_name") or sc.get("sheet") or "").strip()
+            raw_ov = sc.get("overrides") if sc.get("overrides") is not None else sc.get("cells")
+            ov_list: List[Tuple[str, str, str, str]] = []
+            if isinstance(raw_ov, dict):
+                for cell_k, val in raw_ov.items():
+                    sh, ref = parse_sheet_and_ref(str(cell_k), default_sh)
+                    clean_cell = validate_cell_ref(ref)
+                    ttag, sval = _encode_typed_val(val)
+                    ov_list.append((sh, clean_cell, ttag, sval))
+            elif isinstance(raw_ov, list):
+                for ov in raw_ov:
+                    if not isinstance(ov, dict):
+                        raise ValueError(f"Scenario '{sc_name}' overrides items must be dicts")
+                    raw_c = ov.get("cell") or ov.get("cell_ref") or ov.get("range")
+                    if not raw_c:
+                        raise ValueError(f"Scenario '{sc_name}' override requires 'cell'")
+                    ov_sh = str(ov.get("sheet_name") or ov.get("sheet") or default_sh).strip()
+                    sh, ref = parse_sheet_and_ref(str(raw_c), ov_sh)
+                    clean_cell = validate_cell_ref(ref)
+                    ttag, sval = _encode_typed_val(ov.get("value"))
+                    ov_list.append((sh, clean_cell, ttag, sval))
+            else:
+                raise ValueError(
+                    f"Scenario '{sc_name}' requires 'overrides' as a list of {{sheet_name, cell, value}} dicts or {{'Sheet!Cell': value}} map"
+                )
+            for sh, clean_cell, _, _ in ov_list:
+                ck = (sh.lower(), clean_cell.upper())
+                if ck not in seen_cells:
+                    seen_cells.add(ck)
+                    unique_cells.append((sh, clean_cell))
+            norm_scenarios.append({"name": sc_name, "overrides": ov_list})
+
+        # 3. Resolve target workbook (open in background if file_path given and not already open)
+        opened_now = False
+        target_wb_name = workbook_name or ""
+        if file_path:
+            resolved_path = str(
+                resolve_file_path(file_path, must_exist=True, extensions=[".xlsx", ".xlsm", ".csv"])
+            )
+            existing = await self.find_open_excel_workbook_by_path(resolved_path)
+            if existing is not None:
+                wb_live_name = str(existing.get("name") or workbook_name or Path(resolved_path).name)
+                if not existing.get("saved", True):
+                    is_real_edit, diff_reason = await self.has_real_live_excel_edits(
+                        resolved_path, workbook_name=wb_live_name
+                    )
+                    if is_real_edit:
+                        raise RuntimeError(
+                            f"Live Excel workbook '{wb_live_name}' has unsaved manual changes ({diff_reason}). "
+                            "Save or close it in Microsoft Excel first before running excel_live_test_scenarios."
+                        )
+                target_wb_name = wb_live_name
+            else:
+                open_res = await self.open_excel_file(resolved_path, read_only=False, activate=False)
+                target_wb_name = str(open_res.get("workbook_name") or workbook_name or Path(resolved_path).name)
+                opened_now = True
+
+        # 4. Pack compact payloads for ONE AppleScript call
+        #   - unique_cells: RS-delimited `sheet<US>cell`
+        #   - watches: RS-delimited `sheet<US>range`
+        #   - scenarios: FS-delimited `name<GS>ov1<RS>ov2...` where ov is `sheet<US>cell<US>type<US>val`
+        esc_sep = "\x1b"
+        unique_payload = _RS.join(_US.join([sh, c]) for sh, c in unique_cells)
+        watch_payload = _RS.join(_US.join([w["sheet_name"], w["range_ref"]]) for w in norm_watches)
+        scen_blocks = []
+        for sc in norm_scenarios:
+            ov_str = _RS.join(_US.join(ov) for ov in sc["overrides"])
+            scen_blocks.append(sc["name"] + _GS + ov_str)
+        scen_payload = _FS.join(scen_blocks)
+        guard_mode = self.get_formula_guard_mode()
+
+        script = """
+        on run argv
+            set wbTarget to item 1 of argv
+            set uniquePayload to item 2 of argv
+            set watchPayload to item 3 of argv
+            set scenPayload to item 4 of argv
+            set doRestore to (item 5 of argv) is "true"
+            set incBase to (item 6 of argv) is "true"
+            set guardMode to item 7 of argv
+
+            set us to character id 31
+            set rs to character id 30
+            set gs to character id 29
+            set fs to character id 28
+            set escSep to character id 27
+
+            set prevDelims to AppleScript's text item delimiters
+
+            set uniqueList to {}
+            if uniquePayload is not "" then
+                set AppleScript's text item delimiters to rs
+                set uniqueList to text items of uniquePayload
+                set AppleScript's text item delimiters to prevDelims
+            end if
+
+            set watchList to {}
+            if watchPayload is not "" then
+                set AppleScript's text item delimiters to rs
+                set watchList to text items of watchPayload
+                set AppleScript's text item delimiters to prevDelims
+            end if
+
+            set scenList to {}
+            if scenPayload is not "" then
+                set AppleScript's text item delimiters to fs
+                set scenList to text items of scenPayload
+                set AppleScript's text item delimiters to prevDelims
+            end if
+
+            set snapRecords to {}
+            set outSnapshots to {}
+            set wbNameOut to ""
+            set prevScreen to true
+            set prevAlerts to true
+            set prevEvents to true
+            set didMutate to false
+
+            tell application "Microsoft Excel"
+                set prevCalc to calculation automatic
+                if (count of workbooks) is 0 then
+                    error "No open Excel workbooks"
+                end if
+                if wbTarget is "" then
+                    set wb to active workbook
+                else
+                    set wb to workbook wbTarget
+                end if
+                set wbNameOut to name of wb
+                set wasSaved to saved of wb
+
+                -- 1. Snapshot every unique override cell + enforce Formula Guard BEFORE any write
+                set blockedCells to {}
+                repeat with uItem in uniqueList
+                    set AppleScript's text item delimiters to us
+                    set uParts to text items of (uItem as text)
+                    set AppleScript's text item delimiters to prevDelims
+                    set uShName to item 1 of uParts
+                    set uCellRef to item 2 of uParts
+                    if uShName is "" then
+                        set uSh to active sheet of wb
+                    else
+                        set uSh to worksheet uShName of wb
+                    end if
+                    set uRng to range uCellRef of uSh
+                    set isFml to (has formula of uRng) as boolean
+                    if guardMode is not "off" and isFml then
+                        set end of blockedCells to ((name of uSh) & "!" & uCellRef)
+                    end if
+                    if isFml then
+                        set origV to formula of uRng
+                    else
+                        set origV to value of uRng
+                    end if
+                    set end of snapRecords to {uSh, uCellRef, isFml, origV}
+                end repeat
+
+                if (count of blockedCells) > 0 then
+                    set AppleScript's text item delimiters to ", "
+                    set bStr to blockedCells as text
+                    set AppleScript's text item delimiters to prevDelims
+                    error "FORMULA_GUARD_BLOCKED: Refused to overwrite formula cell(s) during scenario test: " & bStr
+                end if
+
+                try
+                    set prevScreen to screen updating
+                    set screen updating to false
+                end try
+                try
+                    set prevAlerts to display alerts
+                    set display alerts to false
+                end try
+                try
+                    set prevEvents to enable events
+                    set enable events to false
+                end try
+                try
+                    set prevCalc to calculation
+                end try
+
+                try
+                    -- 2. Optional Base snapshot
+                    if incBase then
+                        try
+                            calculate
+                        end try
+                        set baseBlocks to {}
+                        repeat with wItem in watchList
+                            set AppleScript's text item delimiters to us
+                            set wParts to text items of (wItem as text)
+                            set AppleScript's text item delimiters to prevDelims
+                            set wShName to item 1 of wParts
+                            set wRef to item 2 of wParts
+                            if wShName is "" then
+                                set wSh to active sheet of wb
+                            else
+                                set wSh to worksheet wShName of wb
+                            end if
+                            set wRng to range wRef of wSh
+                            set vTxt to my matrix_to_text(value of wRng, us, rs)
+                            set sTxt to my matrix_to_text(string value of wRng, us, rs)
+                            set end of baseBlocks to ((name of wSh) & us & wRef & gs & vTxt & gs & sTxt)
+                        end repeat
+                        set AppleScript's text item delimiters to fs
+                        set baseJoined to baseBlocks as text
+                        set AppleScript's text item delimiters to prevDelims
+                        set end of outSnapshots to ("__M365_BASE__" & fs & baseJoined)
+                    end if
+
+                    -- 3. Evaluate each scenario cleanly from Base
+                    set scenIdx to 0
+                    repeat with scStr in scenList
+                        set scenIdx to scenIdx + 1
+                        if scenIdx > 1 then
+                            repeat with sRec in snapRecords
+                                set rSh to item 1 of sRec
+                                set rCell to item 2 of sRec
+                                set rIsFml to item 3 of sRec
+                                set rOrig to item 4 of sRec
+                                set rRng to range rCell of rSh
+                                if rIsFml then
+                                    set formula of rRng to rOrig
+                                else if rOrig is missing value or rOrig is "" then
+                                    clear contents rRng
+                                else
+                                    set value of rRng to rOrig
+                                end if
+                            end repeat
+                        end if
+
+                        set AppleScript's text item delimiters to gs
+                        set scParts to text items of (scStr as text)
+                        set AppleScript's text item delimiters to prevDelims
+                        set scName to item 1 of scParts
+                        set ovBody to ""
+                        if (count of scParts) >= 2 then
+                            set ovBody to item 2 of scParts
+                        end if
+                        if ovBody is not "" then
+                            set AppleScript's text item delimiters to rs
+                            set ovItems to text items of ovBody
+                            set AppleScript's text item delimiters to prevDelims
+                            repeat with ovStr in ovItems
+                                if (ovStr as text) is not "" then
+                                    set AppleScript's text item delimiters to us
+                                    set ovP to text items of (ovStr as text)
+                                    set AppleScript's text item delimiters to prevDelims
+                                    set ovShName to item 1 of ovP
+                                    set ovCell to item 2 of ovP
+                                    set ovType to item 3 of ovP
+                                    set ovValStr to ""
+                                    if (count of ovP) >= 4 then
+                                        set ovValStr to item 4 of ovP
+                                    end if
+                                    if ovShName is "" then
+                                        set ovSh to active sheet of wb
+                                    else
+                                        set ovSh to worksheet ovShName of wb
+                                    end if
+                                    set ovRng to range ovCell of ovSh
+                                    set didMutate to true
+                                    if ovType is "num" then
+                                        set value of ovRng to (ovValStr as number)
+                                    else if ovType is "bool" then
+                                        set value of ovRng to (ovValStr is "true")
+                                    else if ovType is "empty" then
+                                        clear contents ovRng
+                                    else if ovType is "formula" then
+                                        set formula of ovRng to ovValStr
+                                    else
+                                        set value of ovRng to ovValStr
+                                    end if
+                                end if
+                            end repeat
+                        end if
+
+                        try
+                            calculate
+                        end try
+
+                        set scBlocks to {}
+                        repeat with wItem in watchList
+                            set AppleScript's text item delimiters to us
+                            set wParts to text items of (wItem as text)
+                            set AppleScript's text item delimiters to prevDelims
+                            set wShName to item 1 of wParts
+                            set wRef to item 2 of wParts
+                            if wShName is "" then
+                                set wSh to active sheet of wb
+                            else
+                                set wSh to worksheet wShName of wb
+                            end if
+                            set wRng to range wRef of wSh
+                            set vTxt to my matrix_to_text(value of wRng, us, rs)
+                            set sTxt to my matrix_to_text(string value of wRng, us, rs)
+                            set end of scBlocks to ((name of wSh) & us & wRef & gs & vTxt & gs & sTxt)
+                        end repeat
+                        set AppleScript's text item delimiters to fs
+                        set scJoined to scBlocks as text
+                        set AppleScript's text item delimiters to prevDelims
+                        set end of outSnapshots to (scName & fs & scJoined)
+                    end repeat
+
+                    -- 4. Restore Base inputs automatically if restore_original=true
+                    if doRestore then
+                        if didMutate then
+                            repeat with sRec in snapRecords
+                                set rSh to item 1 of sRec
+                                set rCell to item 2 of sRec
+                                set rIsFml to item 3 of sRec
+                                set rOrig to item 4 of sRec
+                                set rRng to range rCell of rSh
+                                if rIsFml then
+                                    set formula of rRng to rOrig
+                                else if rOrig is missing value or rOrig is "" then
+                                    clear contents rRng
+                                else
+                                    set value of rRng to rOrig
+                                end if
+                            end repeat
+                            try
+                                calculate
+                            end try
+                        end if
+                        if wasSaved then
+                            try
+                                set saved of wb to true
+                            end try
+                        end if
+                    end if
+
+                    try
+                        set calculation to prevCalc
+                    end try
+                    try
+                        set enable events to prevEvents
+                    end try
+                    try
+                        set display alerts to prevAlerts
+                    end try
+                    try
+                        set screen updating to prevScreen
+                    end try
+                on error errMsg number errNum
+                    -- Best-effort rollback on error so the workbook is never left mutated
+                    if didMutate then
+                        repeat with sRec in snapRecords
+                            try
+                                set rSh to item 1 of sRec
+                                set rCell to item 2 of sRec
+                                set rIsFml to item 3 of sRec
+                                set rOrig to item 4 of sRec
+                                set rRng to range rCell of rSh
+                                if rIsFml then
+                                    set formula of rRng to rOrig
+                                else if rOrig is missing value or rOrig is "" then
+                                    clear contents rRng
+                                else
+                                    set value of rRng to rOrig
+                                end if
+                            end try
+                        end repeat
+                        try
+                            calculate
+                        end try
+                    end if
+                    if wasSaved then
+                        try
+                            set saved of wb to true
+                        end try
+                    end if
+                    try
+                        set calculation to prevCalc
+                    end try
+                    try
+                        set enable events to prevEvents
+                    end try
+                    try
+                        set display alerts to prevAlerts
+                    end try
+                    try
+                        set screen updating to prevScreen
+                    end try
+                    error errMsg number errNum
+                end try
+            end tell
+
+            set AppleScript's text item delimiters to escSep
+            set finalOut to wbNameOut & escSep & (outSnapshots as text)
+            set AppleScript's text item delimiters to prevDelims
+            return finalOut
+        end run
+        """ + _AS_MATRIX_TO_TEXT_HANDLER
+
+        succeeded = False
+        try:
+            raw = await self._execute_live_excel_write(
+                script,
+                args=[
+                    target_wb_name,
+                    unique_payload,
+                    watch_payload,
+                    scen_payload,
+                    "true" if restore_original else "false",
+                    "true" if include_base else "false",
+                    guard_mode,
+                ],
+                timeout=max(45.0, float(self.default_timeout)),
+                restore_calculation=True,
+                partial_write_possible=True,
+                restore_timeout=3.0,
+            )
+            succeeded = True
+        finally:
+            if opened_now and (restore_original or not succeeded):
+                try:
+                    await self.close_excel_workbook(workbook_name=target_wb_name or None, save_changes="no")
+                except Exception as close_exc:
+                    logger.warning(f"Non-fatal cleanup close error after scenario test: {close_exc}")
+
+        chunks = raw.split(esc_sep)
+        actual_wb = chunks[0] if chunks else target_wb_name
+        explicit_keys = {
+            (w["sheet_name"].strip().lower(), w["range_ref"].strip().upper())
+            for w in norm_watches
+            if w["explicit"]
+        }
+
+        def _parse_snapshot_chunk(chunk: str) -> Tuple[str, List[Dict[str, Any]], List[Dict[str, Any]]]:
+            blocks = chunk.split(_FS)
+            snap_label = blocks[0] if blocks else ""
+            all_parsed: List[Dict[str, Any]] = []
+            explicit_parsed: List[Dict[str, Any]] = []
+            for blk in blocks[1:]:
+                if not blk:
+                    continue
+                secs = blk.split(_GS)
+                hdr = secs[0].split(_US) if secs else ["", ""]
+                sh_name = hdr[0]
+                rng_str = hdr[1] if len(hdr) > 1 else ""
+                val_blk = secs[1] if len(secs) > 1 else ""
+                str_blk = secs[2] if len(secs) > 2 else ""
+                if val_blk:
+                    values = [r.split(_US) for r in val_blk.split(_RS)]
+                elif str_blk:
+                    values = [["" for _ in r.split(_US)] for r in str_blk.split(_RS)]
+                else:
+                    values = []
+                disp, clipped = self._process_live_display_strings(values, str_blk, rng_str, include_display_values="auto")
+                values, disp, _, _ = self._trim_and_cap_live_grid(values, disp, max_cells=1500)
+                rec: Dict[str, Any] = {
+                    "sheet_name": sh_name,
+                    "range": rng_str,
+                    "values": values,
+                }
+                if disp is not None:
+                    rec["display_values"] = disp
+                if clipped:
+                    rec["clipped_cells"] = clipped
+                all_parsed.append(rec)
+                if (sh_name.strip().lower(), rng_str.strip().upper()) in explicit_keys or (
+                    "", rng_str.strip().upper()
+                ) in explicit_keys:
+                    explicit_parsed.append(rec)
+            return snap_label, all_parsed, explicit_parsed
+
+        baseline_out: Optional[Dict[str, Any]] = None
+        scenario_results: List[Dict[str, Any]] = []
+        sc_meta_idx = 0
+        for ch_idx, ch in enumerate(chunks[1:]):
+            if not ch:
+                continue
+            label, all_ranges, exp_ranges = _parse_snapshot_chunk(ch)
+            if include_base and ch_idx == 0 and label in ("__M365_BASE__", "__BASE__"):
+                baseline_out = {"watch_results": exp_ranges}
+                if assert_checks:
+                    baseline_out["assertions"] = evaluate_assert_checks(assert_checks, all_ranges)
+            else:
+                ov_count = (
+                    len(norm_scenarios[sc_meta_idx]["overrides"])
+                    if sc_meta_idx < len(norm_scenarios)
+                    else 0
+                )
+                sc_meta_idx += 1
+                item_out: Dict[str, Any] = {
+                    "name": label,
+                    "overrides_applied": ov_count,
+                    "watch_results": exp_ranges,
+                }
+                if assert_checks:
+                    item_out["assertions"] = evaluate_assert_checks(assert_checks, all_ranges)
+                scenario_results.append(item_out)
+
+        out: Dict[str, Any] = {
+            "status": "success",
+            "workbook_name": actual_wb,
+            "scenarios_tested": len(scenario_results),
+            "restored_original": bool(restore_original),
+            "scenarios": scenario_results,
+            "method": "applescript",
+        }
+        if baseline_out is not None:
+            out["baseline"] = baseline_out
+        return sanitize_for_json(out)
+
     async def recalc_and_save_live_excel(
         self,
         file_path: Optional[str] = None,
         workbook_name: Optional[str] = None,
         check_ranges: Optional[List[Dict[str, Any]]] = None,
+        assert_checks: Optional[List[Dict[str, Any]]] = None,
         close_after: bool = False,
     ) -> Dict[str, Any]:
-        """Open (if needed), recalculate, save cached values, optionally verify check_ranges, and optionally close in one call."""
+        """Open (if needed), recalculate, save cached values, optionally verify check_ranges/assert_checks, and optionally close in one call."""
         from openpyxl.utils import get_column_letter
         from openpyxl.utils.cell import range_boundaries
 
         error_tokens = frozenset({
             "#REF!", "#NAME?", "#VALUE!", "#DIV/0!", "#N/A", "#NUM!", "#NULL!", "#SPILL!", "#CALC!",
         })
+        # Pre-validate check_ranges and assert_checks BEFORE opening/saving live Excel
+        combined_read_specs: List[Dict[str, Any]] = []
+        explicit_check_keys = set()
+        seen_read_keys = set()
+        for item in (check_ranges or []):
+            if isinstance(item, str):
+                sh, ref = parse_sheet_and_ref(item)
+                spec = {"sheet_name": sh, "range_ref": ref}
+            elif isinstance(item, dict):
+                raw_ref = (
+                    item.get("range_ref")
+                    or item.get("range")
+                    or item.get("cell_range")
+                    or item.get("cell_ref")
+                    or item.get("cell")
+                    or ""
+                )
+                sh_raw = str(
+                    item.get("sheet_name") or item.get("sheet") or item.get("worksheet") or item.get("tab") or ""
+                ).strip()
+                sh, ref = parse_sheet_and_ref(str(raw_ref), sh_raw)
+                spec = {"sheet_name": sh, "range_ref": ref}
+            else:
+                raise ValueError("Each check_ranges entry must be a dict or 'Sheet!Range' string")
+            key = (spec["sheet_name"].strip().lower(), spec["range_ref"].strip().upper())
+            explicit_check_keys.add(key)
+            if key not in seen_read_keys:
+                seen_read_keys.add(key)
+                combined_read_specs.append(spec)
+
+        if assert_checks:
+            for ar in collect_assert_ranges(assert_checks):
+                key = (ar["sheet_name"].strip().lower(), ar["range_ref"].strip().upper())
+                if key not in seen_read_keys:
+                    seen_read_keys.add(key)
+                    combined_read_specs.append(ar)
+
         resolved_path = ""
         opened_now = False
+        recalc_only_dirty = False
         target_wb_name = workbook_name
 
         if file_path:
@@ -1728,12 +2554,18 @@ class AppleScriptExcelCoreMixin:
             )
             existing = await self.find_open_excel_workbook_by_path(resolved_path)
             if existing is not None:
+                wb_live_name = str(existing.get("name") or workbook_name or Path(resolved_path).name)
                 if not existing.get("saved", True):
-                    raise RuntimeError(
-                        f"Live Excel workbook '{existing.get('name') or Path(resolved_path).name}' has unsaved manual changes. "
-                        "Save or close it in Microsoft Excel first before running excel_live_recalc_and_save."
+                    is_real_edit, diff_reason = await self.has_real_live_excel_edits(
+                        resolved_path, workbook_name=wb_live_name
                     )
-                target_wb_name = str(existing.get("name") or workbook_name or Path(resolved_path).name)
+                    if is_real_edit:
+                        raise RuntimeError(
+                            f"Live Excel workbook '{wb_live_name}' has unsaved manual changes ({diff_reason}). "
+                            "Save or close it in Microsoft Excel first before running excel_live_recalc_and_save."
+                        )
+                    recalc_only_dirty = True
+                target_wb_name = wb_live_name
             else:
                 open_res = await self.open_excel_file(
                     resolved_path, read_only=False, activate=False
@@ -1741,56 +2573,76 @@ class AppleScriptExcelCoreMixin:
                 target_wb_name = str(open_res.get("workbook_name") or workbook_name or Path(resolved_path).name)
                 opened_now = True
 
-        save_res = await self.save_excel_workbook(
-            workbook_name=target_wb_name,
-            recalculate=True,
-        )
-        saved_wb_name = str(save_res.get("workbook_name") or target_wb_name or "")
-        saved_path = str(save_res.get("file_path") or resolved_path or "")
-
+        saved_wb_name = target_wb_name or ""
+        saved_path = resolved_path or ""
         error_cells: List[Dict[str, Any]] = []
         clipped_cells: List[str] = []
         check_results: Optional[List[Dict[str, Any]]] = None
+        assertions_out: Optional[Dict[str, Any]] = None
 
-        if check_ranges:
-            read_res = await self.batch_read_live_excel_ranges(
-                ranges=check_ranges,
-                workbook_name=saved_wb_name or None,
-                include_formulas=False,
+        try:
+            save_res = await self.save_excel_workbook(
+                workbook_name=target_wb_name,
+                recalculate=True,
             )
-            check_results = read_res.get("results", [])
-            if read_res.get("clipped_cells"):
-                clipped_cells.extend(read_res["clipped_cells"])
+            saved_wb_name = str(save_res.get("workbook_name") or target_wb_name or "")
+            saved_path = str(save_res.get("file_path") or resolved_path or "")
 
-            for item in check_results:
-                sh_name = str(item.get("sheet_name") or "")
-                rng_str = str(item.get("range") or "")
-                start_col_idx, start_row_idx = 1, 1
-                if rng_str:
-                    try:
-                        c1, r1, _, _ = range_boundaries(rng_str)
-                        if c1 and r1:
-                            start_col_idx, start_row_idx = int(c1), int(r1)
-                    except (ValueError, TypeError):
-                        start_col_idx, start_row_idx = 1, 1
-                for r_i, row in enumerate(item.get("values") or []):
-                    if not isinstance(row, list):
-                        continue
-                    for c_i, val in enumerate(row):
-                        sval = str(val).strip().upper() if val is not None else ""
-                        if sval in error_tokens:
-                            coord = f"{get_column_letter(start_col_idx + c_i)}{start_row_idx + r_i}"
-                            error_cells.append({
-                                "sheet_name": sh_name,
-                                "cell": coord,
-                                "error": sval,
-                            })
+            if combined_read_specs:
+                read_res = await self.batch_read_live_excel_ranges(
+                    ranges=combined_read_specs,
+                    workbook_name=saved_wb_name or None,
+                    include_formulas=False,
+                )
+                all_read_results = read_res.get("results", [])
+                if read_res.get("clipped_cells"):
+                    clipped_cells.extend(read_res["clipped_cells"])
 
-        if close_after:
-            await self.close_excel_workbook(
-                workbook_name=saved_wb_name or None,
-                save_changes="no",
-            )
+                if check_ranges:
+                    check_results = [
+                        it for it in all_read_results
+                        if (
+                            str(it.get("sheet_name") or "").strip().lower(),
+                            str(it.get("range") or "").strip().upper(),
+                        ) in explicit_check_keys
+                        or ("", str(it.get("range") or "").strip().upper()) in explicit_check_keys
+                    ]
+
+                if assert_checks:
+                    assertions_out = evaluate_assert_checks(assert_checks, all_read_results)
+
+                for item in all_read_results:
+                    sh_name = str(item.get("sheet_name") or "")
+                    rng_str = str(item.get("range") or "")
+                    start_col_idx, start_row_idx = 1, 1
+                    if rng_str:
+                        try:
+                            c1, r1, _, _ = range_boundaries(rng_str)
+                            if c1 and r1:
+                                start_col_idx, start_row_idx = int(c1), int(r1)
+                        except (ValueError, TypeError):
+                            start_col_idx, start_row_idx = 1, 1
+                    for r_i, row in enumerate(item.get("values") or []):
+                        if not isinstance(row, list):
+                            continue
+                        for c_i, val in enumerate(row):
+                            sval = str(val).strip().upper() if val is not None else ""
+                            if sval in error_tokens:
+                                coord = f"{get_column_letter(start_col_idx + c_i)}{start_row_idx + r_i}"
+                                error_cells.append({
+                                    "sheet_name": sh_name,
+                                    "cell": coord,
+                                    "error": sval,
+                                })
+        finally:
+            if close_after and (saved_wb_name or opened_now):
+                try:
+                    await self.close_excel_workbook(
+                        workbook_name=saved_wb_name or None,
+                        save_changes="no",
+                    )
+                except Exception as close_exc:
+                    logger.warning(f"Non-fatal cleanup close error after recalc_and_save: {close_exc}")
 
         out: Dict[str, Any] = {
             "status": "success",
@@ -1804,12 +2656,16 @@ class AppleScriptExcelCoreMixin:
             "clipped_count": len(clipped_cells),
             "method": "applescript",
         }
+        if recalc_only_dirty:
+            out["live_dirty_flag_recalc_only"] = True
         if error_cells:
             out["error_cells"] = error_cells[:50]
         if clipped_cells:
             out["clipped_cells"] = clipped_cells[:50]
         if check_results is not None:
             out["check_results"] = check_results
+        if assertions_out is not None:
+            out["assertions"] = assertions_out
         return sanitize_for_json(out)
 
     async def close_excel_workbook(

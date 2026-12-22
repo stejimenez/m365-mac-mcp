@@ -9,6 +9,33 @@ This project follows [Semantic Versioning (`MAJOR.MINOR.PATCH`)](https://semver.
 
 ---
 
+## [v3.5.0] - 2026-12-22
+
+### Added
+- **Lossless Excel 365 Worksheet OOXML Extensions (`extensions_ooxml.py`, `io_lifecycle.py`, `scenarios_ooxml.py`, `charts_tables.py`, `reader.py`, `sheet_layout.py`):**
+  - Preserves worksheet `<extLst>` extensions across `open_workbook`, `create_workbook(template_path=...)`, `rename_worksheet`, `delete_worksheet`, and `save_workbook`, including Excel 365 cross-sheet `x14:dataValidations`, `x14:conditionalFormattings`, `x14:sparklineGroups`, and other relationship-free extensions while safely excluding relationship-bound `r:id` blocks to prevent Excel repair prompts.
+  - Integrates `x14:dataValidations` natively into `add_data_validation` (auto-routing cross-sheet rules to native Excel 365 `x14` XML + multi-range `cell_range` support), `list_data_validations`, `clear_data_validations`, `inspect_workbook` (`data_validation_count`), `rename_worksheet` (rewriting cross-sheet `<xm:f>` formulas), and `collect_data_validation_cells` with zero MCP schema delta.
+- **Single-Call Live Scenario Stress-Testing (`excel_live_test_scenarios`):**
+  - Evaluates multiple override scenarios (`scenarios=[{name, overrides}]`) against `watch_ranges` (and optional `assert_checks`) in a single AppleScript batch, snapshotting original inputs beforehand and automatically restoring Base inputs (`restore_original=True`) with Formula Guard protection and rollback on error. Available in `frontier` mode (`34` tools in `EXCEL,COMPACT`) and full `EXCEL`/`FULL` profiles while keeping standard `EXCEL,COMPACT` strictly at `26` tools.
+- **Chained Live Recalculation on `save_workbook` (`recalc_after_save=True`):**
+  - Adds optional `recalc_after_save`, `keep_open`, `check_ranges`, and `assert_checks` parameters to `save_workbook` so file-level edits, live Excel recalculation, formula cache persistence, and verification finish in one call (preserving AFK `awaiting_user_action` guards on timeout or focus collision).
+- **Declarative Tie-Out Assertions (`assert_checks` in `excel_assertions.py`):**
+  - Supports range/cell scalar assertions (`{"range": "Cashflow!L57:AY57", "equals": 0, "tolerance": 0.01}`, `gt`, `gte`, `lt`, `lte`, `not_equals`) and safe cross-sheet arithmetic expressions (`{"lhs": "Capital Structure!B8+B9", "rhs": "B11+B12"}`) on `excel_live_recalc_and_save`, `save_workbook(recalc_after_save=True)`, and `excel_live_test_scenarios`, returning a compact `PASS`/`FAIL` ledger with max deviation instead of dumping wide cell rows.
+
+### Improved & Hardened
+- **Compact Default `excel_frontier_audit` (`register.py`, `analyzer.py`):**
+  - Defaults to returning `summary`, `error_cells`, `broken_sheet_refs`, `self_circular_refs`, `external_links`, and `uncached_by_sheet` only; gates `r1c1_inconsistencies` and `suspicious_literals` behind `include_heuristics=True` and accepts `sheets=[...]` as an alias for `sheet_names=[...]`.
+- **Explicit `batch_format_workbook` Sub-Schema & Shorthand Normalization (`m365_mac_mcp_server.py`, `formatter.py`, `comments_ooxml.py`):**
+  - Publishes explicit Gemini-compliant JSON sub-schema properties on `operations.items` and normalizes top-level `fonts`, `fills`, `borders`, `alignment`/`alignments`, nested `cell_is`/`formula`/`contains_text`/`color_scale`/`data_bar` conditional formatting specs, and `"action": "add"|"update"|"reply"|"resolve"|"delete"` in `comments`.
+- **Fail-Fast `read_range` Parameter Validation (`m365_mac_mcp_server.py`):**
+  - Rejects unrecognized kwargs (such as `start_cell`/`end_cell`) via `ValueError` listing accepted range keys (`cell_range`, `range_ref`, `range`) instead of silently falling back to the full used range.
+- **Smart Live Dirty-Flag Verification (`excel_core.py`, `io_lifecycle.py`):**
+  - Compares live worksheet names and cell formulas/inputs against disk in `open_workbook(auto_close_live=True)`, `save_workbook`, and `excel_live_recalc_and_save` when Excel reports `saved=false`, allowing harmless recalc-on-open dirty flags to proceed cleanly while preserving the hard stop whenever any actual cell value, formula, or sheet differs (and failing closed on errors).
+- **Unified `v3.5.0` Release & Automated Coverage:**
+  - Synced all code, plugin manifests, Settings Apps (`TOOL_COUNT_MAP`), `init_workspace.py`, System Prompt headers, and documentation to `v3.5.0`, expanding automated coverage to **129 passing tests** with `0` MCP static audit P0/P1 findings.
+
+---
+
 ## [v3.4.3] - 2026-12-22
 
 ### Fixed & Hardened
