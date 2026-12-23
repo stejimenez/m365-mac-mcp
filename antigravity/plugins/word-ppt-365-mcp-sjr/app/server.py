@@ -53,7 +53,7 @@ def _format_summary(state: dict[str, Any]) -> str:
     return (
         f"Word and PPT MCP Settings (v{state.get('version', settings_core.VERSION)}): "
         f"{srv.get('M365_MCP_MODE', 'frontier')} / {srv.get('M365_MCP_PROFILE', 'WORD,POWERPOINT')} "
-        f"({srv.get('estimatedTools', 34)} tools), req={srv.get('timeoutSeconds', 60)}s, "
+        f"({srv.get('estimatedTools', 38)} tools), req={srv.get('timeoutSeconds', 60)}s, "
         f"osascript={srv.get('M365_MCP_APPLESCRIPT_TIMEOUT', '30')}s, "
         f"bg={srv.get('M365_MCP_BACKGROUND_MODE', 'no_focus')}. "
         "After saving changes, toggle Sjr Word and PPT 365 MCP Off -> On (or click Restart under MCP Servers) to apply."

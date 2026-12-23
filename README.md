@@ -2,7 +2,7 @@
 
 *Dual-mode (file-level + live AppleScript) MCP server for Microsoft Excel, Word, and PowerPoint — verified on **macOS 27.x** & **Microsoft Office 16.x** (`m365-mac-mcp`).*
 
-![Release](https://img.shields.io/badge/Release-v3.5.0-blue)
+![Release](https://img.shields.io/badge/Release-v3.6.0-blue)
 ![macOS](https://img.shields.io/badge/macOS-27.x%20(Apple%20Silicon)-000000?logo=apple)
 ![Microsoft Office](https://img.shields.io/badge/Microsoft%20Office%20for%20Mac-16.x-D83B01?logo=microsoftoffice)
 ![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)
@@ -28,10 +28,10 @@ This server combines **fast file-level manipulation** (`openpyxl`, `python-docx`
   - **Sparse A1 formula maps** (`{"D2": "=(C2/B2)-1", ...}`) in `inspect_workbook`, `excel_live_read_range`, and `excel_live_batch_read_ranges` eliminate duplicated 2D matrices while making formula coordinates explicit.
   - **Sparse `ws._cells` scanning & deferred working-copy saves:** Layout analysis, formula auditing, and save linting iterate only populated cells (processing 1,048,576-row corporate "ghost" sheets in ~50 ms and <1 MB RAM), while Excel, Word, and PowerPoint defer disk ZIP serialization until explicit save/export.
   - **Deduplicated Word reads (`read_document`) & 1-call PowerPoint decks (`batch_add_slides`):** Word reads cut tokens by **~40%–50%**, and `batch_add_slides` builds a 6-slide boardroom deck in **3 MCP calls instead of 26 (-88.5% round-trips)**.
-  - **Compacted MCP tool schemas & local-LLM argument coercion:** Strips Pydantic `"title"`, redundant `"default": null`, and verbose nullable `anyOf` wrappers (`0` `$defs`/`$ref`/`anyOf`/`oneOf` across all 92 tools, **-35%** per-turn schema overhead), exposes explicit JSON sub-schemas on `batch_format_workbook` (plus shorthand `fonts`/`fills`/`borders`/`alignment`, nested `cell_is`, and comment `action` normalization), fails fast on unknown `read_range` parameters (such as `start_cell`/`end_cell`), and automatically coerces common local-model tool-call quirks (Qwen, Gemma, LM Studio, Bionic, and CLI harnesses passing JSON-encoded strings for arrays/objects, single dicts for list-of-dict args, single strings for string arrays, or `"true"`/`"false"`/`"50"` for booleans/integers) before validation.
+  - **Compacted MCP tool schemas & local-LLM argument coercion:** Strips Pydantic `"title"`, redundant `"default": null`, and verbose nullable `anyOf` wrappers (`0` `$defs`/`$ref`/`anyOf`/`oneOf` across all 108 tools, **-35%** per-turn schema overhead), exposes explicit JSON sub-schemas on `batch_format_workbook` (plus shorthand `fonts`/`fills`/`borders`/`alignment`, nested `cell_is`, and comment `action` normalization), fails fast on unknown `read_range` parameters (such as `start_cell`/`end_cell`), and automatically coerces common local-model tool-call quirks (Qwen, Gemma, LM Studio, Bionic, and CLI harnesses passing JSON-encoded strings for arrays/objects, single dicts for list-of-dict args, single strings for string arrays, or `"true"`/`"false"`/`"50"` for booleans/integers) before validation.
 - **Live Excel Auto-Sync (`M365_MCP_LIVE_SYNC=auto`) & Dirty-Save Protection:** When `save_workbook` writes to a file already open in Excel with no unsaved edits, it captures window bounds, active sheet, zoom, scroll position, and selection, reloads the saved file, and restores your exact view. If you have unsaved manual edits in Excel, it refuses to overwrite. Likewise, `excel_live_save` and `word_live_save` refuse to clobber unsaved in-memory edits (`UnsavedInMemoryEditsError`).
-- **Composable Tool Profiles (`M365_MCP_PROFILE`) & Isolated Frontier Mode (`M365_MCP_MODE=frontier`):** Trim the exposed toolset (for example, `excel,compact`, `excel`, `word`, `word,powerpoint`) to cut schema token overhead by up to 65%+ on local LLMs, or enable `M365_MCP_MODE=frontier` on cloud/Antigravity agents to add 6 high-throughput 15-to-25-tab graph, incremental diff, search, multi-hop trace, sparse-read, and full-workbook audit tools plus 1-call `excel_live_recalc_and_save` (`91` total endpoints in `full`, `33` in `excel,compact`, `58` in `excel`).
-- **Turnkey Google Antigravity Suite (`antigravity/`):** Ships a 1-command zero-dependency installer (`python3 antigravity/install.py`) packaging **`Sjr Excel 365 Mac MCP (v3.5.0)`**, **`Sjr Word and PPT 365 MCP (v3.5.0)`**, dedicated left-panel Settings MCP Apps (`Excel MCP Settings` and `Word and PPT MCP Settings`), the **`/sjr-agwsofficeinit`** Work Agent Workspace Initializer skill, and a 9-Phase / 92-Endpoint Workspace-scoped stress-test suite.
+- **Composable Tool Profiles (`M365_MCP_PROFILE`) & Isolated Frontier Mode (`M365_MCP_MODE=frontier`):** Trim the exposed toolset (for example, `excel,compact`, `excel`, `word`, `word,powerpoint`, or opt-in `word,powerpoint,charts` / `word,charts` / `powerpoint,charts`) to cut schema token overhead by up to 65%+ on local LLMs, or enable `M365_MCP_MODE=frontier` on cloud/Antigravity agents to add 6 high-throughput 15-to-25-tab graph, incremental diff, search, multi-hop trace, sparse-read, and full-workbook audit tools plus 1-call `excel_live_recalc_and_save` (`108` total endpoints in `full`, `34` in `excel,compact`, `50` in `word,powerpoint,charts`).
+- **Turnkey Google Antigravity Suite (`antigravity/`):** Ships a 1-command zero-dependency installer (`python3 antigravity/install.py`) packaging **`Sjr Excel 365 Mac MCP (v3.6.0)`**, **`Sjr Word and PPT 365 MCP (v3.6.0)`**, dedicated left-panel Settings MCP Apps (`Excel MCP Settings` and `Word and PPT MCP Settings`), the **`/sjr-agwsofficeinit`** Work Agent Workspace Initializer skill, and a 9-Phase / 92-Endpoint Workspace-scoped stress-test suite.
 - **Hardened & Modular for Modern macOS & Office for Mac:**
   - Verified on macOS (Apple Silicon) with **Microsoft Excel 16.115** and **Microsoft Word 16.115.1**, built on clean modular domain mixins (`src/controllers/excel/*` and `src/integrations/applescript/*`) behind stable facades.
   - Per-event-loop `asyncio.Lock` AppleEvent serialization, per-workbook mutation locks, session-scoped `working_dir` isolation (`ContextVar`), strict write-fence controls (`M365_MCP_BLOCKED_DIRS`, `M365_MCP_RESTRICT_WRITE_TO_PROJECT_DIR`), and unified Away-From-Keyboard (`awaiting_user_action: true`) hard-stop guards.
@@ -50,7 +50,7 @@ This server combines **fast file-level manipulation** (`openpyxl`, `python-docx`
   - `batch_format_workbook`, `format_range`, `format_worksheet`, and `set_column_widths` support workbook-wide `auto_color_financial_model=True` (blue inputs, black same-sheet formulas, green cross-sheet links, Smart Magnitude `$#,##0,` / `$#,##0,,` display scaling synced with Row 4 while keeping exact base currency on `Assumptions` and per-share/per-unit rows), `freeze_panes="auto"`, auto-fit column widths, comma-separated multi-ranges (`"B2:F3, B6:F7"`), and 16 built-in named cell style presets via `list_cell_styles` / `apply_cell_style`.
 - **Tables, Charts & Data Validation:**
   - Native Excel Tables (`add_excel_table`, `update_excel_table_style`, `excel_live_update_table_style`) with `TableStyleLight*` / `Medium*` / `Dark*`, banded row/column toggles, and automatic empty-header repair.
-  - Charts (`create_chart`: bar, column, line, pie) with cross-sheet `data_range` support, automatic adjacent header/category detection, solid negative bars (`invertIfNegative=False`), bottom legends, and low X-axis labels.
+  - Charts (`create_chart`: column/bar clustered/stacked/100%, line/markers/smooth, area/stacked, scatter/scatter_lines, pie, doughnut) with optional executive `theme` (default 12-color `executive_petrol` Deep Ocean Teal & architectural mineral palette), cross-sheet `data_range` support, automatic adjacent header/category detection, solid negative bars (`invertIfNegative=False`), clean white cards with hairline borders, bottom legends, and low X-axis labels.
   - Data validation rules (`add_data_validation`, `list_data_validations`, `clear_data_validations`) with native Excel 365 cross-sheet `x14:dataValidations` + multi-range support, lossless preservation of worksheet `<extLst>` extensions (`x14:dataValidations`, `x14:conditionalFormattings`, `x14:sparklineGroups`, and other relationship-free extensions across open/save/rename), plus live invalid-data circles (`excel_live_circle_invalid`).
 - **Formula Auditing & Live Recalculation:**
   - One-call `audit_workbook_formulas` checks per-table block R1C1 consistency, `#REF!`, `#NAME?`, `#VALUE!`, `#DIV/0!`, `#N/A`, `#CIRCULAR!`, `#SYNTAX!` (1-arg `NPV()` / invalid single-quoted strings), external links, broken sheet references, and hardcoded totals; `save_workbook` also runs fast linters for cash-flow sign inversions and 1,000× magnitude jumps.
@@ -58,16 +58,21 @@ This server combines **fast file-level manipulation** (`openpyxl`, `python-docx`
   - Live Custom Views (`excel_live_custom_views`) and capability inspection (`excel_view_capabilities`).
 
 ### Word (File-Level & Live App)
-- **Document Operations:** Create, open (including legacy `.doc` conversion), close, read paragraphs/tables, set document properties, search & replace, and atomic save/export to `.docx`, `.pdf`, `.rtf`, or `.txt` — with optional `document_id` auto-resolution when 1 document is active and deferred working-copy serialization.
-- **Rich `.docx` Styling:**
-  - Full formatting on `add_heading`, `add_paragraph`, `insert_paragraph`, `add_list`, `format_paragraph` (fonts, colors, alignment, line spacing, `keep_with_next`, indents, shading/background, bottom borders).
-  - Full table styling on `add_table`, `format_table`, and `update_table_cell` (column widths in inches with automatic pt/twip unit guards, header/body styles, alternating row shading, XML borders, cell padding in pt, `repeat_header` / `w:tblHeader`, table & per-column alignment).
-- **Live Word Automation:** List open documents (hardened for Word 16.115.1), open, read, write/append, search & replace, save/export (with `UnsavedInMemoryEditsError` dirty-edit protection on `word_live_save`), and close directly in Microsoft Word.
+- **Document Operations & Lossless OOXML Preservation:** Create, open (including legacy `.doc` conversion), close, read paragraphs/tables, set document properties, search & replace, and atomic save/export to `.docx`, `.pdf`, `.rtf`, or `.txt` with optional `document_id` auto-resolution, deferred working-copy serialization, and lossless preservation of hand-authored OOXML parts, Content-Types overrides, and relationships (modern comments, people, SmartArt, `customXml`).
+- **Boardroom Report Layout, Images & References:**
+  - `add_image_to_document`: Insert PNG/JPG/GIF/BMP/TIFF logos and chart figures on cover pages, in running headers/footers, or inline with aspect-preserving width/height, alignment, and sequenced `Figure` captions (`keep_with_next` locked).
+  - `configure_document_layout`: Configure margins, Portrait/Landscape section breaks (for wide financial tables), explicit page breaks, cover-page header/footer suppression (`different_first_page_header_footer`), and running headers/footers with small logos and dynamic `Page X of Y` (`PAGE`/`NUMPAGES`) fields.
+  - `add_document_reference`: Insert hyperlinked Table of Contents (`TOC`), Table of Figures/Tables (`TOF`), and sequenced `SEQ` captions with automatic `updateFields=true`.
+- **Rich `.docx` Styling & Accounting Tables:**
+  - Inline mixed formatting (`**bold**`/`*italic*` plus explicit `runs=[...]`) on `add_paragraph`, `insert_paragraph`, and `add_list`; shaded single-cell KPI callout boxes (`callout={...}` with fill, thick left accent border, and padding); default `keep_with_next=True` on `add_heading`.
+  - Full table styling on `add_table`, `format_table`, and `update_table_cell`: column widths with automatic pt/twip unit guards, header/body styles, alternating row shading, XML borders, cell padding, `repeat_header`, default non-splitting rows (`cant_split_rows=True`), and 1-call accounting `subtotal_rows`/`total_rows` styling (bold, subtle fill, top thin border, bottom double accounting border).
+- **Live Word Automation:** List open documents (hardened for Word 16.115.1), open, read, write/append, search & replace, recalculate TOC/TOF/captions/header fields (`word_live_update_fields` or `save_document(..., refresh_fields=True)`), save/export (with `UnsavedInMemoryEditsError` dirty-edit protection), and close directly in Microsoft Word.
 
-### PowerPoint
-- Create **16:9 widescreen** presentations (or load corporate `.pptx`/`.potx` templates) with optional `presentation_id` / `slide_id` auto-resolution
-- **`batch_add_slides`:** Build and populate multi-slide executive decks (layouts, titles, subtitles, auto-cleaned single bullets, speaker notes) in **1 atomic call**
-- Insert individual slides, text, images, and speaker notes with deferred disk serialization and atomic `.pptx` saves
+### PowerPoint & Native Word/PowerPoint Charts (Opt-In `CHARTS` Role)
+- Create **16:9 widescreen** presentations (or load corporate `.pptx`/`.potx` templates with lossless OOXML extension preservation) with optional `presentation_id` / `slide_id` auto-resolution.
+- **`batch_add_slides`:** Build and populate multi-slide executive decks (layouts, titles, subtitles, auto-cleaned single bullets, speaker notes) in **1 atomic call**.
+- **Independent Native Chart Suites (`word_chart_*` & `ppt_chart_*`, enabled via `CHARTS` profile token or `FULL`, excluded from `COMPACT`):** Studio-styled native editable classic OOXML charts (Column, Bar, Variance, Tornado, Lollipop, Bullet, Line, Slope, Step, Area, Pie, Doughnut, Pie-of-Pie, Scatter, Bubble, Strip, Combo, Stock/OHLC/Candlestick), Office 2016+ `chartEx` charts (Waterfall + finance bridge presets, Funnel, Treemap, Sunburst, Histogram, Box & Whisker, Pareto), editable native Office KPI Cards / Delta Badges / Bullet Gauges / Sparkline Cards / Heatmaps, and optional 300-DPI `matplotlib` fallbacks (Sankey, Violin, Network, Marimekko). Includes Excel-first Dual-Layer linking (`linked_excel` + `refresh_links`), in-place `change_type`, `switch_row_column`, primary/secondary axis controls, Chart Elements (`+`), studio corporate themes (`executive_petrol` default, `executive_navy`, `mckinsey_blue`, `bcg_teal`, `bain_crimson`, `modern_editorial`, `ibcs_monochrome`, optional `colorblind_safe`), non-destructive Chart Filters, Word/PPT layout controls, and visual PNG/PDF export.
+- **`save_presentation`:** Save atomic `.pptx` files or export individual slides, chart shapes (`chart_only=True`), or full decks to high-resolution PNG, JPG, or PDF via focus-safe PowerPoint AppleScript for direct embedding in Word reports.
 
 ### Finance Skills *(Work in Progress — EN / FR / ES Natural Language)*
 9 ready-to-use, pure-Markdown (**2.5–4.0 KB** each) **IFRS / FASB / SOX-compliant Finance Skills** live in [`skills/`](skills/) so non-technical finance professionals can run complex workflows in plain English, French, or Spanish:
@@ -191,16 +196,16 @@ This server was developed, benchmarked, and end-to-end verified on the following
 
 To keep context usage low and tool selection fast on local models (such as LM Studio / Bionic), set `M365_MCP_PROFILE` to expose only the apps you need:
 
-| `M365_MCP_PROFILE` | Tools | Est. Schema Tokens | Best For |
+| `M365_MCP_PROFILE` | Tools *(Frontier)* | Est. Schema Tokens | Best For |
 | --- | --- | --- | --- |
-| `excel,compact` | 26 | ~2.8K | **Recommended** for daily Excel modeling, live recalc & all 8 Excel Finance Skills on local models |
-| `excel` | 52 | ~5.3K | Full Excel toolset (all single-op + batch tools, `excel_live_recalc_and_save`, views, cell styles) |
-| `word` | 26 | ~2.3K | Word-only document creation, styling, and live automation |
-| `powerpoint` | 9 | ~0.7K | PowerPoint-only slide decks (including 1-call `batch_add_slides`) |
-| `word,powerpoint` | 34 | ~2.8K | Secondary MCP entry for Word + PowerPoint |
-| `compact` | 42 | ~4.2K | Core Excel, Word, and PowerPoint (`create_presentation`, `batch_add_slides`, `save_presentation`) combined |
-| `excel,word` | 77 | ~7.5K | Full Excel + Word without PowerPoint |
-| `full` *(default)* | 85 | ~8.0K | All Excel, Word, and PowerPoint tools |
+| `excel,compact` | 34 | ~3.4K | **Recommended** for daily Excel modeling, live recalc & all 8 Excel Finance Skills on local models |
+| `excel` | 59 | ~5.8K | Full Excel toolset (all single-op + batch tools, `excel_live_recalc_and_save`, views, cell styles) |
+| `word` | 30 | ~2.7K | Word-only document creation, boardroom layout, styling, and live automation |
+| `powerpoint` | 10 | ~0.9K | PowerPoint slide decks, native financial charts, and PNG/PDF export |
+| `word,powerpoint` | 39 | ~3.4K | Secondary MCP entry for Word + PowerPoint |
+| `compact` | 55 | ~5.0K | Core Excel, Word, and PowerPoint combined |
+| `excel,word` | 88 | ~8.2K | Full Excel + Word without PowerPoint |
+| `full` *(default)* | 97 | ~9.0K | All Excel, Word, and PowerPoint tools |
 
 - Values are **case-insensitive** (`EXCEL,COMPACT`, `Excel,Compact`, `excel,compact`, or `XLS,Compact` are equivalent) and accept any comma-separated combination of `excel` (`xls`/`xlsx`), `word` (`doc`/`docx`), `powerpoint` (`ppt`/`pptx`), and `compact`.
 - Unknown values log a warning to `stderr` and fall back safely to `full`.
@@ -277,7 +282,7 @@ Register two entries pointing to the same server `.venv`:
 - **Memory:** `Offload KV Cache to GPU = ON`, `Unified KV Cache = ON`, `Context Checkpoints = 32`, `Keep Model in Memory = ON`, `Try mmap() = ON`, `Speculative Decoding = Off` *(after editing Model Defaults, eject & reload the model or restart Bionic to flush cached KV checkpoints)*
 - **Sampling:** `Top K = 20`, `Top P = 0.95`, `Min P = 0.05`, `Repeat Penalty = 1.0` (`Off` — prevents JSON quote corruption on large 2D arrays), `Presence Penalty = 0.2` (`On` — gently prevents repetitive tool loops without corrupting JSON), `Number of Experts = 8`
 - **Shell Commands (Strongly Recommended in Bionic):** Click the command-approval icon next to `+` in the Bionic chat composer and set **Command approvals → `Off` (*Don't allow shell commands*)**. This enforces zero Python/bash bypasses at the client level, protects your Office files, and keeps local models routed 100% through `m365-mac-mcp`.
-- **System Prompt:** Copy [`Sample Model Config/SYSTEM_PROMPT.md`](Sample%20Model%20Config/SYSTEM_PROMPT.md) (`UNIVERSAL STERLING ENGINE v3.5.0`, Finance & M365 Specialist) into your client's System Prompt so the agent stays concise, anchors MCP routing (`check_office_status`) cleanly across both wrapper clients (Bionic) and native MCP CLIs, uses Smart Hybrid Live-First editing on open workbooks, inspects native styles via `inspect_workbook(sections=...)` on existing corporate models before styling new tabs, avoids built-in folder/shell bypasses, respects `M365_MCP_FORMULA_GUARD`, and uses your custom Finance `skills/` cleanly.
+- **System Prompt:** Copy [`Sample Model Config/SYSTEM_PROMPT.md`](Sample%20Model%20Config/SYSTEM_PROMPT.md) (`UNIVERSAL STERLING ENGINE v3.6.0`, Finance & M365 Specialist) into your client's System Prompt so the agent stays concise, anchors MCP routing (`check_office_status`) cleanly across both wrapper clients (Bionic) and native MCP CLIs, uses Smart Hybrid Live-First editing on open workbooks, inspects native styles via `inspect_workbook(sections=...)` on existing corporate models before styling new tabs, avoids built-in folder/shell bypasses, respects `M365_MCP_FORMULA_GUARD`, and uses your custom Finance `skills/` cleanly.
   > **Disclosure:** Applying `Sample Model Config/SYSTEM_PROMPT.md` **highly customizes the model for financial modeling, corporate valuation, Excel/VBA, and Microsoft 365 work only**. If you also use Bionic / LM Studio for general chat or non-finance coding, apply this prompt inside a dedicated Finance Project rather than as your global default.
 
 #### For Claude Desktop
@@ -376,19 +381,24 @@ M365_MCP_AUTH_TOKEN="<your-random-secret>" \
 | Native Table Styles | Supported | `excel_live_update_table_style` & `update_excel_table_style` |
 | Focus Cell / Focus Cell Color / Auto-Highlight | Manual UI only | Not exposed in `Excel.sdef`; reported by `excel_view_capabilities` |
 
-### Word File-Level Tools (18)
+### Word File-Level Tools (21)
 | Category | Tools |
 | --- | --- |
 | **Lifecycle & Metadata** | `create_document`, `open_document`, `close_document`, `save_document`, `list_active_documents`, `set_document_properties` |
 | **Reading** | `read_document` *(deduplicated paragraphs; opt-in `include_full_text=True`)*, `read_tables` |
-| **Content & Editing** | `add_heading`, `add_paragraph`, `insert_paragraph`, `delete_paragraph`, `replace_document_text`, `add_list` |
-| **Styling & Tables** | `format_paragraph`, `add_table`, `format_table`, `update_table_cell` |
+| **Content & Editing** | `add_heading`, `add_paragraph` *(inline runs + callout boxes)*, `insert_paragraph`, `delete_paragraph`, `replace_document_text`, `add_list` |
+| **Images, Layout & References** | `add_image_to_document`, `configure_document_layout`, `add_document_reference` |
+| **Styling & Tables** | `format_paragraph`, `add_table` *(accounting rows + cantSplit)*, `format_table`, `update_table_cell` |
 
-### Word Live-App Tools (8)
-`word_live_list_documents`, `word_live_create`, `word_live_open`, `word_live_read`, `word_live_write`, `word_live_replace_text`, `word_live_save`, `word_live_close`
+### Word Live-App Tools (9)
+`word_live_list_documents`, `word_live_create`, `word_live_open`, `word_live_read`, `word_live_write`, `word_live_replace_text`, `word_live_update_fields`, `word_live_save`, `word_live_close`
 
-### PowerPoint Tools (8)
-`create_presentation`, `add_slide`, `batch_add_slides`, `add_text_to_slide`, `add_image_to_slide`, `add_speaker_notes`, `save_presentation`, `list_active_presentations`
+### Word Native Chart Tools (6, Opt-In `CHARTS` Role / `FULL`)
+`word_chart_create`, `word_chart_update`, `word_chart_data`, `word_chart_list`, `word_chart_export_image`, `word_chart_delete`
+
+### PowerPoint Tools (8 Core + 6 Opt-In `CHARTS` Role / `FULL`)
+`create_presentation`, `add_slide`, `batch_add_slides`, `add_text_to_slide`, `add_image_to_slide`, `add_speaker_notes`, `save_presentation` *(.pptx, .png, .jpg, .pdf)*, `list_active_presentations`
+- **PowerPoint Charts (`CHARTS` / `FULL`):** `ppt_chart_create`, `ppt_chart_update`, `ppt_chart_data`, `ppt_chart_list`, `ppt_chart_export_image`, `ppt_chart_delete`
 
 ### Utility & MCP Resources (1 Tool + 1 Resource)
 - `check_office_status` — Reports installed Office apps, active profile, registered tool count, and `live_sync_mode`.

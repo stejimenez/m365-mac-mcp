@@ -174,7 +174,7 @@
     <section class="card">
       <h2>
         <span>Sjr Word and PPT 365 MCP (word-ppt-365-mcp-sjr)</span>
-        <span id="tools-badge" class="badge accent">34 tools</span>
+        <span id="tools-badge" class="badge accent">38 tools</span>
       </h2>
       <div id="cfg-path" class="subpath"></div>
       <div class="lock-row">
@@ -310,30 +310,42 @@
 
   const PROTOCOL_VERSION = "2026-01-26";
   const RAW_VERSION = "{{VERSION}}";
-  const APP_VERSION = RAW_VERSION.indexOf("VERSION") === -1 ? RAW_VERSION : "3.5.0";
+  const APP_VERSION = RAW_VERSION.indexOf("VERSION") === -1 ? RAW_VERSION : "3.6.0";
   const CUSTOM_SENTINEL = "__custom__";
 
   const TOOL_COUNTS = {
-    "WORD,POWERPOINT|frontier|true": 34,
-    "WORD,POWERPOINT|frontier|false": 26,
-    "WORD,POWERPOINT|standard|true": 34,
-    "WORD,POWERPOINT|standard|false": 26,
-    "WORD|frontier|true": 26,
-    "WORD|frontier|false": 18,
-    "WORD|standard|true": 26,
-    "WORD|standard|false": 18,
+    "WORD,POWERPOINT|frontier|true": 38,
+    "WORD,POWERPOINT|frontier|false": 29,
+    "WORD,POWERPOINT|standard|true": 38,
+    "WORD,POWERPOINT|standard|false": 29,
+    "WORD,POWERPOINT,CHARTS|frontier|true": 50,
+    "WORD,POWERPOINT,CHARTS|frontier|false": 41,
+    "WORD,POWERPOINT,CHARTS|standard|true": 50,
+    "WORD,POWERPOINT,CHARTS|standard|false": 41,
+    "WORD|frontier|true": 30,
+    "WORD|frontier|false": 21,
+    "WORD|standard|true": 30,
+    "WORD|standard|false": 21,
+    "WORD,CHARTS|frontier|true": 36,
+    "WORD,CHARTS|frontier|false": 27,
+    "WORD,CHARTS|standard|true": 36,
+    "WORD,CHARTS|standard|false": 27,
     "POWERPOINT|frontier|true": 9,
     "POWERPOINT|frontier|false": 9,
     "POWERPOINT|standard|true": 9,
     "POWERPOINT|standard|false": 9,
-    "COMPACT|frontier|true": 50,
-    "COMPACT|frontier|false": 34,
-    "COMPACT|standard|true": 42,
-    "COMPACT|standard|false": 28,
-    "FULL|frontier|true": 92,
-    "FULL|frontier|false": 64,
-    "FULL|standard|true": 86,
-    "FULL|standard|false": 58
+    "POWERPOINT,CHARTS|frontier|true": 15,
+    "POWERPOINT,CHARTS|frontier|false": 15,
+    "POWERPOINT,CHARTS|standard|true": 15,
+    "POWERPOINT,CHARTS|standard|false": 15,
+    "COMPACT|frontier|true": 54,
+    "COMPACT|frontier|false": 37,
+    "COMPACT|standard|true": 46,
+    "COMPACT|standard|false": 31,
+    "FULL|frontier|true": 108,
+    "FULL|frontier|false": 79,
+    "FULL|standard|true": 102,
+    "FULL|standard|false": 73
   };
 
   class MiniMcpApp {
@@ -560,7 +572,7 @@
 
   function updateToolBadge() {
     const k = `${$("f-profile").value}|${$("f-mode").value}|${$("f-enable-as").value}`;
-    $("tools-badge").textContent = `${TOOL_COUNTS[k] !== undefined ? TOOL_COUNTS[k] : 34} tools`;
+    $("tools-badge").textContent = `${TOOL_COUNTS[k] !== undefined ? TOOL_COUNTS[k] : 38} tools`;
   }
 
   function initControls() {

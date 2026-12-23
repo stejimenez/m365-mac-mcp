@@ -3,7 +3,12 @@
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
-from openpyxl.chart import BarChart, LineChart, PieChart, Reference
+from openpyxl.chart import AreaChart, BarChart, DoughnutChart, LineChart, PieChart, Reference, ScatterChart, Series
+from openpyxl.chart.series import DataPoint
+from openpyxl.chart.shapes import GraphicalProperties
+from openpyxl.drawing.line import LineProperties
+
+from charts.design_system import get_theme
 from openpyxl.utils import range_boundaries
 from openpyxl.worksheet.datavalidation import DataValidation
 from openpyxl.worksheet.table import Table, TableStyleInfo
@@ -227,8 +232,10 @@ class ExcelChartsTablesMixin:
         data_range: str,
         chart_title: str = "",
         position: str = "E5",
+        theme: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Create a bar, line, or pie chart from a worksheet range (supports same-sheet or cross-sheet 'Sheet'!A1:H5 data_range)."""
+        """Create an executive-styled Excel chart (bar/column/stacked/100%, line/markers/smooth, area/stacked, scatter/scatter_lines, pie, doughnut) from a worksheet range. Default theme='executive_petrol'."""
+        chart_theme = get_theme(theme)
         entry = self._get_entry(workbook_id)
         workbook_id = entry["metadata"]["workbook_id"]
         async with self._get_wb_lock(workbook_id):
@@ -251,21 +258,47 @@ class ExcelChartsTablesMixin:
             if chart_key in {
                 "bar", "column", "col", "column_clustered", "clustered_column",
                 "bar_clustered", "clustered_bar", "column_stacked", "stacked_column",
-                "bar_stacked", "stacked_bar",
+                "bar_stacked", "stacked_bar", "column_stacked_100", "bar_stacked_100",
             }:
                 chart = BarChart()
+                if chart_key in {"bar_clustered", "clustered_bar", "bar_stacked", "stacked_bar", "bar_stacked_100"}:
+                    chart.type = "bar"
+                if "100" in chart_key:
+                    chart.grouping = "percentStacked"
+                    chart.overlap = 100
+                elif "stacked" in chart_key:
+                    chart.grouping = "stacked"
+                    chart.overlap = 100
+            elif chart_key in {"line", "line_markers", "line_stacked", "line_smooth"}:
+                chart = LineChart()
                 if "stacked" in chart_key:
                     chart.grouping = "stacked"
-            elif chart_key in {"line", "line_markers", "line_stacked"}:
-                chart = LineChart()
-            elif chart_key in {"pie", "pie_3d", "doughnut"}:
+            elif chart_key in {"area", "area_stacked", "area_stacked_100"}:
+                chart = AreaChart()
+                if "100" in chart_key:
+                    chart.grouping = "percentStacked"
+                elif "stacked" in chart_key:
+                    chart.grouping = "stacked"
+            elif chart_key in {"scatter", "scatter_lines"}:
+                chart = ScatterChart()
+                chart.scatterStyle = "marker" if chart_key == "scatter" else "lineMarker"
+            elif chart_key == "doughnut":
+                chart = DoughnutChart()
+                chart.holeSize = 62
+            elif chart_key in {"pie", "pie_3d"}:
                 chart = PieChart()
             else:
-                raise ValueError(f"Unsupported chart type: '{chart_type}'. Use bar, line, or pie.")
+                raise ValueError(
+                    f"Unsupported chart type: '{chart_type}'. Use bar, column, bar_clustered, column_stacked, line, area, scatter, pie, or doughnut."
+                )
 
             chart.width = 20
             chart.height = 12
-            chart.style = 10
+            chart.roundedCorners = False
+            chart.graphical_properties = GraphicalProperties(
+                solidFill="FFFFFF",
+                ln=LineProperties(solidFill=chart_theme.card_border, w=6350),
+            )
             if chart_title:
                 chart.title = chart_title
                 if hasattr(chart.title, "overlay"):
@@ -276,8 +309,13 @@ class ExcelChartsTablesMixin:
             if hasattr(chart, "x_axis") and chart.x_axis is not None:
                 chart.x_axis.delete = False
                 chart.x_axis.tickLblPos = "low"
+                chart.x_axis.majorGridlines = None
             if hasattr(chart, "y_axis") and chart.y_axis is not None:
                 chart.y_axis.delete = False
+                if chart.y_axis.majorGridlines is not None:
+                    chart.y_axis.majorGridlines.spPr = GraphicalProperties(
+                        ln=LineProperties(solidFill=chart_theme.gridline, w=6350)
+                    )
 
             def _is_formula(v: Any) -> bool:
                 return isinstance(v, str) and v.strip().startswith("=")
@@ -288,7 +326,15 @@ class ExcelChartsTablesMixin:
             def _is_text(v: Any) -> bool:
                 return isinstance(v, str) and bool(v.strip()) and not v.strip().startswith("=")
 
-            if max_col > min_col and max_row > min_row:
+            data_row_count = max(1, max_row - min_row)
+            if isinstance(chart, ScatterChart):
+                if max_col <= min_col or max_row <= min_row:
+                    raise ValueError("scatter chart requires at least 2 columns (X, Y) and 2 rows.")
+                xvals = Reference(data_ws, min_col=min_col, min_row=min_row + 1, max_row=max_row)
+                for col_i in range(min_col + 1, max_col + 1):
+                    yvals = Reference(data_ws, min_col=col_i, min_row=min_row, max_row=max_row)
+                    chart.series.append(Series(yvals, xvals, title_from_data=True))
+            elif max_col > min_col and max_row > min_row:
                 first_row_vals = [
                     data_ws.cell(row=min_row, column=c).value
                     for c in range(min_col, max_col + 1)
@@ -322,6 +368,7 @@ class ExcelChartsTablesMixin:
                         )
                     )
                     data_min_row = min_row - 1 if adj_header_ok else min_row
+                    data_row_count = max(1, max_row - min_row + 1)
                     data = Reference(
                         data_ws, min_col=min_col, min_row=data_min_row, max_col=max_col, max_row=max_row
                     )
@@ -370,10 +417,48 @@ class ExcelChartsTablesMixin:
                 )
                 chart.add_data(data, titles_from_data=True)
 
-            # Prevent Excel for Mac from rendering negative BarChart values as hollow white outlines
-            if isinstance(chart, BarChart):
-                for ser in chart.series:
+            # Apply active executive theme palette, hide redundant single-series legend, and prevent hollow negative bars on Mac
+            exec_palette = chart_theme.series
+            for s_idx, ser in enumerate(chart.series):
+                hex_c = exec_palette[s_idx % len(exec_palette)]
+                if isinstance(chart, BarChart):
                     ser.invertIfNegative = False
+                    ser.graphicalProperties.solidFill = hex_c
+                    ser.graphicalProperties.line.noFill = True
+                elif isinstance(chart, ScatterChart):
+                    ser.marker.symbol = "circle"
+                    ser.marker.size = 6
+                    ser.marker.graphicalProperties.solidFill = hex_c
+                    ser.marker.graphicalProperties.line.solidFill = "FFFFFF"
+                    if chart_key == "scatter":
+                        ser.graphicalProperties.line.noFill = True
+                    else:
+                        ser.graphicalProperties.line.solidFill = hex_c
+                        ser.graphicalProperties.line.width = 25400
+                elif isinstance(chart, LineChart):
+                    ser.graphicalProperties.line.solidFill = hex_c
+                    ser.graphicalProperties.line.width = 25400
+                    if chart_key == "line_smooth":
+                        ser.smooth = True
+                    elif chart_key == "line_markers":
+                        ser.marker.symbol = "circle"
+                        ser.marker.size = 5
+                        ser.marker.graphicalProperties.solidFill = hex_c
+                elif isinstance(chart, AreaChart):
+                    ser.graphicalProperties.solidFill = hex_c
+                elif isinstance(chart, (PieChart, DoughnutChart)):
+                    ser.data_points = [
+                        DataPoint(
+                            idx=p_i,
+                            spPr=GraphicalProperties(
+                                solidFill=exec_palette[p_i % len(exec_palette)],
+                                ln=LineProperties(solidFill="FFFFFF", w=19050),
+                            ),
+                        )
+                        for p_i in range(data_row_count)
+                    ]
+            if len(chart.series) == 1 and not isinstance(chart, (PieChart, DoughnutChart)):
+                chart.legend = None
 
             ws.add_chart(chart, clean_pos)
 
@@ -387,6 +472,7 @@ class ExcelChartsTablesMixin:
             "sheet_name": sheet_title,
             "source_sheet": src_title,
             "chart_type": chart_key,
+            "theme": chart_theme.name,
             "position": clean_pos,
             "data_range": clean_ref,
         }

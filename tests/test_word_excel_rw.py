@@ -1118,7 +1118,7 @@ async def test_mcp_server_compact_profile_reduces_tools():
     stdout, stderr = await proc.communicate()
     assert proc.returncode == 0, stderr.decode("utf-8", errors="replace")
     names = set(json.loads(stdout.decode("utf-8")))
-    assert 30 <= len(names) <= 45
+    assert 30 <= len(names) <= 55
     for core in (
         "open_workbook",
         "batch_write_ranges",
@@ -4950,8 +4950,8 @@ async def test_audit_fixes_word_ppt_bridges_and_dirty_guards(tmp_path, monkeypat
     p1 = await pc.create_presentation(title="Slide 1")
     pid = p1["presentation_id"]
     assert p1["file_path"] is None and p1["is_temporary"] is True
-    with pytest.raises(ValueError, match="only format='pptx'"):
-        await pc.save_presentation(pid, str(tmp_path / "Deck.pdf"), format="pdf")
+    with pytest.raises(ValueError, match="Unsupported presentation format"):
+        await pc.save_presentation(pid, str(tmp_path / "Deck.bmp"), format="bmp")
     assert not (tmp_path / "Deck.pptx").exists()
     s0 = await pc.add_slide(pid, layout="Title Only", position=0)
     assert s0["index"] == 0
@@ -4963,6 +4963,7 @@ async def test_audit_fixes_word_ppt_bridges_and_dirty_guards(tmp_path, monkeypat
     # #11 & #14: Shared AppleScriptBridge + live_close(save_changes='yes') blocked when in-memory edits are dirty
     assert server.excel.applescript is server.applescript
     assert server.word.applescript is server.applescript
+    assert server.powerpoint.applescript is server.applescript
 
     wb_d = await server.create_workbook(title="DirtyGuard")
     wid_d = wb_d["workbook_id"]

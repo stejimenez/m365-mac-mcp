@@ -17,7 +17,7 @@ from typing import Any
 from urllib.parse import unquote, urlparse
 import uuid
 
-VERSION = "3.5.0"
+VERSION = "3.6.0"
 PLUGIN_DIRNAME = "excel-365-mac-mcp-sjr"
 PLUGIN_DISPLAY_NAME = "Sjr Excel 365 Mac MCP"
 SERVER_KEY = "excel"
@@ -28,8 +28,11 @@ ALL_VALID_PROFILES = (
     "EXCEL,COMPACT",
     "EXCEL",
     "WORD,POWERPOINT",
+    "WORD,POWERPOINT,CHARTS",
     "WORD",
+    "WORD,CHARTS",
     "POWERPOINT",
+    "POWERPOINT,CHARTS",
     "COMPACT",
     "EXCEL,WORD",
     "FULL",
@@ -74,18 +77,18 @@ TOOL_COUNT_MAP: dict[tuple[str, str, str], int] = {
     ("EXCEL", "frontier", "false"): 39,
     ("EXCEL", "standard", "true"): 53,
     ("EXCEL", "standard", "false"): 33,
-    ("COMPACT", "frontier", "true"): 50,
-    ("COMPACT", "frontier", "false"): 34,
-    ("COMPACT", "standard", "true"): 42,
-    ("COMPACT", "standard", "false"): 28,
-    ("EXCEL,WORD", "frontier", "true"): 84,
-    ("EXCEL,WORD", "frontier", "false"): 56,
-    ("EXCEL,WORD", "standard", "true"): 78,
-    ("EXCEL,WORD", "standard", "false"): 50,
-    ("FULL", "frontier", "true"): 92,
-    ("FULL", "frontier", "false"): 64,
-    ("FULL", "standard", "true"): 86,
-    ("FULL", "standard", "false"): 58,
+    ("COMPACT", "frontier", "true"): 54,
+    ("COMPACT", "frontier", "false"): 37,
+    ("COMPACT", "standard", "true"): 46,
+    ("COMPACT", "standard", "false"): 31,
+    ("EXCEL,WORD", "frontier", "true"): 88,
+    ("EXCEL,WORD", "frontier", "false"): 59,
+    ("EXCEL,WORD", "standard", "true"): 82,
+    ("EXCEL,WORD", "standard", "false"): 53,
+    ("FULL", "frontier", "true"): 108,
+    ("FULL", "frontier", "false"): 79,
+    ("FULL", "standard", "true"): 102,
+    ("FULL", "standard", "false"): 73,
 }
 
 

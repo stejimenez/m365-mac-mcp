@@ -16,14 +16,21 @@ from typing import (
 )
 
 from pptx import Presentation
-from pptx.util import Inches, Pt
-from pptx.enum.text import PP_ALIGN
 from pptx.dml.color import RGBColor
+from pptx.enum.text import PP_ALIGN
+from pptx.util import Inches, Pt
 
-from utils.config import open_office_template, resolve_template_path
+from charts.ppt_charts import PowerPointChartManager
+from integrations.applescript_bridge import AppleScriptBridge
+from utils.config import DEFAULT_CONFIG, get_temp_root, open_office_template, resolve_template_path
 from utils.handle_store import HandleLockMixin
 from utils.logger import setup_logger
-from utils.validators import assert_safe_write_path, atomic_save_via_temp, resolve_file_path
+from utils.ooxml_preserve import reconcile_ooxml_package, snapshot_ooxml_package
+from utils.validators import (
+    assert_safe_write_path,
+    atomic_save_via_temp,
+    resolve_file_path,
+)
 
 logger = setup_logger(__name__)
 
@@ -53,9 +60,13 @@ class PowerPointController(HandleLockMixin):
         "picture_with_caption": 8,
     }
 
-    def __init__(self, max_presentations: int = 20):
+    def __init__(self, max_presentations: int = 20, applescript: Optional[AppleScriptBridge] = None):
+        self.applescript = applescript or AppleScriptBridge()
         self.active_presentations: Dict[str, Dict[str, Any]] = {}
         self.max_presentations = max_presentations
+        self.temp_dir = get_temp_root() / "powerpoint"
+        self.temp_dir.mkdir(parents=True, exist_ok=True)
+        self.charts = PowerPointChartManager(self)
         self._init_handle_locks()
 
     def _evict_if_needed(self) -> None:
@@ -144,8 +155,10 @@ class PowerPointController(HandleLockMixin):
             )
             if resolved_template is not None:
                 tpl_src = await asyncio.to_thread(open_office_template, resolved_template)
+                ooxml_snapshot = await asyncio.to_thread(snapshot_ooxml_package, resolved_template)
                 prs = await asyncio.to_thread(Presentation, tpl_src)
             else:
+                ooxml_snapshot = {}
                 prs = Presentation()
                 # Modern 16:9 widescreen default instead of python-pptx legacy 4:3
                 prs.slide_width = Inches(13.333)
@@ -192,6 +205,7 @@ class PowerPointController(HandleLockMixin):
                 "metadata": presentation_data,
                 "pptx_object": prs,
                 "dirty": True,
+                "ooxml_snapshot": ooxml_snapshot,
                 "session_id": self._current_session_id(),
                 "slides": {
                     first_slide_id: {
@@ -500,54 +514,135 @@ class PowerPointController(HandleLockMixin):
         except Exception as e:
             logger.error(f"Failed to add speaker notes: {e}")
             raise
-    
+
+    @staticmethod
+    def _parse_rgb(raw: Any, fallback: str = "1F4E79") -> RGBColor:
+        s = str(raw or fallback).strip().lstrip("#").upper()
+        if len(s) == 3 and re.fullmatch(r"[0-9A-F]{3}", s):
+            s = "".join(ch * 2 for ch in s)
+        if len(s) != 6 or not re.fullmatch(r"[0-9A-F]{6}", s):
+            s = fallback
+        return RGBColor(int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16))
+
     async def save_presentation(
         self,
         presentation_id: Optional[str] = None,
         file_path: str = "",
-        format: str = "pptx"
+        format: str = "pptx",
+        slide_index: Optional[int] = None,
+        shape_index: Optional[int] = None,
+        chart_only: bool = False,
     ) -> Dict[str, Any]:
-        """Save a presentation to file."""
+        """Save a PowerPoint presentation (.pptx) or export slides/charts to PNG, JPG, or PDF."""
         try:
             presentation_id = self._resolve_presentation_id(presentation_id)
             entry = self.active_presentations[presentation_id]
             prs = entry["pptx_object"]
+            snapshot = entry.get("ooxml_snapshot") or {}
             fmt = (format or "pptx").strip().lower().lstrip(".")
-            if fmt != "pptx":
+            if fmt == "jpeg":
+                fmt = "jpg"
+            if fmt not in ("pptx", "png", "jpg", "pdf"):
                 raise ValueError(
-                    f"Unsupported presentation format '{format}': only format='pptx' is supported by save_presentation."
+                    f"Unsupported presentation format '{format}': supported formats are pptx, png, jpg, pdf."
                 )
 
-            if file_path and str(file_path).strip():
-                save_path = resolve_file_path(file_path, must_exist=False, for_write=True)
-            else:
-                existing_fp = entry["metadata"].get("file_path")
-                if not existing_fp or entry["metadata"].get("is_temporary", True):
-                    raise ValueError("Presentation has no saved path yet; provide file_path to save.")
-                save_path = assert_safe_write_path(Path(existing_fp))
+            def _save_pptx_with_preserve(tmp_target: str) -> None:
+                prs.save(tmp_target)
+                if snapshot:
+                    reconcile_ooxml_package(
+                        Path(tmp_target),
+                        snapshot,
+                        deleted_parts=entry.get("deleted_ooxml_parts"),
+                    )
 
-            if not save_path.suffix:
-                save_path = assert_safe_write_path(save_path.with_suffix(".pptx"), raw_input=file_path)
-            elif save_path.suffix.lower() != ".pptx":
-                raise ValueError(
-                    f"Unsupported presentation file extension '{save_path.suffix}': save_presentation writes OOXML '.pptx' files only."
+            if fmt == "pptx":
+                if file_path and str(file_path).strip():
+                    save_path = resolve_file_path(file_path, must_exist=False, for_write=True)
+                else:
+                    existing_fp = entry["metadata"].get("file_path")
+                    if not existing_fp or entry["metadata"].get("is_temporary", True):
+                        raise ValueError("Presentation has no saved path yet; provide file_path to save.")
+                    save_path = assert_safe_write_path(Path(existing_fp))
+
+                if not save_path.suffix:
+                    save_path = assert_safe_write_path(save_path.with_suffix(".pptx"), raw_input=file_path)
+                elif save_path.suffix.lower() != ".pptx":
+                    raise ValueError(
+                        f"Unsupported presentation file extension '{save_path.suffix}': save_presentation with format='pptx' writes '.pptx' files."
+                    )
+                save_path.parent.mkdir(parents=True, exist_ok=True)
+                async with self._get_handle_lock(presentation_id):
+                    if presentation_id not in self.active_presentations:
+                        raise ValueError(f"Presentation '{presentation_id}' was closed before save could complete.")
+                    await asyncio.to_thread(atomic_save_via_temp, _save_pptx_with_preserve, save_path)
+                    entry["metadata"]["file_path"] = str(save_path)
+                    entry["metadata"]["is_temporary"] = False
+                    entry["dirty"] = False
+
+                logger.info(f"Saved presentation to {save_path}")
+                return {
+                    "status": "success",
+                    "presentation_id": presentation_id,
+                    "file_path": str(save_path),
+                    "format": "pptx",
+                }
+
+            # Media / PDF export via focus-safe Microsoft PowerPoint AppleScript
+            if not DEFAULT_CONFIG.get("enable_applescript", True):
+                raise RuntimeError(
+                    f"Exporting presentation to '{fmt}' requires Microsoft PowerPoint AppleScript automation, "
+                    "which is disabled (M365_MCP_ENABLE_APPLESCRIPT=false)."
                 )
-            save_path.parent.mkdir(parents=True, exist_ok=True)
-            async with self._get_handle_lock(presentation_id):
-                if presentation_id not in self.active_presentations:
-                    raise ValueError(f"Presentation '{presentation_id}' was closed before save could complete.")
-                await asyncio.to_thread(atomic_save_via_temp, prs.save, save_path)
-                entry["metadata"]["file_path"] = str(save_path)
-                entry["metadata"]["is_temporary"] = False
-                entry["dirty"] = False
+            if not file_path or not str(file_path).strip():
+                raise ValueError(f"file_path is required when exporting presentation as '{fmt}'.")
+            save_path = resolve_file_path(file_path, must_exist=False, for_write=True)
+            if fmt == "pdf" and not save_path.suffix:
+                save_path = assert_safe_write_path(save_path.with_suffix(".pdf"), raw_input=file_path)
+            elif fmt in ("png", "jpg") and (slide_index is not None or chart_only or shape_index is not None) and not save_path.suffix:
+                save_path = assert_safe_write_path(save_path.with_suffix(f".{fmt}"), raw_input=file_path)
 
-            logger.info(f"Saved presentation to {save_path}")
-            return {
-                "status": "success",
-                "presentation_id": presentation_id,
-                "file_path": str(save_path),
-                "format": "pptx",
-            }
+            eff_slide_idx = slide_index
+            if eff_slide_idx is not None:
+                n_slides = len(prs.slides)
+                norm_s = n_slides + int(eff_slide_idx) if int(eff_slide_idx) < 0 else int(eff_slide_idx)
+                if norm_s < 0 or norm_s >= n_slides:
+                    raise IndexError(f"slide_index {slide_index} out of range (0..{n_slides - 1})")
+                eff_slide_idx = norm_s
+
+            eff_shape_idx = shape_index
+            if chart_only and eff_shape_idx is None:
+                target_s_idx = eff_slide_idx if eff_slide_idx is not None else 0
+                if 0 <= target_s_idx < len(prs.slides):
+                    sp_tree_children = list(prs.slides[target_s_idx].shapes._spTree)[2:]
+                    for s_i, el in enumerate(sp_tree_children):
+                        if el.xpath(".//*[local-name()='chart']"):
+                            eff_shape_idx = s_i
+                            break
+
+            # Stage in save_path.parent (already validated by resolve_file_path) to avoid /tmp sandbox Grant Access prompts
+            stage_dir = save_path.parent
+            stage_dir.mkdir(parents=True, exist_ok=True)
+            staged_pptx = stage_dir / f".m365_ppt_stage_{uuid.uuid4().hex[:8]}.pptx"
+            try:
+                async with self._get_handle_lock(presentation_id):
+                    await asyncio.to_thread(_save_pptx_with_preserve, str(staged_pptx))
+                exp_res = await self.applescript.export_powerpoint_media(
+                    source_pptx=str(staged_pptx),
+                    output_path=str(save_path),
+                    file_format=fmt,
+                    slide_index=eff_slide_idx,
+                    shape_index=eff_shape_idx,
+                    chart_only=chart_only,
+                )
+                exp_res["presentation_id"] = presentation_id
+                return exp_res
+            finally:
+                if staged_pptx.exists():
+                    try:
+                        staged_pptx.unlink()
+                    except OSError:
+                        pass
             
         except Exception as e:
             logger.error(f"Failed to save presentation: {e}")
@@ -569,11 +664,9 @@ class PowerPointController(HandleLockMixin):
             color_val = formatting.get("color") or formatting.get("font_color")
             rgb_color = None
             if isinstance(color_val, str):
-                hex_color = color_val.strip().lstrip("#")
-                if len(hex_color) == 3 and re.fullmatch(r"[0-9A-Fa-f]{3}", hex_color):
-                    hex_color = "".join(ch * 2 for ch in hex_color)
-                if len(hex_color) == 6 and re.fullmatch(r"[0-9A-Fa-f]{6}", hex_color):
-                    rgb_color = RGBColor(*(int(hex_color[i:i+2], 16) for i in (0, 2, 4)))
+                cleaned_c = color_val.strip().lstrip("#")
+                if len(cleaned_c) in (3, 6) and re.fullmatch(r"[0-9A-Fa-f]{3}|[0-9A-Fa-f]{6}", cleaned_c):
+                    rgb_color = self._parse_rgb(cleaned_c)
 
             font_size_pt = None
             if "font_size" in formatting and formatting["font_size"] is not None:
@@ -602,6 +695,41 @@ class PowerPointController(HandleLockMixin):
         except Exception as e:
             logger.warning(f"Failed to apply some text formatting: {e}")
     
+    async def create_chart(self, **kwargs: Any) -> Dict[str, Any]:
+        """Insert a native editable PowerPoint chart (classic OOXML, chartEx, native KPI/heatmap, or fallback)."""
+        return await self.charts.create_chart(**kwargs)
+
+    async def update_chart(self, **kwargs: Any) -> Dict[str, Any]:
+        """Update an existing PowerPoint chart in place (type swap, row/col switch, axes, elements, style, filters, layout)."""
+        return await self.charts.update_chart(**kwargs)
+
+    async def chart_data(self, **kwargs: Any) -> Dict[str, Any]:
+        """Inspect, edit, link, relink, break, or refresh Excel data for a PowerPoint chart."""
+        return await self.charts.chart_data(**kwargs)
+
+    async def list_charts(self, presentation_id: Optional[str] = None) -> Dict[str, Any]:
+        """List all charts across a PowerPoint presentation with slide location, tier, theme, and link status."""
+        return await self.charts.list_charts(presentation_id=presentation_id)
+
+    async def export_chart_image(
+        self,
+        presentation_id: Optional[str] = None,
+        chart_id: str = "",
+        output_path: str = "",
+        file_format: str = "png",
+    ) -> Dict[str, Any]:
+        """Export a single PowerPoint chart to PNG or PDF for visual inspection."""
+        return await self.charts.export_chart_image(
+            presentation_id=presentation_id,
+            chart_id=chart_id,
+            output_path=output_path,
+            file_format=file_format,
+        )
+
+    async def delete_chart(self, presentation_id: Optional[str] = None, chart_id: str = "") -> Dict[str, Any]:
+        """Delete a chart and its associated OOXML parts from a PowerPoint presentation."""
+        return await self.charts.delete_chart(presentation_id=presentation_id, chart_id=chart_id)
+
     async def list_presentations(self) -> List[Dict[str, Any]]:
         """List all active presentations visible to the current MCP session."""
         return [

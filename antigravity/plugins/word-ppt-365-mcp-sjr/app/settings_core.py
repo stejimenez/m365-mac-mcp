@@ -17,19 +17,31 @@ from typing import Any
 from urllib.parse import unquote, urlparse
 import uuid
 
-VERSION = "3.5.0"
+VERSION = "3.6.0"
 PLUGIN_DIRNAME = "word-ppt-365-mcp-sjr"
 PLUGIN_DISPLAY_NAME = "Sjr Word and PPT 365 MCP"
 SERVER_KEY = "word-ppt"
 
 VALID_MODES = ("frontier", "standard")
-ALLOWED_PROFILES = ("WORD,POWERPOINT", "WORD", "POWERPOINT", "COMPACT", "FULL")
+ALLOWED_PROFILES = (
+    "WORD,POWERPOINT",
+    "WORD,POWERPOINT,CHARTS",
+    "WORD",
+    "WORD,CHARTS",
+    "POWERPOINT",
+    "POWERPOINT,CHARTS",
+    "COMPACT",
+    "FULL",
+)
 ALL_VALID_PROFILES = (
     "EXCEL,COMPACT",
     "EXCEL",
     "WORD,POWERPOINT",
+    "WORD,POWERPOINT,CHARTS",
     "WORD",
+    "WORD,CHARTS",
     "POWERPOINT",
+    "POWERPOINT,CHARTS",
     "COMPACT",
     "EXCEL,WORD",
     "FULL",
@@ -65,26 +77,38 @@ MANAGED_ENV_KEYS = frozenset(
 )
 
 TOOL_COUNT_MAP: dict[tuple[str, str, str], int] = {
-    ("WORD,POWERPOINT", "frontier", "true"): 34,
-    ("WORD,POWERPOINT", "frontier", "false"): 26,
-    ("WORD,POWERPOINT", "standard", "true"): 34,
-    ("WORD,POWERPOINT", "standard", "false"): 26,
-    ("WORD", "frontier", "true"): 26,
-    ("WORD", "frontier", "false"): 18,
-    ("WORD", "standard", "true"): 26,
-    ("WORD", "standard", "false"): 18,
+    ("WORD,POWERPOINT", "frontier", "true"): 38,
+    ("WORD,POWERPOINT", "frontier", "false"): 29,
+    ("WORD,POWERPOINT", "standard", "true"): 38,
+    ("WORD,POWERPOINT", "standard", "false"): 29,
+    ("WORD,POWERPOINT,CHARTS", "frontier", "true"): 50,
+    ("WORD,POWERPOINT,CHARTS", "frontier", "false"): 41,
+    ("WORD,POWERPOINT,CHARTS", "standard", "true"): 50,
+    ("WORD,POWERPOINT,CHARTS", "standard", "false"): 41,
+    ("WORD", "frontier", "true"): 30,
+    ("WORD", "frontier", "false"): 21,
+    ("WORD", "standard", "true"): 30,
+    ("WORD", "standard", "false"): 21,
+    ("WORD,CHARTS", "frontier", "true"): 36,
+    ("WORD,CHARTS", "frontier", "false"): 27,
+    ("WORD,CHARTS", "standard", "true"): 36,
+    ("WORD,CHARTS", "standard", "false"): 27,
     ("POWERPOINT", "frontier", "true"): 9,
     ("POWERPOINT", "frontier", "false"): 9,
     ("POWERPOINT", "standard", "true"): 9,
     ("POWERPOINT", "standard", "false"): 9,
-    ("COMPACT", "frontier", "true"): 50,
-    ("COMPACT", "frontier", "false"): 34,
-    ("COMPACT", "standard", "true"): 42,
-    ("COMPACT", "standard", "false"): 28,
-    ("FULL", "frontier", "true"): 92,
-    ("FULL", "frontier", "false"): 64,
-    ("FULL", "standard", "true"): 86,
-    ("FULL", "standard", "false"): 58,
+    ("POWERPOINT,CHARTS", "frontier", "true"): 15,
+    ("POWERPOINT,CHARTS", "frontier", "false"): 15,
+    ("POWERPOINT,CHARTS", "standard", "true"): 15,
+    ("POWERPOINT,CHARTS", "standard", "false"): 15,
+    ("COMPACT", "frontier", "true"): 54,
+    ("COMPACT", "frontier", "false"): 37,
+    ("COMPACT", "standard", "true"): 46,
+    ("COMPACT", "standard", "false"): 31,
+    ("FULL", "frontier", "true"): 108,
+    ("FULL", "frontier", "false"): 79,
+    ("FULL", "standard", "true"): 102,
+    ("FULL", "standard", "false"): 73,
 }
 
 
@@ -122,7 +146,7 @@ def _canonical_profile(raw: str | None, default: str = "WORD,POWERPOINT") -> str
     if "FULL" in tokens:
         return "FULL"
     ordered: list[str] = []
-    for candidate in ("EXCEL", "WORD", "POWERPOINT", "COMPACT"):
+    for candidate in ("EXCEL", "WORD", "POWERPOINT", "CHARTS", "COMPACT"):
         if candidate in tokens and candidate not in ordered:
             ordered.append(candidate)
     joined = ",".join(ordered)
@@ -157,7 +181,7 @@ def estimate_tool_count(profile: str, mode: str, enable_applescript: str) -> int
         str(mode or "frontier").strip().lower(),
         _normalize_bool_str(enable_applescript, "true"),
     )
-    return TOOL_COUNT_MAP.get(key, 34)
+    return TOOL_COUNT_MAP.get(key, 38)
 
 
 def _discover_antigravity_workspaces(projects_dir: Path) -> list[dict[str, str]]:

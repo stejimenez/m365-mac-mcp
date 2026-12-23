@@ -78,6 +78,9 @@ _AVAILABLE_PROFILES = [
     "powerpoint",
     "excel,word",
     "word,powerpoint",
+    "word,charts",
+    "powerpoint,charts",
+    "word,powerpoint,charts",
     "excel,compact",
 ]
 
@@ -93,6 +96,7 @@ def _parse_mcp_profile(raw: str):
     tokens = [t.strip() for t in cleaned.replace(";", ",").split(",") if t.strip()]
     apps: set[str] = set()
     compact_only = False
+    charts_enabled = False
     unknown: List[str] = []
 
     alias_map = {
@@ -102,6 +106,8 @@ def _parse_mcp_profile(raw: str):
         "docx": "word",
         "ppt": "powerpoint",
         "pptx": "powerpoint",
+        "chart": "charts",
+        "graphs": "charts",
     }
 
     for tok in tokens:
@@ -110,19 +116,30 @@ def _parse_mcp_profile(raw: str):
             apps.add(mapped)
         elif mapped == "compact":
             compact_only = True
+        elif mapped == "charts":
+            charts_enabled = True
         elif mapped == "full":
             return "full", None, False
         else:
             unknown.append(tok)
 
-    if unknown or (not apps and not compact_only):
+    if unknown or (not apps and not compact_only and not charts_enabled):
         logger.warning(
             f"Unknown M365_MCP_PROFILE='{raw}' (invalid tokens: {unknown}). "
             f"Falling back to 'full'. Valid values: {', '.join(_AVAILABLE_PROFILES)}."
         )
         return "full", None, False
 
+    # Standalone 'charts' enables both Word and PowerPoint chart suites
+    if charts_enabled and not apps:
+        apps = {"word", "powerpoint"}
+    # Keep COMPACT strictly lean (chart tools excluded from COMPACT)
+    if compact_only:
+        charts_enabled = False
+
     ordered = [a for a in ("excel", "word", "powerpoint") if a in apps]
+    if charts_enabled:
+        ordered.append("charts")
     if compact_only:
         ordered.append("compact")
     return ",".join(ordered), (apps if apps else None), compact_only
@@ -143,6 +160,9 @@ def _resolve_profile_env() -> str:
 
 _ACTIVE_PROFILE_LABEL, _PROFILE_APPS, _PROFILE_COMPACT = _parse_mcp_profile(
     _resolve_profile_env()
+)
+_PROFILE_CHARTS = (not _PROFILE_COMPACT) and (
+    _ACTIVE_PROFILE_LABEL == "full" or "charts" in _ACTIVE_PROFILE_LABEL.split(",")
 )
 _RAW_MCP_MODE = os.environ.get("M365_MCP_MODE", "standard").strip().lower()
 if not _RAW_MCP_MODE or _RAW_MCP_MODE in ("standard", "local", "default"):
@@ -333,7 +353,7 @@ mcp = _M365MCPServer(
 applescript = AppleScriptBridge(default_timeout=config.get("applescript_timeout", 30.0))
 word = WordController(max_documents=config.get("max_documents", 20), applescript=applescript)
 excel = ExcelController(max_workbooks=config.get("max_workbooks", 20), applescript=applescript)
-powerpoint = PowerPointController(max_presentations=config.get("max_presentations", 20))
+powerpoint = PowerPointController(max_presentations=config.get("max_presentations", 20), applescript=applescript)
 
 
 _READ_RANGE_ACCEPTED_ARGS = frozenset({
@@ -572,17 +592,24 @@ _READ_ONLY_TOOLS = set({
     "list_active_documents",
     "list_active_workbooks",
     "list_active_presentations",
+    "word_chart_list",
+    "ppt_chart_list",
 })
 
 _DESTRUCTIVE_TOOLS = frozenset({
     "delete_paragraph",
     "delete_worksheet",
+    "word_chart_delete",
+    "word_chart_export_image",
+    "ppt_chart_delete",
+    "ppt_chart_export_image",
     "clear_data_validations",
     "save_document",
     "save_workbook",
     "save_presentation",
     "word_live_write",
     "word_live_save",
+    "word_live_update_fields",
     "excel_live_write_cell",
     "excel_live_write_range",
     "excel_live_batch_write_cells",
@@ -629,13 +656,14 @@ def _build_tool_annotations(tool_name: str) -> Any:
             return None
 
 
-def _tool(app: str = "core", compact: bool = True):
-    """Register an MCP tool respecting M365_MCP_PROFILE and M365_MCP_ENABLE_APPLESCRIPT."""
+def _tool(app: str = "core", compact: bool = True, charts: bool = False):
+    """Register an MCP tool respecting M365_MCP_PROFILE (including opt-in CHARTS role) and M365_MCP_ENABLE_APPLESCRIPT."""
     def decorator(fn):
         app_allowed = (_PROFILE_APPS is None) or (app == "core") or (app in _PROFILE_APPS)
         compact_allowed = (not _PROFILE_COMPACT) or compact
+        charts_allowed = (not charts) or (_PROFILE_CHARTS and not _PROFILE_COMPACT)
         live_allowed = config.get("enable_applescript", True) or ("_live_" not in fn.__name__)
-        if app_allowed and compact_allowed and live_allowed:
+        if app_allowed and compact_allowed and charts_allowed and live_allowed:
             _REGISTERED_TOOL_NAMES.append(fn.__name__)
             wrapped = _wrap_compact_json(fn)
             annotations = _build_tool_annotations(fn.__name__)
@@ -914,14 +942,20 @@ async def add_paragraph(
     text: str = "",
     style: Optional[str] = None,
     formatting: Optional[Dict[str, Any]] = None,
+    runs: Optional[List[Dict[str, Any]]] = None,
+    parse_markdown: bool = True,
+    callout: Optional[Any] = None,
 ) -> Dict[str, Any]:
-    """Append a paragraph to a Word document with optional style and formatting. document_id auto-resolves if 1 document is active."""
+    """Append a Word paragraph supporting inline **bold**/*italic*, structured runs=[{text,bold,color,...}], or a shaded KPI callout box (callout={title,bg_color,accent_color,border_size,padding,items}). document_id auto-resolves if 1 document is active."""
     try:
         return await word.add_paragraph(
             document_id=document_id,
             text=text,
             style=style,
             formatting=formatting,
+            runs=runs,
+            parse_markdown=parse_markdown,
+            callout=callout,
         )
     except Exception as exc:
         return _error_response("add_paragraph", exc)
@@ -934,8 +968,10 @@ async def insert_paragraph(
     text: str = "",
     style: Optional[str] = None,
     formatting: Optional[Dict[str, Any]] = None,
+    runs: Optional[List[Dict[str, Any]]] = None,
+    parse_markdown: bool = True,
 ) -> Dict[str, Any]:
-    """Insert a paragraph before the specified 0-based paragraph index."""
+    """Insert a paragraph before the specified 0-based index (supports **bold**/*italic* and structured runs)."""
     try:
         return await word.insert_paragraph(
             document_id=document_id,
@@ -943,6 +979,8 @@ async def insert_paragraph(
             text=text,
             style=style,
             formatting=formatting,
+            runs=runs,
+            parse_markdown=parse_markdown,
         )
     except Exception as exc:
         return _error_response("insert_paragraph", exc)
@@ -981,12 +1019,13 @@ async def delete_paragraph(document_id: Optional[str] = None, index: int = 0) ->
 @_tool(app="word", compact=False)
 async def add_list(
     document_id: Optional[str] = None,
-    items: Optional[List[str]] = None,
+    items: Optional[List[Any]] = None,
     list_type: str = "bullet",
     style: Optional[str] = None,
     formatting: Optional[Dict[str, Any]] = None,
+    parse_markdown: bool = True,
 ) -> Dict[str, Any]:
-    """Append a bulleted or numbered list to a Word document with optional formatting."""
+    """Append a bulleted or numbered list (supports **bold**/*italic* inline lead-ins or per-item run dicts)."""
     try:
         return await word.add_list(
             document_id=document_id,
@@ -994,6 +1033,7 @@ async def add_list(
             list_type=list_type,
             style=style,
             formatting=formatting,
+            parse_markdown=parse_markdown,
         )
     except Exception as exc:
         return _error_response("add_list", exc)
@@ -1015,8 +1055,12 @@ async def add_table(
     repeat_header: bool = False,
     table_alignment: Optional[str] = None,
     column_alignments: Optional[List[str]] = None,
+    subtotal_rows: Optional[List[int]] = None,
+    total_rows: Optional[List[int]] = None,
+    accounting_style: Optional[Dict[str, Any]] = None,
+    cant_split_rows: bool = True,
 ) -> Dict[str, Any]:
-    """WORD DOCUMENTS ONLY (not PowerPoint — use add_text_to_slide or batch_add_slides for slides). Add a styled table to a Word document and populate cells in one call. document_id auto-resolves if 1 Word document is active."""
+    """WORD DOCUMENTS ONLY (not PowerPoint). Add and style a Word table in one call with optional accounting subtotal_rows/total_rows (supports -1 for last row) and non-splitting rows. document_id auto-resolves if 1 Word document is active."""
     try:
         if document_id and (
             document_id in powerpoint.active_presentations
@@ -1041,6 +1085,10 @@ async def add_table(
             repeat_header=repeat_header,
             table_alignment=table_alignment,
             column_alignments=column_alignments,
+            subtotal_rows=subtotal_rows,
+            total_rows=total_rows,
+            accounting_style=accounting_style,
+            cant_split_rows=cant_split_rows,
         )
     except Exception as exc:
         return _error_response("add_table", exc)
@@ -1060,8 +1108,12 @@ async def format_table(
     repeat_header: bool = False,
     table_alignment: Optional[str] = None,
     column_alignments: Optional[List[str]] = None,
+    subtotal_rows: Optional[List[int]] = None,
+    total_rows: Optional[List[int]] = None,
+    accounting_style: Optional[Dict[str, Any]] = None,
+    cant_split_rows: bool = True,
 ) -> Dict[str, Any]:
-    """Style an existing Word table (header shading, borders, padding, column widths, fonts)."""
+    """Style an existing Word table (header shading, borders, accounting subtotal_rows/total_rows with double bottom border, cant_split_rows, padding, column widths)."""
     try:
         return await word.format_table(
             document_id=document_id,
@@ -1076,6 +1128,10 @@ async def format_table(
             repeat_header=repeat_header,
             table_alignment=table_alignment,
             column_alignments=column_alignments,
+            subtotal_rows=subtotal_rows,
+            total_rows=total_rows,
+            accounting_style=accounting_style,
+            cant_split_rows=cant_split_rows,
         )
     except Exception as exc:
         return _error_response("format_table", exc)
@@ -1126,15 +1182,304 @@ async def set_document_properties(
 
 
 @_tool(app="word")
+async def add_image_to_document(
+    image_path: str,
+    document_id: Optional[str] = None,
+    width: Optional[float] = None,
+    height: Optional[float] = None,
+    alignment: str = "center",
+    location: str = "body",
+    section_index: int = -1,
+    caption: Optional[str] = None,
+    caption_label: str = "Figure",
+    caption_position: str = "below",
+) -> Dict[str, Any]:
+    """Insert a PNG/JPG/GIF/BMP/TIFF logo or chart figure into a Word body, cover page, or running header/footer with optional sequenced caption and keep_with_next lock."""
+    try:
+        return await word.add_image(
+            document_id=document_id,
+            image_path=image_path,
+            width=width,
+            height=height,
+            alignment=alignment,
+            location=location,
+            section_index=section_index,
+            caption=caption,
+            caption_label=caption_label,
+            caption_position=caption_position,
+        )
+    except Exception as exc:
+        return _error_response("add_image_to_document", exc)
+
+
+@_tool(app="word")
+async def configure_document_layout(
+    document_id: Optional[str] = None,
+    section_index: int = -1,
+    orientation: Optional[str] = None,
+    margins: Optional[Dict[str, float]] = None,
+    page_width: Optional[float] = None,
+    page_height: Optional[float] = None,
+    different_first_page_header_footer: Optional[bool] = None,
+    header: Optional[Any] = None,
+    footer: Optional[Any] = None,
+    first_page_header: Optional[Any] = None,
+    first_page_footer: Optional[Any] = None,
+    add_page_break: bool = False,
+    add_section_break: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Configure Word page setup (margins, Portrait/Landscape sections), explicit page/section breaks, cover-page suppression, and running headers/footers with logos and Page X of Y dynamic fields."""
+    try:
+        return await word.configure_layout(
+            document_id=document_id,
+            section_index=section_index,
+            orientation=orientation,
+            margins=margins,
+            page_width=page_width,
+            page_height=page_height,
+            different_first_page_header_footer=different_first_page_header_footer,
+            header=header,
+            footer=footer,
+            first_page_header=first_page_header,
+            first_page_footer=first_page_footer,
+            add_page_break=add_page_break,
+            add_section_break=add_section_break,
+        )
+    except Exception as exc:
+        return _error_response("configure_document_layout", exc)
+
+
+@_tool(app="word")
+async def add_document_reference(
+    document_id: Optional[str] = None,
+    kind: str = "toc",
+    title: Optional[str] = None,
+    max_level: int = 3,
+    label: str = "Figure",
+    caption_text: Optional[str] = None,
+    keep_with_next: bool = True,
+    formatting: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Insert a hyperlinked Word Table of Contents ('toc'), 'table_of_figures', 'table_of_tables', or sequenced 'caption' and mark updateFields=true."""
+    try:
+        return await word.add_reference(
+            document_id=document_id,
+            kind=kind,
+            title=title,
+            max_level=max_level,
+            label=label,
+            caption_text=caption_text,
+            keep_with_next=keep_with_next,
+            formatting=formatting,
+        )
+    except Exception as exc:
+        return _error_response("add_document_reference", exc)
+
+
+# ======================================================================
+# WORD NATIVE CHART SUITE (Opt-in CHARTS role, Independent from PPT)
+# ======================================================================
+
+
+@_tool(app="word", compact=False, charts=True)
+async def word_chart_create(
+    chart_type: str = "column_clustered",
+    data_mode: str = "embedded",
+    document_id: Optional[str] = None,
+    categories: Optional[List[Any]] = None,
+    series: Optional[List[Dict[str, Any]]] = None,
+    excel_link: Optional[Dict[str, Any]] = None,
+    title: Optional[str] = None,
+    subtitle: Optional[str] = None,
+    source_footnote: Optional[str] = None,
+    number_format: Optional[str] = None,
+    secondary_number_format: Optional[str] = None,
+    theme: Optional[str] = None,
+    font_family: Optional[str] = None,
+    elements: Optional[Dict[str, Any]] = None,
+    axes: Optional[Dict[str, Any]] = None,
+    style: Optional[Dict[str, Any]] = None,
+    filters: Optional[Dict[str, Any]] = None,
+    layout: Optional[Dict[str, Any]] = None,
+    placement: Optional[Dict[str, Any]] = None,
+    width: float = 6.3,
+    height: float = 3.8,
+    caption: Optional[str] = None,
+    caption_label: str = "Figure",
+    options: Optional[Dict[str, Any]] = None,
+    strict_design: bool = False,
+) -> Dict[str, Any]:
+    """Insert a studio-styled native editable Word chart (classic OOXML, chartEx Waterfall/Funnel/Treemap/Sunburst/Histogram/BoxWhisker/Pareto, native KPI cards/Heatmap, or high-DPI Sankey/Violin/Network/Marimekko). Always compute math in Excel first: use data_mode='linked_excel' with excel_link={workbook_path, sheet_name, cell_range} or pass evaluated values in 'embedded' mode. Default theme='executive_petrol'."""
+    try:
+        return sanitize_for_json(
+            await word.create_chart(
+                document_id=document_id,
+                chart_type=chart_type,
+                data_mode=data_mode,
+                categories=categories,
+                series=series,
+                excel_link=excel_link,
+                title=title,
+                subtitle=subtitle,
+                source_footnote=source_footnote,
+                number_format=number_format,
+                secondary_number_format=secondary_number_format,
+                theme=theme,
+                font_family=font_family,
+                elements=elements,
+                axes=axes,
+                style=style,
+                filters=filters,
+                layout=layout,
+                placement=placement,
+                width=width,
+                height=height,
+                caption=caption,
+                caption_label=caption_label,
+                options=options,
+                strict_design=strict_design,
+            )
+        )
+    except Exception as exc:
+        return _error_response("word_chart_create", exc)
+
+
+@_tool(app="word", compact=False, charts=True)
+async def word_chart_update(
+    chart_id: Optional[str] = None,
+    document_id: Optional[str] = None,
+    chart_type: Optional[str] = None,
+    switch_row_column: bool = False,
+    title: Optional[str] = None,
+    subtitle: Optional[str] = None,
+    source_footnote: Optional[str] = None,
+    number_format: Optional[str] = None,
+    secondary_number_format: Optional[str] = None,
+    theme: Optional[str] = None,
+    font_family: Optional[str] = None,
+    elements: Optional[Dict[str, Any]] = None,
+    axes: Optional[Dict[str, Any]] = None,
+    style: Optional[Dict[str, Any]] = None,
+    filters: Optional[Dict[str, Any]] = None,
+    layout: Optional[Dict[str, Any]] = None,
+    width: Optional[float] = None,
+    height: Optional[float] = None,
+    options: Optional[Dict[str, Any]] = None,
+    strict_design: bool = False,
+) -> Dict[str, Any]:
+    """Update an existing Word chart in place without re-entering data: swap chart_type (including classic <-> chartEx), switch_row_column, configure primary/secondary axes, toggle Chart Elements (+), apply Chart Styles/themes, apply non-destructive Chart Filters (hide/show/reorder series or categories), or adjust Word wrap/layout options."""
+    try:
+        return sanitize_for_json(
+            await word.update_chart(
+                document_id=document_id,
+                chart_id=chart_id,
+                chart_type=chart_type,
+                switch_row_column=switch_row_column,
+                title=title,
+                subtitle=subtitle,
+                source_footnote=source_footnote,
+                number_format=number_format,
+                secondary_number_format=secondary_number_format,
+                theme=theme,
+                font_family=font_family,
+                elements=elements,
+                axes=axes,
+                style=style,
+                filters=filters,
+                layout=layout,
+                width=width,
+                height=height,
+                options=options,
+                strict_design=strict_design,
+            )
+        )
+    except Exception as exc:
+        return _error_response("word_chart_update", exc)
+
+
+@_tool(app="word", compact=False, charts=True)
+async def word_chart_data(
+    action: str = "inspect",
+    chart_id: Optional[str] = None,
+    document_id: Optional[str] = None,
+    categories: Optional[List[Any]] = None,
+    series: Optional[List[Dict[str, Any]]] = None,
+    number_format: Optional[str] = None,
+    excel_link: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Manage Word chart data and Excel links. action='inspect' returns exact series/categories/link JSON; 'edit' updates embedded values (no formulas); 'link_excel' or 'relink' binds an Excel workbook range; 'break_link' converts to standalone embedded; 'refresh_links' pulls updated evaluated Excel values for one or all linked charts."""
+    try:
+        return sanitize_for_json(
+            await word.chart_data(
+                document_id=document_id,
+                action=action,
+                chart_id=chart_id,
+                categories=categories,
+                series=series,
+                number_format=number_format,
+                excel_link=excel_link,
+            )
+        )
+    except Exception as exc:
+        return _error_response("word_chart_data", exc)
+
+
+@_tool(app="word", compact=False, charts=True)
+async def word_chart_list(document_id: Optional[str] = None) -> Dict[str, Any]:
+    """List all charts in an active Word document with chart_id, chart_type, render_tier, theme, location, and Excel link status."""
+    try:
+        return sanitize_for_json(await word.list_charts(document_id=document_id))
+    except Exception as exc:
+        return _error_response("word_chart_list", exc)
+
+
+@_tool(app="word", compact=False, charts=True)
+async def word_chart_export_image(
+    output_path: str,
+    chart_id: Optional[str] = None,
+    file_format: str = "png",
+    document_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Export a single Word chart to high-resolution PNG or PDF via focus-safe Microsoft Word rendering for visual audit."""
+    try:
+        return sanitize_for_json(
+            await word.export_chart_image(
+                document_id=document_id,
+                chart_id=chart_id,
+                output_path=output_path,
+                file_format=file_format,
+            )
+        )
+    except Exception as exc:
+        return _error_response("word_chart_export_image", exc)
+
+
+@_tool(app="word", compact=False, charts=True)
+async def word_chart_delete(
+    chart_id: Optional[str] = None,
+    document_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Delete a chart and its associated OOXML parts/embeddings from an active Word document."""
+    try:
+        return sanitize_for_json(await word.delete_chart(document_id=document_id, chart_id=chart_id))
+    except Exception as exc:
+        return _error_response("word_chart_delete", exc)
+
+
+@_tool(app="word")
 async def save_document(
     document_id: Optional[str] = None,
     file_path: Optional[str] = None,
     format: str = "docx",
+    refresh_fields: Optional[bool] = None,
 ) -> Dict[str, Any]:
-    """Save a Word document in-place or to a new path (.docx, .pdf, .rtf, .txt, .doc). document_id auto-resolves if 1 document is active."""
+    """Save a Word document (.docx, .pdf, .rtf, .txt, .doc) losslessly. Pass refresh_fields=True to trigger live Word TOC/caption/page-number recalculation (auto-enabled on PDF export when fields exist)."""
     try:
         return await word.save_document(
-            document_id=document_id, file_path=file_path, format=format
+            document_id=document_id,
+            file_path=file_path,
+            format=format,
+            refresh_fields=refresh_fields,
         )
     except Exception as exc:
         return _error_response("save_document", exc)
@@ -1408,6 +1753,42 @@ async def word_live_close(
         )
     except Exception as exc:
         return _error_response("word_live_close", exc)
+
+
+@_tool(app="word")
+async def word_live_update_fields(
+    document_name: Optional[str] = None,
+    file_path: Optional[str] = None,
+    save_after: bool = True,
+    close_if_opened: bool = True,
+) -> Dict[str, Any]:
+    """Recalculate all Word TOCs, Tables of Figures/Tables, captions, and header/footer fields via live Microsoft Word so page numbers and hyperlinks populate before saving."""
+    try:
+        if file_path and str(file_path).strip():
+            _reject_internal_temp_live_open(file_path, "Microsoft Word", "save_document")
+        if save_after:
+            dirty_doc_id = _find_dirty_in_memory_document(
+                document_name=document_name, file_path=file_path
+            )
+            if dirty_doc_id:
+                return {
+                    "status": "error",
+                    "action": "word_live_update_fields",
+                    "error_type": "UnsavedInMemoryEditsError",
+                    "error": (
+                        f"In-memory Word document '{dirty_doc_id}' has unsaved file-level edits. "
+                        "Refreshing and saving live Word would overwrite disk with Word's stale copy."
+                    ),
+                    "hint": f"Call save_document(document_id='{dirty_doc_id}', refresh_fields=True) instead.",
+                }
+        return await applescript.update_word_fields(
+            document_name=document_name,
+            file_path=file_path,
+            save_after=save_after,
+            close_if_opened=close_if_opened,
+        )
+    except Exception as exc:
+        return _error_response("word_live_update_fields", exc)
 
 
 # ======================================================================
@@ -2016,8 +2397,9 @@ async def create_chart(
     data_range: str = "",
     chart_title: str = "",
     position: str = "E5",
+    theme: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Create a bar, line, or pie chart from a worksheet data range. workbook_id auto-resolves if 1 workbook is active."""
+    """Create an executive-styled chart (column, bar_clustered, column_stacked, line, line_markers, line_smooth, area, area_stacked, scatter, scatter_lines, pie, doughnut) from a worksheet range. Default theme='executive_petrol'. workbook_id auto-resolves if 1 workbook is active."""
     try:
         return await excel.create_chart(
             workbook_id=excel._resolve_workbook_id(workbook_id),
@@ -2026,6 +2408,7 @@ async def create_chart(
             data_range=data_range,
             chart_title=chart_title,
             position=position,
+            theme=theme,
         )
     except Exception as exc:
         return _error_response("create_chart", exc)
@@ -2643,17 +3026,209 @@ async def add_speaker_notes(slide_id: Optional[str] = None, notes: str = "") -> 
         return _error_response("add_speaker_notes", exc)
 
 
+# ======================================================================
+# POWERPOINT NATIVE CHART SUITE (Opt-in CHARTS role, Independent from Word)
+# ======================================================================
+
+
+@_tool(app="powerpoint", compact=False, charts=True)
+async def ppt_chart_create(
+    chart_type: str = "column_clustered",
+    data_mode: str = "embedded",
+    slide_id: Optional[str] = None,
+    categories: Optional[List[Any]] = None,
+    series: Optional[List[Dict[str, Any]]] = None,
+    excel_link: Optional[Dict[str, Any]] = None,
+    title: Optional[str] = None,
+    subtitle: Optional[str] = None,
+    source_footnote: Optional[str] = None,
+    number_format: Optional[str] = None,
+    secondary_number_format: Optional[str] = None,
+    theme: Optional[str] = None,
+    font_family: Optional[str] = None,
+    elements: Optional[Dict[str, Any]] = None,
+    axes: Optional[Dict[str, Any]] = None,
+    style: Optional[Dict[str, Any]] = None,
+    filters: Optional[Dict[str, Any]] = None,
+    layout: Optional[Dict[str, Any]] = None,
+    position: Optional[Dict[str, float]] = None,
+    size: Optional[Dict[str, float]] = None,
+    options: Optional[Dict[str, Any]] = None,
+    strict_design: bool = False,
+) -> Dict[str, Any]:
+    """Insert a studio-styled native editable PowerPoint chart (classic OOXML, chartEx Waterfall/Funnel/Treemap/Sunburst/Histogram/BoxWhisker/Pareto, native KPI cards/Heatmap, or high-DPI Sankey/Violin/Network/Marimekko). Always compute math in Excel first: use data_mode='linked_excel' with excel_link={workbook_path, sheet_name, cell_range} or pass evaluated values in 'embedded' mode. Default theme='executive_petrol'. slide_id auto-resolves to latest slide when 1 deck is active."""
+    try:
+        return sanitize_for_json(
+            await powerpoint.create_chart(
+                slide_id=slide_id,
+                chart_type=chart_type,
+                data_mode=data_mode,
+                categories=categories,
+                series=series,
+                excel_link=excel_link,
+                title=title,
+                subtitle=subtitle,
+                source_footnote=source_footnote,
+                number_format=number_format,
+                secondary_number_format=secondary_number_format,
+                theme=theme,
+                font_family=font_family,
+                elements=elements,
+                axes=axes,
+                style=style,
+                filters=filters,
+                layout=layout,
+                position=position,
+                size=size,
+                options=options,
+                strict_design=strict_design,
+            )
+        )
+    except Exception as exc:
+        return _error_response("ppt_chart_create", exc)
+
+
+@_tool(app="powerpoint", compact=False, charts=True)
+async def ppt_chart_update(
+    chart_id: Optional[str] = None,
+    presentation_id: Optional[str] = None,
+    chart_type: Optional[str] = None,
+    switch_row_column: bool = False,
+    title: Optional[str] = None,
+    subtitle: Optional[str] = None,
+    source_footnote: Optional[str] = None,
+    number_format: Optional[str] = None,
+    secondary_number_format: Optional[str] = None,
+    theme: Optional[str] = None,
+    font_family: Optional[str] = None,
+    elements: Optional[Dict[str, Any]] = None,
+    axes: Optional[Dict[str, Any]] = None,
+    style: Optional[Dict[str, Any]] = None,
+    filters: Optional[Dict[str, Any]] = None,
+    layout: Optional[Dict[str, Any]] = None,
+    position: Optional[Dict[str, float]] = None,
+    size: Optional[Dict[str, float]] = None,
+    options: Optional[Dict[str, Any]] = None,
+    strict_design: bool = False,
+) -> Dict[str, Any]:
+    """Update an existing PowerPoint chart in place without re-entering data: swap chart_type (including classic <-> chartEx), switch_row_column, configure primary/secondary axes, toggle Chart Elements (+), apply Chart Styles/themes, apply non-destructive Chart Filters, or adjust slide alignment/snap-to-grid/z-order."""
+    try:
+        return sanitize_for_json(
+            await powerpoint.update_chart(
+                presentation_id=presentation_id,
+                chart_id=chart_id,
+                chart_type=chart_type,
+                switch_row_column=switch_row_column,
+                title=title,
+                subtitle=subtitle,
+                source_footnote=source_footnote,
+                number_format=number_format,
+                secondary_number_format=secondary_number_format,
+                theme=theme,
+                font_family=font_family,
+                elements=elements,
+                axes=axes,
+                style=style,
+                filters=filters,
+                layout=layout,
+                position=position,
+                size=size,
+                options=options,
+                strict_design=strict_design,
+            )
+        )
+    except Exception as exc:
+        return _error_response("ppt_chart_update", exc)
+
+
+@_tool(app="powerpoint", compact=False, charts=True)
+async def ppt_chart_data(
+    action: str = "inspect",
+    chart_id: Optional[str] = None,
+    presentation_id: Optional[str] = None,
+    categories: Optional[List[Any]] = None,
+    series: Optional[List[Dict[str, Any]]] = None,
+    number_format: Optional[str] = None,
+    excel_link: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Manage PowerPoint chart data and Excel links. action='inspect' returns exact series/categories/link JSON; 'edit' updates embedded values (no formulas); 'link_excel' or 'relink' binds an Excel workbook range; 'break_link' converts to standalone embedded; 'refresh_links' pulls updated evaluated Excel values for one or all linked charts."""
+    try:
+        return sanitize_for_json(
+            await powerpoint.chart_data(
+                presentation_id=presentation_id,
+                action=action,
+                chart_id=chart_id,
+                categories=categories,
+                series=series,
+                number_format=number_format,
+                excel_link=excel_link,
+            )
+        )
+    except Exception as exc:
+        return _error_response("ppt_chart_data", exc)
+
+
+@_tool(app="powerpoint", compact=False, charts=True)
+async def ppt_chart_list(presentation_id: Optional[str] = None) -> Dict[str, Any]:
+    """List all charts across a PowerPoint presentation with chart_id, slide_id, chart_type, render_tier, theme, and Excel link status."""
+    try:
+        return sanitize_for_json(await powerpoint.list_charts(presentation_id=presentation_id))
+    except Exception as exc:
+        return _error_response("ppt_chart_list", exc)
+
+
+@_tool(app="powerpoint", compact=False, charts=True)
+async def ppt_chart_export_image(
+    output_path: str,
+    chart_id: Optional[str] = None,
+    file_format: str = "png",
+    presentation_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Export a single PowerPoint chart to high-resolution PNG or PDF via focus-safe Microsoft PowerPoint rendering for visual audit."""
+    try:
+        return sanitize_for_json(
+            await powerpoint.export_chart_image(
+                presentation_id=presentation_id,
+                chart_id=chart_id,
+                output_path=output_path,
+                file_format=file_format,
+            )
+        )
+    except Exception as exc:
+        return _error_response("ppt_chart_export_image", exc)
+
+
+@_tool(app="powerpoint", compact=False, charts=True)
+async def ppt_chart_delete(
+    chart_id: Optional[str] = None,
+    presentation_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Delete a chart and its associated OOXML parts/embeddings from an active PowerPoint presentation."""
+    try:
+        return sanitize_for_json(await powerpoint.delete_chart(presentation_id=presentation_id, chart_id=chart_id))
+    except Exception as exc:
+        return _error_response("ppt_chart_delete", exc)
+
+
 @_tool(app="powerpoint")
 async def save_presentation(
     presentation_id: Optional[str] = None,
     file_path: str = "",
     format: str = "pptx",
+    slide_index: Optional[int] = None,
+    shape_index: Optional[int] = None,
+    chart_only: bool = False,
 ) -> Dict[str, Any]:
-    """Save a PowerPoint presentation (.pptx) to file. presentation_id auto-resolves if 1 presentation is active."""
+    """Save a PowerPoint presentation (.pptx) losslessly or export slides/charts to high-res PNG, JPG, or PDF (format='pptx|png|jpg|pdf'; pass slide_index and/or chart_only=True for clean Word embedding)."""
     try:
         return sanitize_for_json(
             await powerpoint.save_presentation(
-                presentation_id=presentation_id, file_path=file_path, format=format
+                presentation_id=presentation_id,
+                file_path=file_path,
+                format=format,
+                slide_index=slide_index,
+                shape_index=shape_index,
+                chart_only=chart_only,
             )
         )
     except Exception as exc:

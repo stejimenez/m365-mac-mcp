@@ -16,12 +16,14 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from docx import Document
+from docx.enum.section import WD_ORIENT, WD_SECTION
 from docx.enum.table import WD_ALIGN_VERTICAL, WD_TABLE_ALIGNMENT
-from docx.enum.text import WD_ALIGN_PARAGRAPH
+from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_TAB_ALIGNMENT
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.shared import Inches, Pt, RGBColor
 
+from charts.word_charts import WordChartManager
 from integrations.applescript_bridge import AppleScriptBridge
 from utils.config import (
     DEFAULT_CONFIG,
@@ -32,6 +34,7 @@ from utils.config import (
 )
 from utils.handle_store import HandleLockMixin
 from utils.logger import setup_logger
+from utils.ooxml_preserve import reconcile_ooxml_package, snapshot_ooxml_package
 from utils.validators import (
     assert_safe_write_path,
     atomic_save_via_temp,
@@ -54,6 +57,7 @@ class WordController(HandleLockMixin):
         self.temp_dir = get_temp_root() / "word"
         self.temp_dir.mkdir(parents=True, exist_ok=True)
         self._owned_temp_files: set[Path] = set()
+        self.charts = WordChartManager(self)
         self._init_handle_locks()
         atexit.register(self._cleanup_temp_files)
 
@@ -129,9 +133,11 @@ class WordController(HandleLockMixin):
             allowed_extensions=(".docx", ".dotx"),
         )
         if tpl is not None:
-            tpl_source = open_office_template(tpl)
+            tpl_source = await asyncio.to_thread(open_office_template, tpl)
+            ooxml_snapshot = await asyncio.to_thread(snapshot_ooxml_package, tpl)
             doc = await asyncio.to_thread(Document, tpl_source)
         else:
+            ooxml_snapshot = {}
             doc = Document()
 
         if title:
@@ -179,6 +185,7 @@ class WordController(HandleLockMixin):
             "working_path": temp_file,
             "temp_file": temp_file,
             "dirty": False,
+            "ooxml_snapshot": ooxml_snapshot,
             "session_id": self._current_session_id(),
         }
         logger.info(f"Created Word document '{title}' ({document_id})")
@@ -258,8 +265,10 @@ class WordController(HandleLockMixin):
             working_path = converted
             temp_file = converted
             self._owned_temp_files.add(converted)
+            ooxml_snapshot = await asyncio.to_thread(snapshot_ooxml_package, converted)
         elif resolved.suffix.lower() == ".dotx":
-            tpl_source = open_office_template(resolved)
+            tpl_source = await asyncio.to_thread(open_office_template, resolved)
+            ooxml_snapshot = await asyncio.to_thread(snapshot_ooxml_package, resolved)
             doc = await asyncio.to_thread(Document, tpl_source)
             staged_tpl = self.temp_dir / f"{document_id}_template.docx"
             try:
@@ -276,6 +285,7 @@ class WordController(HandleLockMixin):
             self._owned_temp_files.add(staged_tpl)
         else:
             assert_safe_zip_size(resolved)
+            ooxml_snapshot = await asyncio.to_thread(snapshot_ooxml_package, resolved)
             doc = await asyncio.to_thread(Document, str(resolved))
             working_path = resolved
 
@@ -297,6 +307,7 @@ class WordController(HandleLockMixin):
             "working_path": working_path,
             "temp_file": temp_file,
             "dirty": False,
+            "ooxml_snapshot": ooxml_snapshot,
             "session_id": self._current_session_id(),
         }
         logger.info(f"Opened Word document '{resolved}' ({document_id})")
@@ -472,8 +483,10 @@ class WordController(HandleLockMixin):
                 except Exception as exc:
                     logger.warning(f"Could not apply heading style '{style}': {exc}")
 
-            if formatting:
-                self._apply_paragraph_formatting(heading, formatting)
+            eff_fmt = dict(formatting) if formatting else {}
+            if "keep_with_next" not in eff_fmt:
+                eff_fmt["keep_with_next"] = True
+            self._apply_paragraph_formatting(heading, eff_fmt)
 
             entry["metadata"]["paragraph_count"] = len(doc.paragraphs)
             await self._save_working_copy(entry)
@@ -496,22 +509,50 @@ class WordController(HandleLockMixin):
         text: str = "",
         style: Optional[str] = None,
         formatting: Optional[Dict[str, Any]] = None,
+        runs: Optional[List[Dict[str, Any]]] = None,
+        parse_markdown: bool = True,
+        callout: Optional[Any] = None,
     ) -> Dict[str, Any]:
-        """Append a formatted paragraph to a document."""
+        """Append a formatted paragraph (inline runs, **bold**/*italic*, or shaded KPI callout box)."""
         document_id = self._resolve_document_id(document_id)
         entry = self._get_entry(document_id)
         async with self._get_handle_lock(document_id):
             doc = entry["docx_object"]
 
-            paragraph = doc.add_paragraph(text)
+            if callout:
+                spec = callout if isinstance(callout, dict) else {}
+                tbl_idx = self._build_callout_box(
+                    doc,
+                    text=text,
+                    runs=runs,
+                    parse_markdown=parse_markdown,
+                    formatting=formatting,
+                    spec=spec,
+                )
+                entry["metadata"]["table_count"] = len(doc.tables)
+                await self._save_working_copy(entry)
+                return {
+                    "status": "success",
+                    "document_id": document_id,
+                    "type": "callout",
+                    "table_index": tbl_idx,
+                    "title": spec.get("title"),
+                }
+
+            paragraph = doc.add_paragraph()
             if style:
                 try:
                     paragraph.style = style
                 except Exception as exc:
                     logger.warning(f"Could not apply paragraph style '{style}': {exc}")
 
+            has_mixed = self._write_inline_runs(
+                paragraph, text=text, runs=runs, parse_markdown=parse_markdown
+            )
             if formatting:
-                self._apply_paragraph_formatting(paragraph, formatting)
+                self._apply_paragraph_formatting(
+                    paragraph, formatting, preserve_run_overrides=has_mixed
+                )
 
             entry["metadata"]["paragraph_count"] = len(doc.paragraphs)
             await self._save_working_copy(entry)
@@ -523,7 +564,7 @@ class WordController(HandleLockMixin):
             "document_id": document_id,
             "paragraph_index": para_idx,
             "type": "paragraph",
-            "text": text,
+            "text": paragraph.text,
             "style": style_name,
         }
 
@@ -534,6 +575,8 @@ class WordController(HandleLockMixin):
         text: str = "",
         style: Optional[str] = None,
         formatting: Optional[Dict[str, Any]] = None,
+        runs: Optional[List[Dict[str, Any]]] = None,
+        parse_markdown: bool = True,
     ) -> Dict[str, Any]:
         """Insert a paragraph before the given 0-based paragraph index (or at end)."""
         document_id = self._resolve_document_id(document_id)
@@ -542,10 +585,10 @@ class WordController(HandleLockMixin):
             doc = entry["docx_object"]
 
             if index < 0 or index >= len(doc.paragraphs):
-                paragraph = doc.add_paragraph(text)
+                paragraph = doc.add_paragraph()
                 inserted_index = len(doc.paragraphs) - 1
             else:
-                paragraph = doc.paragraphs[index].insert_paragraph_before(text)
+                paragraph = doc.paragraphs[index].insert_paragraph_before()
                 inserted_index = index
 
             if style:
@@ -554,8 +597,13 @@ class WordController(HandleLockMixin):
                 except Exception as exc:
                     logger.warning(f"Could not apply style '{style}': {exc}")
 
+            has_mixed = self._write_inline_runs(
+                paragraph, text=text, runs=runs, parse_markdown=parse_markdown
+            )
             if formatting:
-                self._apply_paragraph_formatting(paragraph, formatting)
+                self._apply_paragraph_formatting(
+                    paragraph, formatting, preserve_run_overrides=has_mixed
+                )
 
             entry["metadata"]["paragraph_count"] = len(doc.paragraphs)
             await self._save_working_copy(entry)
@@ -565,7 +613,7 @@ class WordController(HandleLockMixin):
             "status": "success",
             "document_id": document_id,
             "paragraph_index": inserted_index,
-            "text": text,
+            "text": paragraph.text,
             "style": style_name,
         }
 
@@ -714,12 +762,13 @@ class WordController(HandleLockMixin):
     async def add_list(
         self,
         document_id: Optional[str] = None,
-        items: Optional[List[str]] = None,
+        items: Optional[List[Any]] = None,
         list_type: str = "bullet",
         style: Optional[str] = None,
         formatting: Optional[Dict[str, Any]] = None,
+        parse_markdown: bool = True,
     ) -> Dict[str, Any]:
-        """Add a bulleted or numbered list to a document."""
+        """Add a bulleted or numbered list (supports **bold**/*italic* or per-item run dicts)."""
         items = items or []
         document_id = self._resolve_document_id(document_id)
         entry = self._get_entry(document_id)
@@ -728,13 +777,38 @@ class WordController(HandleLockMixin):
 
             target_style = style or ("List Number" if list_type == "number" else "List Bullet")
             for item in items:
+                fallback_prefix = ""
                 try:
-                    para = doc.add_paragraph(str(item), style=target_style)
+                    para = doc.add_paragraph(style=target_style)
                 except Exception:
-                    prefix = "• " if list_type != "number" else ""
-                    para = doc.add_paragraph(f"{prefix}{item}")
+                    fallback_prefix = "• " if list_type != "number" else ""
+                    para = doc.add_paragraph()
+
+                if isinstance(item, list):
+                    item_runs = (
+                        [{"text": fallback_prefix}] + item if fallback_prefix else item
+                    )
+                    has_mixed = self._write_inline_runs(
+                        para, runs=item_runs, parse_markdown=False
+                    )
+                elif isinstance(item, dict) and "runs" in item:
+                    raw_runs = item["runs"]
+                    item_runs = (
+                        [{"text": fallback_prefix}] + raw_runs if fallback_prefix else raw_runs
+                    )
+                    has_mixed = self._write_inline_runs(
+                        para, runs=item_runs, parse_markdown=False
+                    )
+                else:
+                    raw_txt = f"{fallback_prefix}{item}"
+                    has_mixed = self._write_inline_runs(
+                        para, text=raw_txt, parse_markdown=parse_markdown
+                    )
+
                 if formatting:
-                    self._apply_paragraph_formatting(para, formatting)
+                    self._apply_paragraph_formatting(
+                        para, formatting, preserve_run_overrides=has_mixed
+                    )
 
             entry["metadata"]["paragraph_count"] = len(doc.paragraphs)
             await self._save_working_copy(entry)
@@ -763,6 +837,10 @@ class WordController(HandleLockMixin):
         repeat_header: bool = False,
         table_alignment: Optional[str] = None,
         column_alignments: Optional[List[str]] = None,
+        subtotal_rows: Optional[List[int]] = None,
+        total_rows: Optional[List[int]] = None,
+        accounting_style: Optional[Dict[str, Any]] = None,
+        cant_split_rows: bool = True,
     ) -> Dict[str, Any]:
         """Add a table to a document and optionally populate and style it."""
         if data:
@@ -802,6 +880,10 @@ class WordController(HandleLockMixin):
                     repeat_header,
                     table_alignment,
                     column_alignments,
+                    subtotal_rows,
+                    total_rows,
+                    accounting_style,
+                    cant_split_rows,
                 )
             ):
                 self._apply_table_styling(
@@ -815,6 +897,10 @@ class WordController(HandleLockMixin):
                     repeat_header=repeat_header,
                     table_alignment=table_alignment,
                     column_alignments=column_alignments,
+                    subtotal_rows=subtotal_rows,
+                    total_rows=total_rows,
+                    accounting_style=accounting_style,
+                    cant_split_rows=cant_split_rows,
                 )
 
             entry["metadata"]["table_count"] = len(doc.tables)
@@ -845,8 +931,12 @@ class WordController(HandleLockMixin):
         repeat_header: bool = False,
         table_alignment: Optional[str] = None,
         column_alignments: Optional[List[str]] = None,
+        subtotal_rows: Optional[List[int]] = None,
+        total_rows: Optional[List[int]] = None,
+        accounting_style: Optional[Dict[str, Any]] = None,
+        cant_split_rows: bool = True,
     ) -> Dict[str, Any]:
-        """Apply explicit styling, shading, borders, padding, and column widths to an existing table."""
+        """Apply explicit styling, shading, borders, accounting rows, padding, and widths to an existing table."""
         document_id = self._resolve_document_id(document_id)
         entry = self._get_entry(document_id)
         async with self._get_handle_lock(document_id):
@@ -873,6 +963,10 @@ class WordController(HandleLockMixin):
                 repeat_header=repeat_header,
                 table_alignment=table_alignment,
                 column_alignments=column_alignments,
+                subtotal_rows=subtotal_rows,
+                total_rows=total_rows,
+                accounting_style=accounting_style,
+                cant_split_rows=cant_split_rows,
             )
 
             await self._save_working_copy(entry)
@@ -961,6 +1055,282 @@ class WordController(HandleLockMixin):
         }
 
     # ------------------------------------------------------------------
+    # Images, Layout (Headers/Footers/Sections/Breaks), References (TOC/Captions)
+    # ------------------------------------------------------------------
+
+    async def add_image(
+        self,
+        document_id: Optional[str] = None,
+        image_path: str = "",
+        width: Optional[float] = None,
+        height: Optional[float] = None,
+        alignment: str = "center",
+        location: str = "body",
+        section_index: int = -1,
+        caption: Optional[str] = None,
+        caption_label: str = "Figure",
+        caption_position: str = "below",
+    ) -> Dict[str, Any]:
+        """Insert a PNG/JPG/GIF/BMP/TIFF image into the Word body, cover page, or running header/footer."""
+        if not image_path or not str(image_path).strip():
+            raise ValueError("image_path is required")
+        resolved_img = resolve_file_path(
+            image_path,
+            must_exist=True,
+            extensions=[".png", ".jpg", ".jpeg", ".gif", ".bmp", ".tif", ".tiff"],
+        )
+        loc = str(location or "body").strip().lower()
+        valid_locs = {"body", "header", "footer", "first_page_header", "first_page_footer"}
+        if loc not in valid_locs:
+            raise ValueError(f"Invalid location '{location}'. Use one of {sorted(valid_locs)}.")
+
+        if width is not None and float(width) <= 0:
+            raise ValueError("width must be a positive number of inches")
+        if height is not None and float(height) <= 0:
+            raise ValueError("height must be a positive number of inches")
+
+        document_id = self._resolve_document_id(document_id)
+        entry = self._get_entry(document_id)
+        async with self._get_handle_lock(document_id):
+            doc = entry["docx_object"]
+            w_arg = Inches(float(width)) if width is not None else None
+            h_arg = Inches(float(height)) if height is not None else None
+
+            if loc == "body":
+                if caption and str(caption_position).strip().lower() == "above":
+                    self._append_caption_paragraph(
+                        doc, label=caption_label, text=caption, keep_with_next=True
+                    )
+                para = doc.add_paragraph()
+                self._apply_paragraph_formatting(
+                    para,
+                    {
+                        "alignment": alignment,
+                        "keep_with_next": bool(caption and str(caption_position).strip().lower() != "above"),
+                    },
+                )
+                run = para.add_run()
+                await asyncio.to_thread(run.add_picture, str(resolved_img), width=w_arg, height=h_arg)
+                if caption:
+                    if str(caption_position).strip().lower() != "above":
+                        self._append_caption_paragraph(
+                            doc, label=caption_label, text=caption, keep_with_next=False
+                        )
+                    self._enable_update_fields_on_open(doc)
+                entry["metadata"]["paragraph_count"] = len(doc.paragraphs)
+            else:
+                sec = self._resolve_section(doc, section_index)
+                if loc in ("first_page_header", "first_page_footer"):
+                    sec.different_first_page_header_footer = True
+                container = getattr(sec, loc)
+                container.is_linked_to_previous = False
+                para = container.paragraphs[0] if (len(container.paragraphs) == 1 and not container.paragraphs[0].text) else container.add_paragraph()
+                self._apply_paragraph_formatting(para, {"alignment": alignment})
+                run = para.add_run()
+                await asyncio.to_thread(run.add_picture, str(resolved_img), width=w_arg, height=h_arg)
+
+            await self._save_working_copy(entry)
+
+        return {
+            "status": "success",
+            "document_id": document_id,
+            "image_path": str(resolved_img),
+            "location": loc,
+            "width_inches": width,
+            "height_inches": height,
+            "has_caption": bool(caption and loc == "body"),
+        }
+
+    async def configure_layout(
+        self,
+        document_id: Optional[str] = None,
+        section_index: int = -1,
+        orientation: Optional[str] = None,
+        margins: Optional[Dict[str, float]] = None,
+        page_width: Optional[float] = None,
+        page_height: Optional[float] = None,
+        different_first_page_header_footer: Optional[bool] = None,
+        header: Optional[Any] = None,
+        footer: Optional[Any] = None,
+        first_page_header: Optional[Any] = None,
+        first_page_footer: Optional[Any] = None,
+        add_page_break: bool = False,
+        add_section_break: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Configure page setup, Portrait/Landscape sections, explicit breaks, running headers/footers, and Page X of Y."""
+        document_id = self._resolve_document_id(document_id)
+        entry = self._get_entry(document_id)
+        async with self._get_handle_lock(document_id):
+            doc = entry["docx_object"]
+
+            if add_page_break:
+                doc.add_page_break()
+
+            if add_section_break:
+                sb_map = {
+                    "new_page": WD_SECTION.NEW_PAGE,
+                    "continuous": WD_SECTION.CONTINUOUS,
+                    "even_page": WD_SECTION.EVEN_PAGE,
+                    "odd_page": WD_SECTION.ODD_PAGE,
+                }
+                sb_key = str(add_section_break).strip().lower()
+                if sb_key not in sb_map:
+                    raise ValueError(f"Invalid add_section_break '{add_section_break}'. Use one of {sorted(sb_map)}.")
+                sec = doc.add_section(sb_map[sb_key])
+                sec_idx_out = len(doc.sections) - 1
+            else:
+                sec = self._resolve_section(doc, section_index)
+                n_secs = len(doc.sections)
+                sec_idx_out = n_secs + section_index if section_index < 0 else section_index
+
+            if orientation is not None:
+                o_key = str(orientation).strip().lower()
+                if o_key not in ("portrait", "landscape"):
+                    raise ValueError("orientation must be 'portrait' or 'landscape'")
+                target_orient = WD_ORIENT.LANDSCAPE if o_key == "landscape" else WD_ORIENT.PORTRAIT
+                cur_w = sec.page_width
+                cur_h = sec.page_height
+                sec.orientation = target_orient
+                if target_orient == WD_ORIENT.LANDSCAPE and cur_w and cur_h and cur_w < cur_h:
+                    sec.page_width, sec.page_height = cur_h, cur_w
+                elif target_orient == WD_ORIENT.PORTRAIT and cur_w and cur_h and cur_w > cur_h:
+                    sec.page_width, sec.page_height = cur_h, cur_w
+
+            if page_width is not None:
+                sec.page_width = Inches(float(page_width))
+            if page_height is not None:
+                sec.page_height = Inches(float(page_height))
+
+            if margins and isinstance(margins, dict):
+                if margins.get("top") is not None:
+                    sec.top_margin = Inches(float(margins["top"]))
+                if margins.get("bottom") is not None:
+                    sec.bottom_margin = Inches(float(margins["bottom"]))
+                if margins.get("left") is not None:
+                    sec.left_margin = Inches(float(margins["left"]))
+                if margins.get("right") is not None:
+                    sec.right_margin = Inches(float(margins["right"]))
+
+            if different_first_page_header_footer is not None:
+                sec.different_first_page_header_footer = bool(different_first_page_header_footer)
+            elif first_page_header is not None or first_page_footer is not None:
+                sec.different_first_page_header_footer = True
+
+            fields_added = False
+            for slot_name, slot_spec in (
+                ("header", header),
+                ("footer", footer),
+                ("first_page_header", first_page_header),
+                ("first_page_footer", first_page_footer),
+            ):
+                if slot_spec is not None:
+                    slot_obj = getattr(sec, slot_name)
+                    used_fields = await self._populate_header_footer(
+                        slot_obj, slot_spec, is_header=("header" in slot_name), section=sec
+                    )
+                    fields_added = fields_added or used_fields
+
+            if fields_added:
+                self._enable_update_fields_on_open(doc)
+
+            entry["metadata"]["paragraph_count"] = len(doc.paragraphs)
+            await self._save_working_copy(entry)
+            sec_count = len(doc.sections)
+            orient_out = "landscape" if sec.orientation == WD_ORIENT.LANDSCAPE else "portrait"
+
+        return {
+            "status": "success",
+            "document_id": document_id,
+            "section_index": sec_idx_out,
+            "section_count": sec_count,
+            "orientation": orient_out,
+            "different_first_page_header_footer": bool(sec.different_first_page_header_footer),
+            "page_break_added": bool(add_page_break),
+            "section_break_added": add_section_break,
+        }
+
+    async def add_reference(
+        self,
+        document_id: Optional[str] = None,
+        kind: str = "toc",
+        title: Optional[str] = None,
+        max_level: int = 3,
+        label: str = "Figure",
+        caption_text: Optional[str] = None,
+        keep_with_next: bool = True,
+        formatting: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Insert a hyperlinked Word TOC, Table of Figures/Tables, or sequenced caption and enable updateFields."""
+        k = str(kind or "toc").strip().lower()
+        valid_kinds = {"toc", "table_of_figures", "table_of_tables", "caption"}
+        if k not in valid_kinds:
+            raise ValueError(f"Invalid reference kind '{kind}'. Use one of {sorted(valid_kinds)}.")
+
+        document_id = self._resolve_document_id(document_id)
+        entry = self._get_entry(document_id)
+        async with self._get_handle_lock(document_id):
+            doc = entry["docx_object"]
+            eff_label = "Table" if k == "table_of_tables" else (label or "Figure")
+
+            if k == "caption":
+                if not caption_text:
+                    raise ValueError("caption_text is required when kind='caption'")
+                para = self._append_caption_paragraph(
+                    doc,
+                    label=eff_label,
+                    text=caption_text,
+                    keep_with_next=keep_with_next,
+                    formatting=formatting,
+                )
+            else:
+                heading_title = title
+                if heading_title is None:
+                    heading_title = {
+                        "toc": "Table of Contents",
+                        "table_of_figures": "Table of Figures",
+                        "table_of_tables": "Table of Tables",
+                    }[k]
+                if heading_title:
+                    hp = doc.add_paragraph(heading_title)
+                    self._apply_paragraph_formatting(
+                        hp,
+                        {
+                            "bold": True,
+                            "font_size": 14,
+                            "color": "#1F4E79",
+                            "space_before": 6,
+                            "space_after": 6,
+                            "keep_with_next": True,
+                        },
+                    )
+                para = doc.add_paragraph()
+                if k == "toc":
+                    lvl = max(1, min(9, int(max_level)))
+                    instr = f' TOC \\o "1-{lvl}" \\h \\z \\u '
+                    placeholder = "Right-click and select Update Field (or run word_live_update_fields) to populate Table of Contents."
+                else:
+                    safe_lbl = str(eff_label).replace('"', "")
+                    instr = f' TOC \\h \\z \\c "{safe_lbl}" '
+                    placeholder = f"Update fields to populate Table of {safe_lbl}s."
+                self._append_field(para, instr, placeholder=placeholder)
+                if formatting:
+                    self._apply_paragraph_formatting(para, formatting)
+
+            self._enable_update_fields_on_open(doc)
+            entry["metadata"]["paragraph_count"] = len(doc.paragraphs)
+            await self._save_working_copy(entry)
+            para_idx = len(doc.paragraphs) - 1
+
+        return {
+            "status": "success",
+            "document_id": document_id,
+            "kind": k,
+            "label": eff_label if k != "toc" else None,
+            "paragraph_index": para_idx,
+            "update_fields_on_open": True,
+        }
+
+    # ------------------------------------------------------------------
     # Save / Export
     # ------------------------------------------------------------------
 
@@ -969,11 +1339,13 @@ class WordController(HandleLockMixin):
         document_id: Optional[str] = None,
         file_path: Optional[str] = None,
         format: str = "docx",
+        refresh_fields: Optional[bool] = None,
     ) -> Dict[str, Any]:
         """Save a Word document in-place or to a new path (.docx, .pdf, .rtf, .txt, .doc)."""
         document_id = self._resolve_document_id(document_id)
         entry = self._get_entry(document_id)
         doc = entry["docx_object"]
+        snapshot = entry.get("ooxml_snapshot") or {}
         fmt = format.lower().lstrip(".")
         if fmt not in ("docx", "pdf", "rtf", "txt", "doc"):
             raise ValueError(f"Unsupported format: '{format}'. Supported: docx, pdf, rtf, txt, doc.")
@@ -995,7 +1367,17 @@ class WordController(HandleLockMixin):
             )
         save_path.parent.mkdir(parents=True, exist_ok=True)
 
+        def _save_with_preserve(tmp_target: str) -> None:
+            doc.save(tmp_target)
+            if snapshot:
+                reconcile_ooxml_package(
+                    Path(tmp_target),
+                    snapshot,
+                    deleted_parts=entry.get("deleted_ooxml_parts"),
+                )
+
         if fmt == "docx":
+            clean_open_live_name: Optional[str] = None
             if DEFAULT_CONFIG.get("enable_applescript", True):
                 try:
                     if await self.applescript.is_app_running(self.applescript.word_app):
@@ -1004,12 +1386,15 @@ class WordController(HandleLockMixin):
                                 str(ldoc.get("name") or ""),
                                 str(ldoc.get("full_name") or ""),
                                 save_path,
-                            ) and not ldoc.get("saved", True):
-                                raise RuntimeError(
-                                    f"File '{ldoc.get('name') or save_path.name}' is currently open in Microsoft Word "
-                                    "with unsaved manual changes. Save in Word first (Cmd+S or word_live_save) before "
-                                    "running save_document so your unsaved edits are not lost."
-                                )
+                            ):
+                                if not ldoc.get("saved", True):
+                                    raise RuntimeError(
+                                        f"File '{ldoc.get('name') or save_path.name}' is currently open in Microsoft Word "
+                                        "with unsaved manual changes. Save in Word first (Cmd+S or word_live_save) before "
+                                        "running save_document so your unsaved edits are not lost."
+                                    )
+                                clean_open_live_name = str(ldoc.get("name") or "") or None
+                                break
                 except (TimeoutError, PermissionError):
                     raise
                 except RuntimeError as exc:
@@ -1021,11 +1406,30 @@ class WordController(HandleLockMixin):
             async with self._get_handle_lock(document_id):
                 if document_id not in self.active_documents:
                     raise ValueError(f"Document '{document_id}' was closed before save could complete.")
-                await asyncio.to_thread(atomic_save_via_temp, doc.save, save_path)
+                await asyncio.to_thread(atomic_save_via_temp, _save_with_preserve, save_path)
                 entry["working_path"] = save_path
                 entry["metadata"]["file_path"] = str(save_path)
                 entry["metadata"]["is_temporary"] = False
                 entry["dirty"] = False
+
+            fields_refresh_info: Optional[Dict[str, Any]] = None
+            if refresh_fields is True:
+                if not DEFAULT_CONFIG.get("enable_applescript", True):
+                    raise RuntimeError(
+                        "refresh_fields=True requires Microsoft Word AppleScript automation, which is disabled "
+                        "(M365_MCP_ENABLE_APPLESCRIPT=false)."
+                    )
+                if clean_open_live_name:
+                    # Close stale clean Word buffer so update_word_fields reloads the newly written .docx from disk
+                    await self.applescript.close_word_document(
+                        document_name=clean_open_live_name, save_changes="no"
+                    )
+                fields_refresh_info = await self.applescript.update_word_fields(
+                    file_path=str(save_path),
+                    save_after=True,
+                    close_if_opened=True,
+                )
+
             logger.info(f"Saved Word document to {save_path}")
             out: Dict[str, Any] = {
                 "status": "success",
@@ -1033,6 +1437,11 @@ class WordController(HandleLockMixin):
                 "file_path": str(save_path),
                 "format": "docx",
             }
+            if fields_refresh_info is not None:
+                out["fields_refreshed"] = True
+                out["toc_updated"] = fields_refresh_info.get("toc_updated", 0)
+                out["tof_updated"] = fields_refresh_info.get("tof_updated", 0)
+                out["fields_updated"] = fields_refresh_info.get("fields_updated", 0)
             if get_client_project_dir() is not None and not is_within_trusted_project_dir(save_path):
                 out["grant_access_notice"] = (
                     "Saved outside the active Project Working Folder; opening this file live in Microsoft Word "
@@ -1058,13 +1467,17 @@ class WordController(HandleLockMixin):
             )
             live_name = ""
             was_already_open = True
+            should_refresh = (refresh_fields is True) or (
+                fmt == "pdf" and refresh_fields is not False and self._doc_has_fields(doc)
+            )
+            fields_refreshed = False
             try:
                 if needs_staging:
                     stage_dir = save_path.parent if in_trusted_project else self.temp_dir
                     stage_prefix = ".m365_export_stage_" if in_trusted_project else "export_stage_"
                     export_staging = stage_dir / f"{stage_prefix}{uuid.uuid4()}.docx"
                     async with self._get_handle_lock(document_id):
-                        await asyncio.to_thread(doc.save, str(export_staging))
+                        await asyncio.to_thread(_save_with_preserve, str(export_staging))
                     source_for_export = export_staging
                 open_res = await self.applescript.open_word_file(
                     str(source_for_export), read_only=False, activate=False
@@ -1076,6 +1489,13 @@ class WordController(HandleLockMixin):
                         f"File '{live_name}' is currently open in Microsoft Word with unsaved manual changes. "
                         "Save in Word first (Cmd+S or word_live_save) before exporting."
                     )
+                if should_refresh:
+                    await self.applescript.update_word_fields(
+                        document_name=live_name,
+                        save_after=False,
+                        close_if_opened=False,
+                    )
+                    fields_refreshed = True
                 await self.applescript.save_word_document(
                     document_name=live_name,
                     file_path=str(save_path),
@@ -1094,13 +1514,16 @@ class WordController(HandleLockMixin):
                         export_staging.unlink()
                     except OSError:
                         pass
-            return {
+            out_exp: Dict[str, Any] = {
                 "status": "success",
                 "document_id": document_id,
                 "file_path": str(save_path),
                 "format": fmt,
                 "method": "applescript_export",
             }
+            if fields_refreshed:
+                out_exp["fields_refreshed"] = True
+            return out_exp
 
         raise ValueError(f"Unsupported format: '{format}'. Supported: docx, pdf, rtf, txt, doc.")
 
@@ -1121,6 +1544,35 @@ class WordController(HandleLockMixin):
         logger.warning(f"Invalid hex color: {color}")
         return None
 
+    _TC_PR_ORDER = (
+        "cnfStyle", "tcW", "gridSpan", "hMerge", "vMerge", "tcBorders",
+        "shd", "noWrap", "tcMar", "textDirection", "tcFitText", "vAlign", "hideMark",
+    )
+    _P_PR_ORDER = (
+        "pStyle", "keepNext", "keepLines", "pageBreakBefore", "framePr", "widowControl",
+        "numPr", "suppressLineNumbers", "pBdr", "shd", "tabs", "suppressAutoHyphens",
+        "kinsoku", "wordWrap", "overflowPunct", "topLinePunct", "autoSpaceDE", "autoSpaceDN",
+        "bidi", "adjustRightInd", "snapToGrid", "spacing", "ind", "contextualSpacing",
+        "mirrorIndents", "suppressOverlap", "jc", "textDirection", "textAlignment",
+        "textboxTightWrap", "outlineLvl", "divId", "cnfStyle", "rPr", "sectPr", "pPrChange",
+    )
+
+    @staticmethod
+    def _insert_child_ordered(parent, child, order: tuple[str, ...]) -> None:
+        """Insert an OOXML element respecting ECMA-376 sequence order."""
+        local = child.tag.rsplit("}", 1)[-1]
+        try:
+            target_rank = order.index(local)
+        except ValueError:
+            parent.append(child)
+            return
+        for idx, existing in enumerate(parent):
+            ex_local = existing.tag.rsplit("}", 1)[-1]
+            if ex_local in order and order.index(ex_local) > target_rank:
+                parent.insert(idx, child)
+                return
+        parent.append(child)
+
     @classmethod
     def _set_cell_shading(cls, cell, hex_color: str) -> None:
         norm = cls._normalize_hex_color(hex_color)
@@ -1133,10 +1585,11 @@ class WordController(HandleLockMixin):
         shd.set(qn("w:val"), "clear")
         shd.set(qn("w:color"), "auto")
         shd.set(qn("w:fill"), norm)
-        tcPr.append(shd)
+        cls._insert_child_ordered(tcPr, shd, cls._TC_PR_ORDER)
 
-    @staticmethod
+    @classmethod
     def _set_cell_margins(
+        cls,
         cell,
         top: Optional[float] = None,
         bottom: Optional[float] = None,
@@ -1154,7 +1607,7 @@ class WordController(HandleLockMixin):
                 node.set(qn("w:w"), str(int(round(float(val) * 20))))
                 node.set(qn("w:type"), "dxa")
                 tcMar.append(node)
-        tcPr.append(tcMar)
+        cls._insert_child_ordered(tcPr, tcMar, cls._TC_PR_ORDER)
 
     @classmethod
     def _set_table_borders(cls, table, borders: Dict[str, Any]) -> None:
@@ -1199,6 +1652,392 @@ class WordController(HandleLockMixin):
         if trPr.find(qn("w:tblHeader")) is None:
             trPr.append(OxmlElement("w:tblHeader"))
 
+    @staticmethod
+    def _set_row_cant_split(row) -> None:
+        trPr = row._tr.get_or_add_trPr()
+        if trPr.find(qn("w:cantSplit")) is None:
+            trPr.append(OxmlElement("w:cantSplit"))
+
+    @classmethod
+    def _set_cell_borders(cls, cell, borders: Dict[str, Any]) -> None:
+        """Set explicit cell-level w:tcBorders edges (e.g. accounting top thin / bottom double)."""
+        tcPr = cell._tc.get_or_add_tcPr()
+        tcBorders = tcPr.find(qn("w:tcBorders"))
+        if tcBorders is None:
+            tcBorders = OxmlElement("w:tcBorders")
+            cls._insert_child_ordered(tcPr, tcBorders, cls._TC_PR_ORDER)
+        for edge, spec in borders.items():
+            if edge not in ("top", "left", "bottom", "right"):
+                continue
+            for existing in tcBorders.findall(qn(f"w:{edge}")):
+                tcBorders.remove(existing)
+            el = OxmlElement(f"w:{edge}")
+            if spec is False or spec == "none":
+                el.set(qn("w:val"), "none")
+            elif isinstance(spec, dict):
+                b_style = str(spec.get("style", "single"))
+                el.set(qn("w:val"), b_style)
+                if b_style != "none":
+                    el.set(qn("w:sz"), str(int(spec.get("size", 4))))
+                    el.set(qn("w:space"), "0")
+                    el.set(qn("w:color"), cls._normalize_hex_color(spec.get("color")) or "1F4E79")
+            else:
+                el.set(qn("w:val"), str(spec))
+                el.set(qn("w:sz"), "4")
+                el.set(qn("w:space"), "0")
+                el.set(qn("w:color"), "1F4E79")
+            tcBorders.append(el)
+
+    _INLINE_MD_RE = re.compile(
+        r"\*\*([^\s*](?:.*?[^\s*])?)\*\*|(?<!\*)\*([^\s*](?:[^*]*?[^\s*])?)\*(?!\*)"
+    )
+
+    @classmethod
+    def _apply_run_style(cls, run, style_spec: Dict[str, Any]) -> None:
+        if "bold" in style_spec and style_spec["bold"] is not None:
+            run.font.bold = bool(style_spec["bold"])
+        if "italic" in style_spec and style_spec["italic"] is not None:
+            run.font.italic = bool(style_spec["italic"])
+        if "underline" in style_spec and style_spec["underline"] is not None:
+            run.font.underline = bool(style_spec["underline"])
+        if "font_size" in style_spec and style_spec["font_size"] is not None:
+            run.font.size = Pt(float(style_spec["font_size"]))
+        fn = style_spec.get("font_name", style_spec.get("font_family"))
+        if fn:
+            run.font.name = str(fn)
+        raw_color = style_spec.get("color", style_spec.get("font_color"))
+        if isinstance(raw_color, str):
+            norm_c = cls._normalize_hex_color(raw_color)
+            if norm_c:
+                run.font.color.rgb = RGBColor(
+                    int(norm_c[0:2], 16), int(norm_c[2:4], 16), int(norm_c[4:6], 16)
+                )
+
+    @classmethod
+    def _write_inline_runs(
+        cls,
+        paragraph,
+        text: str = "",
+        runs: Optional[List[Dict[str, Any]]] = None,
+        parse_markdown: bool = True,
+    ) -> bool:
+        """Populate paragraph runs from structured runs list or inline **bold**/*italic* text. Returns True if mixed overrides were set."""
+        if runs:
+            for spec in runs:
+                if isinstance(spec, dict):
+                    r = paragraph.add_run(str(spec.get("text", "")))
+                    cls._apply_run_style(r, spec)
+                else:
+                    paragraph.add_run(str(spec))
+            return True
+
+        txt = "" if text is None else str(text)
+        if not parse_markdown or "*" not in txt:
+            paragraph.add_run(txt)
+            return False
+
+        matches = list(cls._INLINE_MD_RE.finditer(txt))
+        if not matches:
+            paragraph.add_run(txt)
+            return False
+
+        pos = 0
+        for m in matches:
+            if m.start() > pos:
+                paragraph.add_run(txt[pos : m.start()])
+            if m.group(1) is not None:
+                r = paragraph.add_run(m.group(1))
+                r.font.bold = True
+            else:
+                r = paragraph.add_run(m.group(2))
+                r.font.italic = True
+            pos = m.end()
+        if pos < len(txt):
+            paragraph.add_run(txt[pos:])
+        return True
+
+    @staticmethod
+    def _append_field(paragraph, instr: str, placeholder: str = "") -> None:
+        """Append a native OOXML complex field (TOC, SEQ, PAGE, NUMPAGES) to a paragraph."""
+        r_begin = paragraph.add_run()
+        fld_begin = OxmlElement("w:fldChar")
+        fld_begin.set(qn("w:fldCharType"), "begin")
+        r_begin._r.append(fld_begin)
+
+        r_instr = paragraph.add_run()
+        instr_el = OxmlElement("w:instrText")
+        instr_el.set(qn("xml:space"), "preserve")
+        instr_el.text = instr
+        r_instr._r.append(instr_el)
+
+        r_sep = paragraph.add_run()
+        fld_sep = OxmlElement("w:fldChar")
+        fld_sep.set(qn("w:fldCharType"), "separate")
+        r_sep._r.append(fld_sep)
+
+        if placeholder:
+            paragraph.add_run(placeholder)
+
+        r_end = paragraph.add_run()
+        fld_end = OxmlElement("w:fldChar")
+        fld_end.set(qn("w:fldCharType"), "end")
+        r_end._r.append(fld_end)
+
+    @staticmethod
+    def _enable_update_fields_on_open(doc) -> None:
+        settings_el = doc.settings.element
+        existing = settings_el.find(qn("w:updateFields"))
+        if existing is None:
+            uf = OxmlElement("w:updateFields")
+            uf.set(qn("w:val"), "true")
+            settings_el.append(uf)
+        else:
+            existing.set(qn("w:val"), "true")
+
+    @staticmethod
+    def _doc_has_fields(doc) -> bool:
+        body_el = doc.element.body
+        if body_el.findall(f".//{qn('w:fldChar')}") or body_el.findall(f".//{qn('w:fldSimple')}"):
+            return True
+        for sec in doc.sections:
+            for slot in (sec.header, sec.footer, sec.first_page_header, sec.first_page_footer):
+                try:
+                    el = slot._element
+                    if el.findall(f".//{qn('w:fldChar')}") or el.findall(f".//{qn('w:fldSimple')}"):
+                        return True
+                except Exception:
+                    continue
+        return False
+
+    @staticmethod
+    def _resolve_section(doc, section_index: int):
+        n = len(doc.sections)
+        idx = n + section_index if section_index < 0 else section_index
+        if idx < 0 or idx >= n:
+            raise IndexError(f"section_index {section_index} out of range (0..{n - 1})")
+        return doc.sections[idx]
+
+    def _append_caption_paragraph(
+        self,
+        doc,
+        label: str,
+        text: str,
+        keep_with_next: bool = False,
+        formatting: Optional[Dict[str, Any]] = None,
+    ):
+        para = doc.add_paragraph()
+        try:
+            para.style = "Caption"
+        except Exception as exc:
+            logger.debug(f"Built-in 'Caption' style unavailable; using explicit caption formatting: {exc}")
+        safe_label = str(label or "Figure").replace('"', "").strip() or "Figure"
+        r_lbl = para.add_run(f"{safe_label} ")
+        r_lbl.font.bold = True
+        self._append_field(para, f" SEQ {safe_label} \\* ARABIC ", placeholder="1")
+        para.add_run(f": {text}")
+        base_fmt: Dict[str, Any] = {
+            "italic": True,
+            "font_size": 9.5,
+            "color": "#595959",
+            "space_before": 3,
+            "space_after": 6,
+            "keep_with_next": bool(keep_with_next),
+        }
+        if formatting:
+            base_fmt.update(formatting)
+        self._apply_paragraph_formatting(para, base_fmt, preserve_run_overrides=True)
+        return para
+
+    def _write_hf_text_with_fields(self, para, raw_text: str) -> bool:
+        """Write header/footer text replacing {PAGE} and {NUMPAGES} tokens with native Word fields."""
+        used = False
+        token_re = re.compile(r"\{(PAGE|NUMPAGES)\}", re.IGNORECASE)
+        pos = 0
+        for m in token_re.finditer(raw_text):
+            if m.start() > pos:
+                para.add_run(raw_text[pos : m.start()])
+            tok = m.group(1).upper()
+            self._append_field(para, f" {tok} ", placeholder="1")
+            used = True
+            pos = m.end()
+        if pos < len(raw_text):
+            para.add_run(raw_text[pos:])
+        return used
+
+    async def _populate_header_footer(self, container, spec: Any, is_header: bool, section=None) -> bool:
+        """Populate a Word header or footer with text, optional small logo, and Page X of Y fields."""
+        if isinstance(spec, str):
+            spec = {"text": spec}
+        if not isinstance(spec, dict):
+            raise ValueError("Header/footer specification must be a string or dict.")
+
+        if spec.get("unlink_previous", True):
+            container.is_linked_to_previous = False
+
+        # Clear existing empty/default paragraph text only on the explicitly targeted slot
+        for p in list(container.paragraphs)[1:]:
+            p._element.getparent().remove(p._element)
+        para = container.paragraphs[0]
+        para.text = ""
+
+        # Explicit center/right tab stops matching the section's printable width (works on Portrait & Landscape)
+        if section is not None and (
+            spec.get("center") is not None or spec.get("right") is not None or spec.get("page_numbers")
+        ):
+            pw = getattr(section, "page_width", None) or Inches(8.5)
+            lm = getattr(section, "left_margin", None) or Inches(1.0)
+            rm = getattr(section, "right_margin", None) or Inches(1.0)
+            printable = int(pw) - int(lm) - int(rm)
+            if printable > 0:
+                para.paragraph_format.tab_stops.clear_all()
+                para.paragraph_format.tab_stops.add_tab_stop(int(printable // 2), WD_TAB_ALIGNMENT.CENTER)
+                para.paragraph_format.tab_stops.add_tab_stop(int(printable), WD_TAB_ALIGNMENT.RIGHT)
+
+        fields_used = False
+        logo_path = spec.get("logo_path")
+        if logo_path:
+            resolved_logo = resolve_file_path(
+                str(logo_path),
+                must_exist=True,
+                extensions=[".png", ".jpg", ".jpeg", ".gif", ".bmp", ".tif", ".tiff"],
+            )
+            lw = Inches(float(spec.get("logo_width", 1.1)))
+            lh = Inches(float(spec["logo_height"])) if spec.get("logo_height") is not None else None
+            r_img = para.add_run()
+            await asyncio.to_thread(r_img.add_picture, str(resolved_logo), width=lw, height=lh)
+            if any(spec.get(k) for k in ("left", "center", "right", "text")) or spec.get("page_numbers"):
+                para.add_run("   ")
+
+        left_txt = spec.get("left")
+        center_txt = spec.get("center")
+        right_txt = spec.get("right")
+        page_nums = spec.get("page_numbers")
+        if page_nums:
+            pn_mode = str(page_nums).strip().lower() if isinstance(page_nums, str) else "page_x_of_y"
+            pn_token = "Page {PAGE}" if pn_mode == "page_x" else "Page {PAGE} of {NUMPAGES}"
+            if right_txt is None:
+                right_txt = pn_token
+            else:
+                right_txt = f"{right_txt}  |  {pn_token}"
+
+        if any(x is not None for x in (left_txt, center_txt, right_txt)):
+            segments: List[str] = []
+            if left_txt is not None:
+                segments.append(str(left_txt))
+            if center_txt is not None:
+                segments.append(f"\t{center_txt}")
+            if right_txt is not None:
+                sep = "\t" if center_txt is not None else "\t\t"
+                segments.append(f"{sep}{right_txt}")
+            fields_used = self._write_hf_text_with_fields(para, "".join(segments)) or fields_used
+        elif spec.get("text"):
+            fields_used = self._write_hf_text_with_fields(para, str(spec["text"])) or fields_used
+
+        fmt: Dict[str, Any] = {
+            "font_size": spec.get("font_size", 8.5),
+            "color": spec.get("color", "#595959"),
+        }
+        if spec.get("font_name"):
+            fmt["font_name"] = spec["font_name"]
+        if spec.get("alignment"):
+            fmt["alignment"] = spec["alignment"]
+        if spec.get("border", False):
+            bdr_key = "border_bottom" if is_header else "border_top"
+            fmt[bdr_key] = (
+                spec["border"] if isinstance(spec["border"], dict) else {"style": "single", "color": "#BFBFBF", "size": 4}
+            )
+        self._apply_paragraph_formatting(para, fmt, preserve_run_overrides=True)
+        return fields_used
+
+    def _build_callout_box(
+        self,
+        doc,
+        text: str,
+        runs: Optional[List[Dict[str, Any]]],
+        parse_markdown: bool,
+        formatting: Optional[Dict[str, Any]],
+        spec: Dict[str, Any],
+    ) -> int:
+        """Render a shaded single-cell executive callout box with thick left accent border and padding."""
+        table = doc.add_table(rows=1, cols=1)
+        table.autofit = False
+        tblPr = table._tbl.tblPr
+        tblW = tblPr.find(qn("w:tblW"))
+        if tblW is None:
+            tblW = OxmlElement("w:tblW")
+            tblPr.append(tblW)
+        tblW.set(qn("w:w"), "5000")
+        tblW.set(qn("w:type"), "pct")
+
+        self._set_row_cant_split(table.rows[0])
+        cell = table.cell(0, 0)
+        bg = spec.get("bg_color", spec.get("fill_color", "#F2F6FA"))
+        accent = spec.get("accent_color", spec.get("border_color", "#1F4E79"))
+        border_sz = int(spec.get("border_size", 24))
+        pad = spec.get("padding") if isinstance(spec.get("padding"), dict) else {}
+
+        self._set_cell_shading(cell, bg)
+        self._set_cell_borders(
+            cell,
+            {
+                "left": {"style": "single", "color": accent, "size": border_sz},
+                "top": "none",
+                "right": "none",
+                "bottom": "none",
+            },
+        )
+        self._set_cell_margins(
+            cell,
+            top=pad.get("top", 8.0),
+            bottom=pad.get("bottom", 8.0),
+            left=pad.get("left", 12.0),
+            right=pad.get("right", 10.0),
+        )
+
+        first_para = cell.paragraphs[0]
+        first_para.text = ""
+        used_first = False
+        title_txt = spec.get("title")
+        if title_txt:
+            self._write_inline_runs(first_para, text=str(title_txt), parse_markdown=parse_markdown)
+            self._apply_paragraph_formatting(
+                first_para,
+                {"bold": True, "font_size": 10.5, "color": accent, "space_after": 3},
+                preserve_run_overrides=True,
+            )
+            used_first = True
+
+        if text or runs:
+            body_para = cell.add_paragraph() if used_first else first_para
+            has_mixed = self._write_inline_runs(
+                body_para, text=text, runs=runs, parse_markdown=parse_markdown
+            )
+            body_fmt = {"font_size": 10.0, "space_after": 2}
+            if formatting:
+                body_fmt.update(formatting)
+            self._apply_paragraph_formatting(body_para, body_fmt, preserve_run_overrides=has_mixed)
+            used_first = True
+
+        items = spec.get("items")
+        if isinstance(items, list):
+            for idx_item, item in enumerate(items):
+                ip = cell.add_paragraph() if (used_first or idx_item > 0) else first_para
+                if isinstance(item, list):
+                    has_mixed = self._write_inline_runs(
+                        ip, runs=[{"text": "• "}] + item, parse_markdown=False
+                    )
+                else:
+                    has_mixed = self._write_inline_runs(
+                        ip, text=f"• {item}", parse_markdown=parse_markdown
+                    )
+                item_fmt = {"font_size": 9.5, "space_after": 2}
+                if formatting:
+                    item_fmt.update(formatting)
+                self._apply_paragraph_formatting(ip, item_fmt, preserve_run_overrides=has_mixed)
+                used_first = True
+
+        return len(doc.tables) - 1
+
     def _apply_cell_formatting(self, cell, formatting: Dict[str, Any]) -> None:
         """Apply fill, vertical alignment, and paragraph/run formatting to a Word table cell."""
         raw_bg = formatting.get("bg_color", formatting.get("fill_color", formatting.get("shading")))
@@ -1232,8 +2071,12 @@ class WordController(HandleLockMixin):
         repeat_header: bool = False,
         table_alignment: Optional[str] = None,
         column_alignments: Optional[List[str]] = None,
+        subtotal_rows: Optional[List[int]] = None,
+        total_rows: Optional[List[int]] = None,
+        accounting_style: Optional[Dict[str, Any]] = None,
+        cant_split_rows: bool = True,
     ) -> None:
-        """Apply comprehensive styling to a python-docx Table."""
+        """Apply comprehensive styling, pagination locks, and accounting subtotal/total rows to a Table."""
         if table_alignment:
             t_align_map = {
                 "left": WD_TABLE_ALIGNMENT.LEFT,
@@ -1270,7 +2113,33 @@ class WordController(HandleLockMixin):
         if repeat_header and len(table.rows) > 0:
             self._set_row_repeat_header(table.rows[0])
 
+        n_rows = len(table.rows)
+
+        def _norm_indices(raw_list: Optional[List[int]]) -> set[int]:
+            out_idx: set[int] = set()
+            if not raw_list:
+                return out_idx
+            for i in raw_list:
+                idx = n_rows + int(i) if int(i) < 0 else int(i)
+                if 0 <= idx < n_rows:
+                    out_idx.add(idx)
+            return out_idx
+
+        subtotal_set = _norm_indices(subtotal_rows)
+        total_set = _norm_indices(total_rows)
+        acct = accounting_style if isinstance(accounting_style, dict) else {}
+        sub_bg = acct.get("subtotal_bg", "#F2F4F8")
+        tot_bg = acct.get("total_bg", "#E8EEF5")
+        acct_bdr_color = acct.get("border_color", "#1F4E79")
+        sub_sz = int(acct.get("subtotal_border_size", 4))
+        tot_top_sz = int(acct.get("total_top_size", 4))
+        tot_bot_sz = int(acct.get("total_bottom_size", 6))
+
         for r_idx, row in enumerate(table.rows):
+            if cant_split_rows:
+                self._set_row_cant_split(row)
+            is_total = r_idx in total_set
+            is_subtotal = (not is_total) and (r_idx in subtotal_set)
             for c_idx, cell in enumerate(row.cells):
                 if cell_padding:
                     self._set_cell_margins(
@@ -1281,22 +2150,50 @@ class WordController(HandleLockMixin):
                         right=cell_padding.get("right"),
                     )
 
-                if r_idx == 0:
+                if r_idx == 0 and not is_total and not is_subtotal:
                     fmt = dict(header_formatting) if header_formatting else {}
                     if column_alignments and c_idx < len(column_alignments) and "alignment" not in fmt:
                         fmt["alignment"] = column_alignments[c_idx]
                     if fmt:
                         self._apply_cell_formatting(cell, fmt)
-                elif r_idx > 0:
+                else:
                     fmt = dict(body_formatting) if body_formatting else {}
-                    if alternating_row_color and (r_idx % 2 == 0) and "bg_color" not in fmt:
+                    if is_total:
+                        fmt["bold"] = True
+                        fmt["bg_color"] = tot_bg
+                    elif is_subtotal:
+                        fmt["bold"] = True
+                        fmt["bg_color"] = sub_bg
+                    elif alternating_row_color and (r_idx % 2 == 0) and "bg_color" not in fmt:
                         fmt["bg_color"] = alternating_row_color
                     if column_alignments and c_idx < len(column_alignments) and "alignment" not in fmt:
                         fmt["alignment"] = column_alignments[c_idx]
                     if fmt:
                         self._apply_cell_formatting(cell, fmt)
 
-    def _apply_paragraph_formatting(self, paragraph, formatting: Dict[str, Any]) -> None:
+                    if is_total:
+                        self._set_cell_borders(
+                            cell,
+                            {
+                                "top": {"style": "single", "color": acct_bdr_color, "size": tot_top_sz},
+                                "bottom": {"style": "double", "color": acct_bdr_color, "size": tot_bot_sz},
+                            },
+                        )
+                    elif is_subtotal:
+                        self._set_cell_borders(
+                            cell,
+                            {
+                                "top": {"style": "single", "color": acct_bdr_color, "size": sub_sz},
+                                "bottom": {"style": "single", "color": acct_bdr_color, "size": sub_sz},
+                            },
+                        )
+
+    def _apply_paragraph_formatting(
+        self,
+        paragraph,
+        formatting: Dict[str, Any],
+        preserve_run_overrides: bool = False,
+    ) -> None:
         """Apply alignment, spacing, indents, shading, borders, font, and hex RGB color."""
         if "alignment" in formatting:
             align_map = {
@@ -1337,30 +2234,31 @@ class WordController(HandleLockMixin):
                 shd.set(qn("w:val"), "clear")
                 shd.set(qn("w:color"), "auto")
                 shd.set(qn("w:fill"), norm_bg)
-                pPr.append(shd)
+                self._insert_child_ordered(pPr, shd, self._P_PR_ORDER)
 
-        if "border_bottom" in formatting and formatting["border_bottom"]:
-            bb = formatting["border_bottom"]
-            b_style = "single"
-            b_color = "1F4E79"
-            b_size = "6"
-            if isinstance(bb, dict):
-                b_style = str(bb.get("style", "single"))
-                b_color = self._normalize_hex_color(bb.get("color")) or "1F4E79"
-                b_size = str(int(bb.get("size", 6)))
-            pPr = paragraph._p.get_or_add_pPr()
-            pBdr = pPr.find(qn("w:pBdr"))
-            if pBdr is None:
-                pBdr = OxmlElement("w:pBdr")
-                pPr.append(pBdr)
-            for existing in pBdr.findall(qn("w:bottom")):
-                pBdr.remove(existing)
-            bottom_el = OxmlElement("w:bottom")
-            bottom_el.set(qn("w:val"), b_style)
-            bottom_el.set(qn("w:sz"), b_size)
-            bottom_el.set(qn("w:space"), "4")
-            bottom_el.set(qn("w:color"), b_color)
-            pBdr.append(bottom_el)
+        for bdr_key, xml_edge in (("border_top", "top"), ("border_bottom", "bottom")):
+            if bdr_key in formatting and formatting[bdr_key]:
+                bb = formatting[bdr_key]
+                b_style = "single"
+                b_color = "1F4E79"
+                b_size = "6"
+                if isinstance(bb, dict):
+                    b_style = str(bb.get("style", "single"))
+                    b_color = self._normalize_hex_color(bb.get("color")) or "1F4E79"
+                    b_size = str(int(bb.get("size", 6)))
+                pPr = paragraph._p.get_or_add_pPr()
+                pBdr = pPr.find(qn("w:pBdr"))
+                if pBdr is None:
+                    pBdr = OxmlElement("w:pBdr")
+                    self._insert_child_ordered(pPr, pBdr, self._P_PR_ORDER)
+                for existing in pBdr.findall(qn(f"w:{xml_edge}")):
+                    pBdr.remove(existing)
+                edge_el = OxmlElement(f"w:{xml_edge}")
+                edge_el.set(qn("w:val"), b_style)
+                edge_el.set(qn("w:sz"), b_size)
+                edge_el.set(qn("w:space"), "4")
+                edge_el.set(qn("w:color"), b_color)
+                pBdr.append(edge_el)
 
         rgb_color = None
         raw_color = formatting.get("color", formatting.get("font_color"))
@@ -1375,18 +2273,53 @@ class WordController(HandleLockMixin):
 
         font_name = formatting.get("font_name", formatting.get("font_family"))
         for run in paragraph.runs:
-            if "font_size" in formatting:
+            if "font_size" in formatting and (not preserve_run_overrides or run.font.size is None):
                 run.font.size = Pt(float(formatting["font_size"]))
-            if font_name:
+            if font_name and (not preserve_run_overrides or run.font.name is None):
                 run.font.name = str(font_name)
-            if "bold" in formatting:
+            if "bold" in formatting and (not preserve_run_overrides or run.font.bold is None):
                 run.font.bold = bool(formatting["bold"])
-            if "italic" in formatting:
+            if "italic" in formatting and (not preserve_run_overrides or run.font.italic is None):
                 run.font.italic = bool(formatting["italic"])
-            if "underline" in formatting:
+            if "underline" in formatting and (not preserve_run_overrides or run.font.underline is None):
                 run.font.underline = bool(formatting["underline"])
-            if rgb_color is not None:
+            if rgb_color is not None and (not preserve_run_overrides or run.font.color.rgb is None):
                 run.font.color.rgb = rgb_color
+
+    async def create_chart(self, **kwargs: Any) -> Dict[str, Any]:
+        """Insert a native editable Word chart (classic OOXML, chartEx, native KPI/heatmap, or fallback)."""
+        return await self.charts.create_chart(**kwargs)
+
+    async def update_chart(self, **kwargs: Any) -> Dict[str, Any]:
+        """Update an existing Word chart in place (type swap, row/col switch, axes, elements, style, filters, layout)."""
+        return await self.charts.update_chart(**kwargs)
+
+    async def chart_data(self, **kwargs: Any) -> Dict[str, Any]:
+        """Inspect, edit, link, relink, break, or refresh Excel data for a Word chart."""
+        return await self.charts.chart_data(**kwargs)
+
+    async def list_charts(self, document_id: Optional[str] = None) -> Dict[str, Any]:
+        """List all charts in an active Word document with type, tier, theme, and Excel link status."""
+        return await self.charts.list_charts(document_id=document_id)
+
+    async def export_chart_image(
+        self,
+        document_id: Optional[str] = None,
+        chart_id: str = "",
+        output_path: str = "",
+        file_format: str = "png",
+    ) -> Dict[str, Any]:
+        """Export a single Word chart to PNG or PDF for visual inspection."""
+        return await self.charts.export_chart_image(
+            document_id=document_id,
+            chart_id=chart_id,
+            output_path=output_path,
+            file_format=file_format,
+        )
+
+    async def delete_chart(self, document_id: Optional[str] = None, chart_id: str = "") -> Dict[str, Any]:
+        """Delete a chart and its associated OOXML parts from a Word document."""
+        return await self.charts.delete_chart(document_id=document_id, chart_id=chart_id)
 
     async def list_documents(self) -> List[Dict[str, Any]]:
         return [

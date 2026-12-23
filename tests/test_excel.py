@@ -2036,6 +2036,70 @@ async def test_lossless_scenario_manager_preservation_numfmt_remap_blank_cells_c
         assert len(st_rest.findall(".//m:numFmts", ns_m)) == 1
 
 
+@pytest.mark.asyncio
+async def test_excel_create_chart_stacked_horizontal_doughnut_scatter_and_styling(tmp_path):
+    """Regression: Excel stacked charts set overlap=100, bar_clustered uses horizontal 'bar', doughnut uses DoughnutChart, scatter uses XY Series."""
+    import openpyxl
+
+    excel = ExcelController()
+    wb = await excel.create_workbook(title="Charts", sheet_names=["Data"], include_title_header=False)
+    wid = wb["workbook_id"]
+    try:
+        await excel.batch_write_ranges(
+            workbook_id=wid,
+            operations=[
+                {
+                    "sheet_name": "Data",
+                    "range": "A1:C4",
+                    "data": [
+                        ["Quarter", "Revenue", "EBITDA"],
+                        ["Q1", 100, 22],
+                        ["Q2", 120, 28],
+                        ["Q3", 145, 36],
+                    ],
+                },
+                {
+                    "sheet_name": "Data",
+                    "range": "A6:B9",
+                    "data": [
+                        ["X", "Y"],
+                        [10, 25],
+                        [20, 42],
+                        [30, 61],
+                    ],
+                },
+            ],
+        )
+        c_stk = await excel.create_chart(wid, "Data", "column_stacked", "A1:C4", "Stacked Rev/EBITDA", "E1")
+        assert c_stk["theme"] == "executive_petrol"
+        c_bar = await excel.create_chart(wid, "Data", "bar_clustered", "A1:C4", "Horizontal Bar", "E16", theme="bcg_teal")
+        assert c_bar["theme"] == "bcg_teal"
+        await excel.create_chart(wid, "Data", "doughnut", "A1:B4", "Mix", "N1")
+        await excel.create_chart(wid, "Data", "scatter", "A6:B9", "XY Correlation", "N16")
+        await excel.create_chart(wid, "Data", "area_stacked", "A1:C4", "Stacked Area", "W1")
+        await excel.create_chart(wid, "Data", "line_markers", "A1:B4", "Line Markers", "W16")
+
+        out = tmp_path / "excel_charts_verified.xlsx"
+        await excel.save_workbook(wid, str(out))
+    finally:
+        await excel.close_workbook(wid)
+
+    loaded = openpyxl.load_workbook(str(out))
+    charts = loaded["Data"]._charts
+    assert len(charts) == 6
+    assert charts[0].grouping == "stacked" and charts[0].overlap == 100
+    assert charts[0].series[0].graphicalProperties.solidFill.srgbClr == "005F74"
+    assert charts[0].series[1].graphicalProperties.solidFill.srgbClr == "8A7F70"
+    assert charts[1].type == "bar" and charts[1].series[0].graphicalProperties.solidFill.srgbClr == "004B3E"
+    assert charts[2].__class__.__name__ == "DoughnutChart"
+    assert [dp.graphicalProperties.solidFill.srgbClr for dp in charts[2].series[0].data_points] == ["005F74", "8A7F70", "0284A0"]
+    assert charts[3].__class__.__name__ == "ScatterChart" and len(charts[3].series) == 1
+    assert charts[3].series[0].marker.symbol == "circle" and charts[3].series[0].graphicalProperties.line.noFill is True
+    assert charts[4].__class__.__name__ == "AreaChart" and charts[4].grouping == "stacked"
+    assert charts[5].__class__.__name__ == "LineChart" and charts[5].series[0].marker.symbol == "circle"
+
+
+
 
 
 

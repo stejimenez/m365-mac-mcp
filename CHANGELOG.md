@@ -9,6 +9,29 @@ This project follows [Semantic Versioning (`MAJOR.MINOR.PATCH`)](https://semver.
 
 ---
 
+## [v3.6.0] - 2026-12-23
+
+### Added
+- **Independent Native Editable Word & PowerPoint Chart Suites (`src/charts/`, opt-in `CHARTS` profile role):**
+  - Added 12 independent lifecycle tools (`word_chart_create`, `word_chart_update`, `word_chart_data`, `word_chart_links`, `word_chart_manage`, `word_chart_export` and matching `ppt_chart_*` tools), enabled via `M365_MCP_PROFILE=WORD,POWERPOINT,CHARTS`, `WORD,CHARTS`, `POWERPOINT,CHARTS`, or `FULL` while keeping `COMPACT` lean.
+  - Supports classic OOXML `<c:chartSpace>` charts (Clustered/Stacked/100% Column & Bar, Variance, Tornado, Lollipop, Bullet, Line/Markers/Smooth/Stacked, Slope, Step, Area, Pie/Doughnut/Pie-of-Pie, Scatter, Bubble, Strip, Combo with dual axes, Stock/OHLC/Candlestick), Office 2016+ `chartEx` `<cx:chartSpace>` charts (Waterfall + Revenue/EBITDA/Cash Flow/CapEx bridge presets, Funnel, Treemap, Sunburst, Histogram, Box & Whisker, Pareto) with full schema-valid `style*.xml` and `colors*.xml` parts, native editable Office KPI Cards / Delta Badges / Bullet Gauges / Sparkline Cards / Heatmaps, and optional 300-DPI `matplotlib` static fallbacks (Sankey, Violin, Network, Marimekko).
+  - Enforces **Excel-First Calculation Integrity** with dual `embedded` and `linked_excel` (`<c:externalData>` / `<cx:externalData>` + live refresh/relink/break) modes, rejecting formula strings inside Word/PPT chart sheets.
+  - Covers in-place `change_type`, `switch_row_column`, primary/secondary axis configuration, Chart Elements (`+`), non-destructive Chart Filters (including hierarchical `hierarchy_levels` slicing), Word inline/floating layout & captions, PowerPoint slide alignment/z-order, and high-DPI PNG/PDF chart export.
+- **Executive Studio Design System & 12-Color `executive_petrol` Default Theme (`src/charts/design_system.py`, `src/controllers/excel/charts_tables.py`):**
+  - Ships curated studio themes (`executive_petrol` default with 12 WCAG-readable Deep Ocean Teal, Champagne Bronze & architectural mineral colors, plus `executive_navy`, `mckinsey_blue`, `bcg_teal`, `bain_crimson`, `modern_editorial`, `ibcs_monochrome`, and optional `colorblind_safe`).
+  - Added executive styling and optional `theme` parameter to Excel's `create_chart` (supporting stacked/100% column & bar, horizontal bars, doughnut with `holeSize=62` and slice fills, area, scatter with circle markers, line markers/smooth, clean white cards with hairline borders, and automatic single-series legend suppression).
+- **Boardroom Word & PowerPoint Capabilities & Lossless OOXML Preservation (`src/utils/ooxml_preserve.py`, `word_controller.py`, `powerpoint_controller.py`, `word_bridge.py`, `ppt_bridge.py`):**
+  - Added lossless OOXML part/relationship/content-type preservation for `.docx` and `.pptx` round-trips, `add_image_to_document`, `configure_document_layout` (Portrait/Landscape sections, headers/footers, dynamic `PAGE`/`NUMPAGES` fields, cover-page suppression), `add_document_reference` (TOC, TOF, `SEQ` captions), inline mixed bold/italic formatting, KPI callout boxes, accounting subtotal/total table styling, `word_live_update_fields`, and PowerPoint slide/chart PNG/JPG/PDF export.
+
+### Fixed & Hardened
+- **Office 365 for Mac `chartEx` & Word Strict OOXML Compatibility (`ooxml_chartex.py`, `ooxml_classic.py`, `word_charts.py`, `ppt_charts.py`):**
+  - Upgraded Word `compatibilityMode` unconditionally to `"15"`, enforced strict ECMA-376 child ordering on `w:p`, `w:pPr`, `w:tcPr`, `w:tcBorders`, and `w:tcMar`, attached mandatory companion `style*.xml`/`colors*.xml` parts with explicit theme `<a:latin>` font stamping, aligned `<cx:binCount val="..."/>`, `<cx:binSize val="..."/>`, `<cx:axisId val="..."/>`, `<cx:numDim type="size">`, and Pareto `ownerIdx="0"`/`<cx:units unit="percentage"/>` with live Office 365 for Mac builds, and stored `chartEx` metadata on `wp:docPr/@descr` / `p:cNvPr/@descr`.
+  - Eliminated title/legend collisions on `chartEx` charts (bottom default legend + auto-centered title when `legend_position="top"`), placed Combo primary bar labels cleanly at `inEnd` with auto-contrast text, switched Treemap defaults to overlapping parent labels with crisp white inner text (preserving dark ink on `banner` layout), and guarded Combo secondary line color selection against `highlight_series` and 2-bar theme collisions.
+- **Unified `v3.6.0` Release, Settings Apps & Skill Sync:**
+  - Synced all code, plugin manifests (`Sjr Excel 365 Mac MCP (v3.6.0)`, `Sjr Word and PPT 365 MCP (v3.6.0)`), Antigravity Settings Apps (`CHARTS` profile selectors + updated `TOOL_COUNT_MAP`), `init_workspace.py`, `SYSTEM_PROMPT.md` (`theme="executive_petrol"`), `boardroom-brief-generator` (`3.6.0A`), and documentation to `v3.6.0`, verified with **165 passing tests** and `0` MCP static audit P0/P1 findings.
+
+---
+
 ## [v3.5.0] - 2026-12-22
 
 ### Added

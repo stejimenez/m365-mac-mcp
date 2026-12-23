@@ -1240,3 +1240,158 @@ class AppleScriptWordMixin:
             "save_changes": save_changes,
             "method": "applescript",
         }
+
+    async def update_word_fields(
+        self,
+        document_name: Optional[str] = None,
+        file_path: Optional[str] = None,
+        save_after: bool = True,
+        close_if_opened: bool = True,
+    ) -> Dict[str, Any]:
+        """Recalculate all TOCs, Tables of Figures/Tables, and fields in live Microsoft Word."""
+        target_name = document_name or ""
+        opened_here = False
+        if file_path and str(file_path).strip():
+            resolved = resolve_file_path(file_path, must_exist=True, extensions=[".docx", ".doc", ".dotx"])
+            if save_after:
+                self._verify_live_inplace_write_path(str(resolved), "word_live_update_fields")
+            open_res = await self.open_word_file(str(resolved), read_only=False, activate=False)
+            target_name = str(open_res.get("document_name") or "")
+            was_already_open = bool(open_res.get("already_open"))
+            opened_here = not was_already_open
+            if was_already_open and not open_res.get("saved", True) and save_after:
+                raise RuntimeError(
+                    f"File '{target_name}' is currently open in Microsoft Word with unsaved manual changes. "
+                    "Save in Word first (Cmd+S or word_live_save) before running word_live_update_fields."
+                )
+
+        try:
+            if save_after:
+                await self._assert_live_word_inplace_write_allowed(target_name or None)
+
+            bg_mode = get_background_mode()
+            script = """
+        on run argv
+            set targetName to item 1 of argv
+            set saveOpt to (item 2 of argv) is "true"
+            set bgMode to item 3 of argv
+            set us to character id 31
+            set prevFrontApp to ""
+            set wasFrontmost to false
+            if bgMode is not "off" then
+                tell application "System Events"
+                    try
+                        set prevFrontApp to (name of first application process whose frontmost is true) as text
+                        if prevFrontApp is "Microsoft Word" then set wasFrontmost to true
+                    end try
+                end tell
+            end if
+            set tocCount to 0
+            set tofCount to 0
+            set fldCount to 0
+            set docNameOut to ""
+            tell application "Microsoft Word"
+                if targetName is "" then
+                    try
+                        set targetDoc to active document
+                    on error
+                        error "No open Word documents"
+                    end try
+                else
+                    set targetDoc to document targetName
+                end if
+                set docNameOut to name of targetDoc
+                try
+                    set tocList to tables of contents of targetDoc
+                    repeat with t in tocList
+                        try
+                            update t
+                            set tocCount to tocCount + 1
+                        end try
+                    end repeat
+                end try
+                try
+                    set tofList to tables of figures of targetDoc
+                    repeat with tf in tofList
+                        try
+                            update tf
+                            set tofCount to tofCount + 1
+                        end try
+                    end repeat
+                end try
+                try
+                    set fList to fields of targetDoc
+                    repeat with f in fList
+                        try
+                            update field f
+                            set fldCount to fldCount + 1
+                        end try
+                    end repeat
+                end try
+                try
+                    set secList to sections of targetDoc
+                    repeat with s in secList
+                        repeat with hfType in {header footer primary, header footer first page, header footer even pages}
+                            try
+                                set hdr to get header s index hfType
+                                repeat with hfField in (fields of (text object of hdr))
+                                    try
+                                        update field hfField
+                                        set fldCount to fldCount + 1
+                                    end try
+                                end repeat
+                            end try
+                            try
+                                set ftr to get footer s index hfType
+                                repeat with ffField in (fields of (text object of ftr))
+                                    try
+                                        update field ffField
+                                        set fldCount to fldCount + 1
+                                    end try
+                                end repeat
+                            end try
+                        end repeat
+                    end repeat
+                end try
+                if saveOpt then
+                    save targetDoc
+                end if
+            end tell
+            if bgMode is not "off" and (not wasFrontmost) and prevFrontApp is not "" then
+                tell application "System Events"
+                    try
+                        if (name of first application process whose frontmost is true) is "Microsoft Word" then
+                            set frontmost of process prevFrontApp to true
+                        end if
+                    end try
+                end tell
+            end if
+            return docNameOut & us & (tocCount as text) & us & (tofCount as text) & us & (fldCount as text)
+        end run
+        """
+            raw = await self.execute_applescript(
+                script,
+                args=[target_name, "true" if save_after else "false", bg_mode],
+                timeout=45.0,
+            )
+        finally:
+            if opened_here and close_if_opened and target_name:
+                try:
+                    await self.close_word_document(document_name=target_name, save_changes="no")
+                except Exception as exc:
+                    logger.debug(f"Cleanup close_word_document skipped for '{target_name}': {exc}")
+
+        parts = str(raw or "").split("\x1f")
+        doc_name_out = parts[0] if len(parts) > 0 else target_name
+        toc_cnt = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
+        tof_cnt = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
+        fld_cnt = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
+        return {
+            "status": "success",
+            "document_name": doc_name_out,
+            "toc_updated": toc_cnt,
+            "tof_updated": tof_cnt,
+            "fields_updated": fld_cnt,
+            "saved": bool(save_after),
+            "method": "applescript",
+        }
