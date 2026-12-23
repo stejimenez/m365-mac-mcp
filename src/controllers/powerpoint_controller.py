@@ -22,7 +22,7 @@ from pptx.util import Inches, Pt
 
 from charts.ppt_charts import PowerPointChartManager
 from integrations.applescript_bridge import AppleScriptBridge
-from utils.config import DEFAULT_CONFIG, get_temp_root, open_office_template, resolve_template_path
+from utils.config import DEFAULT_CONFIG, get_temp_root, open_office_template, resolve_template_with_profile
 from utils.handle_store import HandleLockMixin
 from utils.logger import setup_logger
 from utils.ooxml_preserve import reconcile_ooxml_package, snapshot_ooxml_package
@@ -129,7 +129,9 @@ class PowerPointController(HandleLockMixin):
         self,
         title: str,
         theme: str = "default",
-        template_path: Optional[str] = None
+        template_path: Optional[str] = None,
+        template_profile: Optional[str] = None,
+        working_dir: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Create a new PowerPoint presentation.
         
@@ -137,6 +139,8 @@ class PowerPointController(HandleLockMixin):
             title: Presentation title
             theme: Theme name or path
             template_path: Optional template file path
+            template_profile: Optional template profile id or name override
+            working_dir: Optional workspace directory for profile matching
             
         Returns:
             Dict with presentation metadata
@@ -148,10 +152,12 @@ class PowerPointController(HandleLockMixin):
             eff_template = template_path
             if not eff_template and isinstance(theme, str) and theme.strip().lower().endswith((".pptx", ".potx")):
                 eff_template = theme.strip()
-            resolved_template = resolve_template_path(
+            resolved_template, matched_profile = resolve_template_with_profile(
                 eff_template,
                 default_env_var="M365_MCP_PPT_TEMPLATE",
                 allowed_extensions=(".pptx", ".potx"),
+                template_profile=template_profile,
+                working_dir=working_dir,
             )
             if resolved_template is not None:
                 tpl_src = await asyncio.to_thread(open_office_template, resolved_template)
@@ -200,6 +206,8 @@ class PowerPointController(HandleLockMixin):
             }
             if resolved_template is not None:
                 presentation_data["template_used"] = str(resolved_template)
+            if matched_profile is not None:
+                presentation_data["template_profile"] = matched_profile["name"]
             
             self.active_presentations[presentation_id] = {
                 "metadata": presentation_data,

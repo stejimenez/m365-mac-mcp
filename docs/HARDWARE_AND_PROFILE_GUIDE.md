@@ -20,7 +20,7 @@ This guide provides realistic, benchmark-grounded recommendations for pairing **
 | **Safe Context Length** | `16,384` *(9B)* / `12,288` *(14B)* | `32,768` | `65,536` – `131,072` |
 | **KV Cache Quantization** | **Required:** `K=Q8_0, V=Q8_0` | **Recommended:** `K=Q8_0, V=Q8_0` | Optional (`FP16` or `Q8_0`) |
 | **Reasoning Budget** | `1024` (`Preserve Thinking = OFF`) | `1536–2048` (`Preserve Thinking = OFF`) | `2048` (`Preserve Thinking = OFF`, `Presence Penalty = 0.2`) |
-| **System Prompt** | **v3.6.0 + 2-Phase Chunking** | **v3.6.0 Full** ([`SYSTEM_PROMPT.md`](../Sample%20Model%20Config/SYSTEM_PROMPT.md)) | **v3.6.0 Full** ([`SYSTEM_PROMPT.md`](../Sample%20Model%20Config/SYSTEM_PROMPT.md)) |
+| **System Prompt** | **v3.6.1 + 2-Phase Chunking** | **v3.6.1 Full** ([`SYSTEM_PROMPT.md`](../Sample%20Model%20Config/SYSTEM_PROMPT.md)) | **v3.6.1 Full** ([`SYSTEM_PROMPT.md`](../Sample%20Model%20Config/SYSTEM_PROMPT.md)) |
 | **Expected Decode Speed** | **~20–32 tok/s** *(9B)* / ~12–16 *(14B)* | **~20–30 tok/s** *(35B MoE)* / **35–50** *(gpt-oss-20b)* | **~22–32 tok/s** *(`Q6_K`)* / **~18–26** *(`Q8_0`)* |
 | **Hallucination / Loop Risk** | **Moderate** *(mitigated by chunking + Formula Guard)* | **Low–Moderate** | **Very Low** *(`Q6_K`/`Q8_0` + MCP `cell_map` & live skill loader)* |
 
@@ -35,7 +35,7 @@ This guide provides realistic, benchmark-grounded recommendations for pairing **
 
 ### Tier 2 — 32 GB Unified Memory (M4 / M4 Pro or Better)
 - **Memory Reality:** **~24–26 GB** available for weights + KV cache (~273 GB/s bandwidth on M4 Pro).
-- **Best Setup:** **`Qwen3.6 35B A3B`** (MLX 4-bit or `Q4_K_M`, ~19.5–20.5 GB) + `M365_MCP_PROFILE=EXCEL,COMPACT` (or `EXCEL`) + `Context = 32768` + `K/V = Q8_0` + `Reasoning Budget = 1536–2048` + **v3.6.0 Full**.
+- **Best Setup:** **`Qwen3.6 35B A3B`** (MLX 4-bit or `Q4_K_M`, ~19.5–20.5 GB) + `M365_MCP_PROFILE=EXCEL,COMPACT` (or `EXCEL`) + `Context = 32768` + `K/V = Q8_0` + `Reasoning Budget = 1536–2048` + **v3.6.1 Full**.
 - **Alternatives:**
   - **`gpt-oss-20b`** (21B total / 3.6B active MoE, ~12–14 GB): Fastest tool caller (~35–50 tok/s) with huge KV headroom (32K–64K context).
   - **`Devstral Small 24B`** (4-bit, ~14–15 GB): Strongest specialist for heavy Excel VBA / Python automation.
@@ -45,7 +45,7 @@ This guide provides realistic, benchmark-grounded recommendations for pairing **
 
 ### Tier 3 — 64 GB Unified Memory (M4 Pro / M4 Max or Better) — *Verified Reference*
 - **Memory Reality:** **~54–56 GB** available; zero swap pressure even with Excel, Word, PowerPoint, Bionic, and 65K–128K context open together.
-- **Best Setup (Verified on Mac mini M4 Pro 64 GB):** **`Qwen3.6 35B A3B — GGUF Q6_K` (~29 GB, fastest) or `Q8_0` (~38 GB, lossless)** + `M365_MCP_PROFILE=EXCEL,COMPACT` (or `FULL`) + `Context = 65536` + `Flash Attention = ON` + `Unified + GPU KV Cache = ON` + `Reasoning Budget = 2048` + `Preserve Thinking = OFF` + `Repeat Penalty = Off` + `Presence Penalty = 0.2` + **v3.6.0 Full** (see [`Sample Model Config/`](../Sample%20Model%20Config/)).
+- **Best Setup (Verified on Mac mini M4 Pro 64 GB):** **`Qwen3.6 35B A3B — GGUF Q6_K` (~29 GB, fastest) or `Q8_0` (~38 GB, lossless)** + `M365_MCP_PROFILE=EXCEL,COMPACT` (or `FULL`) + `Context = 65536` + `Flash Attention = ON` + `Unified + GPU KV Cache = ON` + `Reasoning Budget = 2048` + `Preserve Thinking = OFF` + `Repeat Penalty = Off` + `Presence Penalty = 0.2` + **v3.6.1 Full** (see [`Sample Model Config/`](../Sample%20Model%20Config/)).
 - **Hallucination / Loop Profile (Very Low):** `Q6_K`/`Q8_0` MoE eliminates 4-bit drift on nested JSON (`batch_format_workbook`, `batch_write_ranges`) and multi-sheet formulas while keeping interactive MoE speed.
 
 > **GGUF (`llama.cpp`) vs. MLX (`oMLX`) Tip:** For **multi-turn MCP tool-calling in Bionic / LM Studio**, prefer **GGUF (`llama.cpp`)** — it delivers more reliable tool-call parsing, faster multi-turn prompt-cache prefill, and unlocks **`Reasoning Budget`** caps (`1024–2048`) so models stay concise and responsive.
@@ -68,7 +68,7 @@ Every `M365_MCP_PROFILE` value is **case-insensitive** and composable (comma-sep
 
 ### Complete Profile Comparison (Measured on `m365-mac-mcp`)
 
-| `M365_MCP_PROFILE` | Tools | Schema Tokens | Turn-1 Static Prefix *(+ v3.6.0 + 9 Skills)* | Supported Finance Skills | Min Recommended RAM | Tool-Confusion / Loop Risk |
+| `M365_MCP_PROFILE` | Tools | Schema Tokens | Turn-1 Static Prefix *(+ v3.6.1 + 9 Skills)* | Supported Finance Skills | Min Recommended RAM | Tool-Confusion / Loop Risk |
 | --- | --- | --- | --- | --- | --- | --- |
 | **`excel,compact`** *(Recommended)* | **26** | **~2.8K** | **~4.2K** | **All 8 Excel Skills** (`financial-statement-extractor`, `historical-3stmt-rebuilder`, `wall-street-formatter`, `model-auditor`, `live-what-if-runner`, `three-statement-projector`, `capex-project-analyzer`, `dcf-investment-template-builder`) | **16 GB+** | **Lowest**: 1 unambiguous batch tool per job |
 | **`excel`** | **53** | **~5.4K** | **~6.8K** | All 8 Excel Skills + `excel_live_recalc_and_save` + `excel_live_test_scenarios` + single-op/legacy tools (`format_worksheet`, `format_range`, `apply_cell_style`, `excel_live_custom_views`, `excel_view_capabilities`) | **32 GB+** | **Low-Moderate**: overlapping single vs. batch tools |

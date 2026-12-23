@@ -48,7 +48,7 @@ from controllers.powerpoint_controller import PowerPointController
 from controllers.word_controller import WordController
 from integrations.applescript.base import FocusCollisionError
 from integrations.applescript_bridge import AppleScriptBridge
-from utils.config import Config
+from utils.config import Config, match_template_profile
 from utils.handle_store import HandleLockMixin
 from utils.logger import setup_logger
 from utils.validators import (
@@ -852,6 +852,8 @@ async def create_document(
     template_path: Optional[str] = None,
     add_title_heading: bool = False,
     open_in_word: bool = False,
+    template_profile: Optional[str] = None,
+    working_dir: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Create a new Word document (.docx) for file-level editing. Parent directories are auto-created on save_document."""
     try:
@@ -860,6 +862,8 @@ async def create_document(
             template_path=template_path,
             add_title_heading=add_title_heading,
             open_in_word=open_in_word,
+            template_profile=template_profile,
+            working_dir=working_dir,
         )
     except Exception as exc:
         return _error_response("create_document", exc)
@@ -1804,6 +1808,8 @@ async def create_workbook(
     include_title_header: bool = False,
     open_in_excel: bool = False,
     header_metadata: Optional[Dict[str, Any]] = None,
+    template_profile: Optional[str] = None,
+    working_dir: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Create a new Excel workbook (.xlsx). Pass sheet_names=['IS','BS','CF'] to create multiple tabs in one call. Optional header_metadata={'entity':'Company/Project','period':'Years 0-6','currency':'USD','magnitude':'auto'} auto-writes a 4-line institutional header block (Rows 1-4; tables start at Row 6) with Smart Magnitude scaling ($/$1,000's/$M/$B)."""
     try:
@@ -1815,6 +1821,8 @@ async def create_workbook(
             include_title_header=include_title_header,
             open_in_excel=open_in_excel,
             header_metadata=header_metadata,
+            template_profile=template_profile,
+            working_dir=working_dir,
         )
     except Exception as exc:
         return _error_response("create_workbook", exc)
@@ -2928,12 +2936,18 @@ async def create_presentation(
     title: str,
     theme: str = "default",
     template_path: Optional[str] = None,
+    template_profile: Optional[str] = None,
+    working_dir: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Create a new PowerPoint presentation (.pptx). Parent directories are auto-created on save_presentation."""
     try:
         return sanitize_for_json(
             await powerpoint.create_presentation(
-                title=title, theme=theme, template_path=template_path
+                title=title,
+                theme=theme,
+                template_path=template_path,
+                template_profile=template_profile,
+                working_dir=working_dir,
             )
         )
     except Exception as exc:
@@ -3335,6 +3349,12 @@ async def check_office_status(
         }
         if active_proj_dir is not None:
             profile_info["active_project_dir"] = str(active_proj_dir)
+        try:
+            active_tpl_profile = match_template_profile(working_dir=active_proj_dir)
+            if active_tpl_profile is not None:
+                profile_info["active_template_profile"] = active_tpl_profile["name"]
+        except (PermissionError, ValueError, OSError) as tpl_exc:
+            profile_info["template_profiles_error"] = str(tpl_exc)
         if default_out is not None:
             profile_info["default_output_dir"] = str(default_out)
         if blocked_dirs:

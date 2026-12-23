@@ -134,22 +134,38 @@ class ExcelIOMixin:
         include_title_header: bool = False,
         open_in_excel: bool = False,
         header_metadata: Optional[Dict[str, Any]] = None,
+        template_profile: Optional[str] = None,
+        working_dir: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Create a new Excel workbook (.xlsx), optionally with multiple worksheets & 4-line institutional headers."""
         self._evict_if_needed()
         workbook_id = str(uuid.uuid4())
         keep_vba = False
 
-        if template_path:
-            from utils.config import assert_safe_zip_size, resolve_template_path
+        from utils.config import assert_safe_zip_size, match_template_profile, resolve_template_with_profile
 
-            tpl = resolve_template_path(
+        tpl: Optional[Path] = None
+        matched_profile: Optional[Dict[str, Any]] = None
+        try:
+            tpl, matched_profile = resolve_template_with_profile(
                 template_path,
-                default_env_var="",
+                default_env_var="M365_MCP_EXCEL_TEMPLATE",
                 allowed_extensions=(".xlsx", ".xlsm", ".xltx"),
-            ) or resolve_file_path(
-                template_path, must_exist=True, extensions=[".xlsx", ".xlsm", ".xltx"]
+                template_profile=template_profile,
+                working_dir=working_dir,
             )
+        except FileNotFoundError:
+            if (
+                template_path
+                and match_template_profile(working_dir=working_dir, template_profile=template_profile) is None
+            ):
+                tpl = resolve_file_path(
+                    template_path, must_exist=True, extensions=[".xlsx", ".xlsm", ".xltx"]
+                )
+            else:
+                raise
+
+        if tpl is not None:
             assert_safe_zip_size(tpl)
             keep_vba = tpl.suffix.lower() == ".xlsm"
             wb, _ = await asyncio.to_thread(
@@ -271,6 +287,10 @@ class ExcelIOMixin:
             "opened_in_excel": opened_in_app,
             "created_at": time.time(),
         }
+        if tpl is not None:
+            metadata["template_used"] = str(tpl)
+        if matched_profile is not None:
+            metadata["template_profile"] = matched_profile["name"]
         if resolved_header_meta is not None:
             metadata["header_metadata"] = resolved_header_meta
             metadata["table_start_row"] = 6

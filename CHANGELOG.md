@@ -9,6 +9,25 @@ This project follows [Semantic Versioning (`MAJOR.MINOR.PATCH`)](https://semver.
 
 ---
 
+## [v3.6.1] - 2026-12-23
+
+### Added
+- **Opt-In Multi-Workspace Template Profiles (`src/utils/config.py`, `src/controllers/`, `src/m365_mac_mcp_server.py`):**
+  - Added `M365_MCP_TEMPLATE_PROFILES_FILE` (default `~/.gemini/config/m365_template_profiles.json`, never auto-created) and `ServerConfig.excel_template` (`M365_MCP_EXCEL_TEMPLATE`) for per-workspace corporate template isolation across Word (`.dotx`/`.docx`), PowerPoint (`.potx`/`.pptx`), and Excel (`.xltx`/`.xlsx`/`.xlsm`).
+  - Added optional `template_profile` and `working_dir` parameters to `create_document`, `create_presentation`, and `create_workbook`, plus `active_template_profile` (and safe `template_profiles_error` reporting) in `check_office_status`.
+  - Enforces strict isolation: when a workspace matches a profile, blank template fields stay blank instead of falling back to global `M365_MCP_*_TEMPLATE` settings, and relative template paths cannot escape the matched profile's `templates_dir`.
+- **Shared Template Profiles Editor in Antigravity Settings MCP Apps (`antigravity/plugins/*/app/`):**
+  - Added `discover_template_files` (read-only) and `save_template_profiles` (atomic `0600` JSON writes with `.bak` rotation and symlink/system-path guards) to both `Sjr Excel 365 Mac MCP` and `Sjr Word and PPT 365 MCP` left-panel Settings Apps.
+  - Added [tests/test_template_profiles.py](tests/test_template_profiles.py) covering longest-prefix and glob matching, strict isolation, controller/status integration, plugin parity, and audit regressions.
+
+### Fixed & Hardened
+- **Wildcard Specificity & Globstar Matching (`src/utils/config.py`):** Ranked workspace patterns by literal specificity first so broad wildcards (`/work/*/*`) cannot hijack exact entity profiles (`/work/acme`), and added zero-directory matching for `**` globs.
+- **Fail-Closed Profiles Loading (`src/utils/config.py`, `src/m365_mac_mcp_server.py`):** Raised explicit `ValueError` when an existing `m365_template_profiles.json` contains invalid JSON, malformed schema, or points to a directory instead of silently falling back to global templates, while keeping `check_office_status` healthy.
+- **Settings UI & Validator Safety (`antigravity/plugins/*/app/`):** Blocked relative `..` segments and unset `templates_dir` on relative profile templates, guarded directory targets before writing `mcp_config.json` with atomic temp cleanup, filtered `~$` lockfiles in Word/PPT global template discovery, prevented stale profile-list overwrites when switching `Shared Profiles File`, and preserved `templateProfiles.error` banners after Save/Reload.
+- **Unified `v3.6.1` Sync:** Synced all code, plugin manifests (`Sjr Excel 365 Mac MCP (v3.6.1)`, `Sjr Word and PPT 365 MCP (v3.6.1)`), Antigravity Settings Apps, `init_workspace.py`, system prompt headers, and docs to `v3.6.1`, verified with **169 passing tests** and `0` MCP static audit P0/P1 findings.
+
+---
+
 ## [v3.6.0] - 2026-12-23
 
 ### Added

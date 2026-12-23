@@ -157,6 +157,63 @@
     border-color: var(--color-border-danger, #fecaca);
   }
   .note { font-size: 11.5px; color: var(--color-text-secondary, #64748b); }
+  .prof-panel { margin-top: 10px; display: flex; flex-direction: column; gap: 10px; }
+  .prof-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .prof-list { display: flex; flex-direction: column; gap: 8px; }
+  .prof-empty {
+    font-size: 12px;
+    color: var(--color-text-secondary, #64748b);
+    padding: 10px;
+    border: 1px dashed var(--color-border-primary, #cbd5e1);
+    border-radius: 6px;
+  }
+  .prof-item {
+    background: var(--color-background-primary, #ffffff);
+    border: 1px solid var(--color-border-primary, #cbd5e1);
+    border-radius: 6px;
+    padding: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .prof-item-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .prof-title { display: flex; align-items: center; gap: 6px; font-weight: 700; font-size: 12.5px; }
+  .prof-btns { display: flex; gap: 6px; }
+  button.sm { padding: 4px 9px; font-size: 11.5px; }
+  button.danger { color: #b91c1c; border-color: rgba(185, 28, 28, 0.35); }
+  .prof-meta { font-size: 11.5px; color: var(--color-text-secondary, #64748b); display: flex; flex-direction: column; gap: 3px; }
+  .ws-chips { display: flex; flex-wrap: wrap; gap: 5px; }
+  .ws-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    padding: 2px 7px;
+    border-radius: 4px;
+    background: var(--color-background-tertiary, #e2e8f0);
+    color: var(--color-text-secondary, #334155);
+  }
+  .ws-chip button {
+    padding: 0 3px;
+    border: none;
+    background: transparent;
+    color: inherit;
+    font-size: 12px;
+    line-height: 1;
+  }
+  .prof-editor {
+    background: var(--color-background-primary, #ffffff);
+    border: 1px solid var(--color-border-primary, #94a3b8);
+    border-radius: 8px;
+    padding: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .prof-editor[hidden] { display: none; }
+  .inline-row { display: flex; gap: 6px; align-items: center; }
+  .inline-row > *:first-child { flex: 1; min-width: 0; }
 </style>
 </head>
 <body>
@@ -292,6 +349,77 @@
           </div>
         </div>
       </details>
+
+      <details class="adv-details" id="profiles-details">
+        <summary>Multi-Workspace Template Profiles (Optional)</summary>
+        <div class="prof-panel">
+          <div class="note">
+            Map workspace folders or glob patterns to isolated template sets. When a workspace matches a profile, blank template fields create blank files with strict isolation (never falling back to global defaults).
+          </div>
+          <div class="field">
+            <label for="f-profiles-file"><span>Shared Profiles File</span><span class="env-code">M365_MCP_TEMPLATE_PROFILES_FILE</span></label>
+            <select id="f-profiles-file"></select>
+            <input id="f-profiles-file-custom" class="custom-input" type="text" placeholder="/path/to/m365_template_profiles.json" hidden/>
+          </div>
+          <div class="prof-head">
+            <span id="prof-file-label" class="subpath"></span>
+            <button id="btn-prof-add" class="sm" type="button">+ Add Profile</button>
+          </div>
+          <div id="prof-list" class="prof-list"></div>
+
+          <div id="prof-editor" class="prof-editor" hidden>
+            <div class="prof-head">
+              <strong id="prof-editor-title">Add Template Profile</strong>
+              <span class="note">Strict profile isolation applies when matched.</span>
+            </div>
+            <div class="grid">
+              <div class="field full">
+                <label for="pe-name"><span>Profile Name</span><span class="env-code">name</span></label>
+                <input id="pe-name" type="text" placeholder="Entity A"/>
+              </div>
+
+              <div class="field full">
+                <label for="pe-ws-pick"><span>Workspace Paths / Glob Prefixes</span><span class="env-code">workspace_paths</span></label>
+                <div id="pe-ws-chips" class="ws-chips"></div>
+                <div class="inline-row">
+                  <select id="pe-ws-pick"></select>
+                  <button id="btn-pe-ws-add" class="sm" type="button">Add Path</button>
+                </div>
+                <input id="pe-ws-custom" class="custom-input" type="text" placeholder="/path/to/projects/client-*" hidden/>
+              </div>
+
+              <div class="field full">
+                <label for="pe-tpl-dir"><span>Templates Directory</span><span class="env-code">templates_dir</span></label>
+                <div class="inline-row">
+                  <select id="pe-tpl-dir"></select>
+                  <button id="btn-pe-scan" class="sm" type="button">Scan</button>
+                </div>
+                <input id="pe-tpl-dir-custom" class="custom-input" type="text" placeholder="/path/to/templates" hidden/>
+              </div>
+
+              <div class="field">
+                <label for="pe-word-tpl"><span>Default Word Template</span><span class="env-code">.dotx / .docx</span></label>
+                <select id="pe-word-tpl"></select>
+                <input id="pe-word-tpl-custom" class="custom-input" type="text" placeholder="Letterhead.dotx" hidden/>
+              </div>
+              <div class="field">
+                <label for="pe-ppt-tpl"><span>Default PowerPoint Template</span><span class="env-code">.potx / .pptx</span></label>
+                <select id="pe-ppt-tpl"></select>
+                <input id="pe-ppt-tpl-custom" class="custom-input" type="text" placeholder="Deck.potx" hidden/>
+              </div>
+              <div class="field full">
+                <label for="pe-excel-tpl"><span>Default Excel Template</span><span class="env-code">.xltx / .xlsx</span></label>
+                <select id="pe-excel-tpl"></select>
+                <input id="pe-excel-tpl-custom" class="custom-input" type="text" placeholder="Workbook.xltx" hidden/>
+              </div>
+            </div>
+            <div class="actions">
+              <button id="btn-pe-cancel" class="sm" type="button">Cancel</button>
+              <button id="btn-pe-save" class="sm primary" type="button">Save Profile (0600)</button>
+            </div>
+          </div>
+        </div>
+      </details>
     </section>
 
     <div class="actions">
@@ -310,7 +438,7 @@
 
   const PROTOCOL_VERSION = "2026-01-26";
   const RAW_VERSION = "{{VERSION}}";
-  const APP_VERSION = RAW_VERSION.indexOf("VERSION") === -1 ? RAW_VERSION : "3.6.0";
+  const APP_VERSION = RAW_VERSION.indexOf("VERSION") === -1 ? RAW_VERSION : "3.6.1";
   const CUSTOM_SENTINEL = "__custom__";
 
   const TOOL_COUNTS = {
@@ -442,6 +570,12 @@
 
   let hasInitialState = false;
   let installed = false;
+  let lastDiscovery = {};
+  let profileList = [];
+  let loadedProfilesFile = "";
+  let templatesByDir = {};
+  let editingProfileIndex = -1;
+  let editorWsPaths = [];
 
   const OPTIONS = {
     mode: [
@@ -597,10 +731,286 @@
       ["f-ppt-tpl", "f-ppt-tpl-custom"],
       ["f-output-dir", "f-output-dir-custom"],
       ["f-temp-dir", "f-temp-dir-custom"],
-      ["f-blocked-dirs", "f-blocked-dirs-custom"]
+      ["f-blocked-dirs", "f-blocked-dirs-custom"],
+      ["f-profiles-file", "f-profiles-file-custom"],
+      ["pe-ws-pick", "pe-ws-custom"],
+      ["pe-tpl-dir", "pe-tpl-dir-custom"],
+      ["pe-word-tpl", "pe-word-tpl-custom"],
+      ["pe-ppt-tpl", "pe-ppt-tpl-custom"],
+      ["pe-excel-tpl", "pe-excel-tpl-custom"]
     ]) bindCustom(s, i);
 
     for (const id of ["f-mode", "f-profile", "f-enable-as"]) $(id).addEventListener("change", updateToolBadge);
+    $("btn-prof-add").addEventListener("click", () => openProfileEditor(-1));
+    $("btn-pe-cancel").addEventListener("click", closeProfileEditor);
+    $("btn-pe-save").addEventListener("click", saveProfileFromEditor);
+    $("btn-pe-ws-add").addEventListener("click", addWorkspacePathFromPicker);
+    $("btn-pe-scan").addEventListener("click", () => scanEditorTemplatesDir(true));
+    $("pe-tpl-dir").addEventListener("change", () => {
+      if ($("pe-tpl-dir").value !== CUSTOM_SENTINEL) scanEditorTemplatesDir(false);
+    });
+    $("pe-tpl-dir-custom").addEventListener("blur", () => scanEditorTemplatesDir(false));
+  }
+
+  function renderEditorWsChips() {
+    const host = $("pe-ws-chips");
+    host.innerHTML = "";
+    if (!editorWsPaths.length) {
+      const hint = document.createElement("span");
+      hint.className = "note";
+      hint.textContent = "No workspace paths added yet.";
+      host.appendChild(hint);
+      return;
+    }
+    editorWsPaths.forEach((p, idx) => {
+      const chip = document.createElement("span");
+      chip.className = "ws-chip";
+      const txt = document.createElement("span");
+      txt.textContent = p;
+      const rm = document.createElement("button");
+      rm.type = "button";
+      rm.textContent = "x";
+      rm.title = "Remove workspace path";
+      rm.addEventListener("click", () => {
+        editorWsPaths.splice(idx, 1);
+        renderEditorWsChips();
+      });
+      chip.appendChild(txt);
+      chip.appendChild(rm);
+      host.appendChild(chip);
+    });
+  }
+
+  function addWorkspacePathFromPicker() {
+    const val = readSmart("pe-ws-pick", "pe-ws-custom");
+    if (!val) return;
+    if (!editorWsPaths.includes(val)) {
+      editorWsPaths.push(val);
+      renderEditorWsChips();
+    }
+    if ($("pe-ws-pick").value === CUSTOM_SENTINEL) {
+      $("pe-ws-custom").value = "";
+    }
+  }
+
+  function populateProfileTemplateSelects(tplDir, curWord, curPpt, curExcel) {
+    const found = templatesByDir[tplDir] || { word: [], ppt: [], excel: [] };
+    const wOpts = [["", "Blank (Strict Isolation)"]];
+    for (const fn of (found.word || [])) wOpts.push([fn, fn]);
+    const pOpts = [["", "Blank (Strict Isolation)"]];
+    for (const fn of (found.ppt || [])) pOpts.push([fn, fn]);
+    const eOpts = [["", "Blank (Strict Isolation)"]];
+    for (const fn of (found.excel || [])) eOpts.push([fn, fn]);
+
+    populateSmart("pe-word-tpl", "pe-word-tpl-custom", wOpts, curWord || "", "Custom .dotx/.docx...");
+    populateSmart("pe-ppt-tpl", "pe-ppt-tpl-custom", pOpts, curPpt || "", "Custom .potx/.pptx...");
+    populateSmart("pe-excel-tpl", "pe-excel-tpl-custom", eOpts, curExcel || "", "Custom .xltx/.xlsx...");
+  }
+
+  async function scanEditorTemplatesDir(showFeedback) {
+    const tplDir = readSmart("pe-tpl-dir", "pe-tpl-dir-custom");
+    const curW = readSmart("pe-word-tpl", "pe-word-tpl-custom");
+    const curP = readSmart("pe-ppt-tpl", "pe-ppt-tpl-custom");
+    const curE = readSmart("pe-excel-tpl", "pe-excel-tpl-custom");
+    if (!tplDir) {
+      populateProfileTemplateSelects("", curW, curP, curE);
+      return;
+    }
+    try {
+      const res = await app.callServerTool({ name: "discover_template_files", arguments: { templates_dir: tplDir } });
+      const sc = (res && res.structuredContent) || {};
+      if (!res || res.isError || sc.ok === false) throw new Error(sc.error || "Scan failed.");
+      templatesByDir[tplDir] = { word: sc.word || [], ppt: sc.ppt || [], excel: sc.excel || [] };
+      populateProfileTemplateSelects(tplDir, curW, curP, curE);
+      if (showFeedback) {
+        const total = (sc.word || []).length + (sc.ppt || []).length + (sc.excel || []).length;
+        setStatus("info", `Scanned templates folder: found ${total} template file(s).`);
+      }
+    } catch (err) {
+      if (showFeedback) setStatus("error", err && err.message ? err.message : String(err));
+    }
+  }
+
+  function openProfileEditor(idx) {
+    editingProfileIndex = idx;
+    const isEdit = idx >= 0 && idx < profileList.length;
+    const prof = isEdit ? profileList[idx] : {
+      id: "", name: "", workspace_paths: [], templates_dir: "",
+      word_template: "", ppt_template: "", excel_template: ""
+    };
+    $("prof-editor-title").textContent = isEdit ? `Edit Profile: ${prof.name}` : "Add Template Profile";
+    $("pe-name").value = prof.name || "";
+    editorWsPaths = Array.isArray(prof.workspace_paths) ? prof.workspace_paths.slice() : [];
+    renderEditorWsChips();
+
+    const wsOpts = [["", "Select discovered workspace..."]];
+    for (const ws of (lastDiscovery.workspaces || [])) wsOpts.push([ws.path, ws.label]);
+    populateSmart("pe-ws-pick", "pe-ws-custom", wsOpts, "", "Custom path or glob (/path/to/projects/client-*)...");
+
+    const dirOpts = [["", "Unset (None)"]];
+    if (lastDiscovery.defaultTemplatesDir) dirOpts.push([lastDiscovery.defaultTemplatesDir, `Templates (${lastDiscovery.defaultTemplatesDir})`]);
+    for (const ws of (lastDiscovery.workspaces || [])) dirOpts.push([ws.path, ws.label]);
+    populateSmart("pe-tpl-dir", "pe-tpl-dir-custom", dirOpts, prof.templates_dir || "", "Custom templates directory...");
+
+    populateProfileTemplateSelects(prof.templates_dir || "", prof.word_template, prof.ppt_template, prof.excel_template);
+    $("prof-editor").hidden = false;
+    $("pe-name").focus();
+    if (prof.templates_dir && !templatesByDir[prof.templates_dir]) {
+      scanEditorTemplatesDir(false);
+    }
+  }
+
+  function closeProfileEditor() {
+    editingProfileIndex = -1;
+    $("prof-editor").hidden = true;
+  }
+
+  function renderProfileList() {
+    const host = $("prof-list");
+    host.innerHTML = "";
+    if (!profileList.length) {
+      const empty = document.createElement("div");
+      empty.className = "prof-empty";
+      empty.textContent = "No workspace profiles configured. Default template settings above apply to all workspaces.";
+      host.appendChild(empty);
+      return;
+    }
+    profileList.forEach((prof, idx) => {
+      const item = document.createElement("div");
+      item.className = "prof-item";
+
+      const top = document.createElement("div");
+      top.className = "prof-item-top";
+
+      const title = document.createElement("div");
+      title.className = "prof-title";
+      const nameSpan = document.createElement("span");
+      nameSpan.textContent = prof.name;
+      const idBadge = document.createElement("span");
+      idBadge.className = "badge";
+      idBadge.textContent = prof.id;
+      title.appendChild(nameSpan);
+      title.appendChild(idBadge);
+
+      const btns = document.createElement("div");
+      btns.className = "prof-btns";
+      const btnEdit = document.createElement("button");
+      btnEdit.type = "button";
+      btnEdit.className = "sm";
+      btnEdit.textContent = "Edit";
+      btnEdit.addEventListener("click", () => openProfileEditor(idx));
+      const btnDel = document.createElement("button");
+      btnDel.type = "button";
+      btnDel.className = "sm danger";
+      btnDel.textContent = "Delete";
+      btnDel.addEventListener("click", () => deleteProfileAt(idx));
+      btns.appendChild(btnEdit);
+      btns.appendChild(btnDel);
+
+      top.appendChild(title);
+      top.appendChild(btns);
+      item.appendChild(top);
+
+      if (prof.workspace_paths && prof.workspace_paths.length) {
+        const chips = document.createElement("div");
+        chips.className = "ws-chips";
+        for (const wp of prof.workspace_paths) {
+          const ch = document.createElement("span");
+          ch.className = "ws-chip";
+          ch.textContent = wp;
+          chips.appendChild(ch);
+        }
+        item.appendChild(chips);
+      }
+
+      const meta = document.createElement("div");
+      meta.className = "prof-meta";
+      const dirLine = document.createElement("div");
+      dirLine.textContent = `Templates Dir: ${prof.templates_dir || "(unset)"}`;
+      const tplLine = document.createElement("div");
+      tplLine.textContent =
+        `Word: ${prof.word_template || "Blank (Strict Isolation)"} | ` +
+        `PPT: ${prof.ppt_template || "Blank (Strict Isolation)"} | ` +
+        `Excel: ${prof.excel_template || "Blank (Strict Isolation)"}`;
+      meta.appendChild(dirLine);
+      meta.appendChild(tplLine);
+      item.appendChild(meta);
+
+      host.appendChild(item);
+    });
+  }
+
+  async function persistProfiles(nextProfiles) {
+    const profilesFile = readSmart("f-profiles-file", "f-profiles-file-custom");
+    if (profilesFile !== loadedProfilesFile) {
+      throw new Error("Save MCP Settings first to switch to the selected Shared Profiles File before editing profiles.");
+    }
+    setStatus("info", "Validating and saving template profiles (0600)...");
+    const res = await app.callServerTool({
+      name: "save_template_profiles",
+      arguments: { profiles: nextProfiles, profiles_file: profilesFile }
+    });
+    const sc = (res && res.structuredContent) || {};
+    if ((res && res.isError) || sc.ok === false) throw new Error(sc.error || "Failed to save template profiles.");
+    applyTemplateProfilesState(sc);
+    setStatus("success", sc.message || "Saved template profiles (0600).");
+  }
+
+  async function saveProfileFromEditor() {
+    const name = $("pe-name").value.trim();
+    if (!name) {
+      setStatus("error", "Profile Name is required.");
+      $("pe-name").focus();
+      return;
+    }
+    const wsPaths = editorWsPaths.slice();
+    const pendingWs = readSmart("pe-ws-pick", "pe-ws-custom");
+    if (pendingWs && !wsPaths.includes(pendingWs)) {
+      wsPaths.push(pendingWs);
+    }
+    const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || "profile";
+    const existingId = editingProfileIndex >= 0 && profileList[editingProfileIndex] ? profileList[editingProfileIndex].id : "";
+    const entry = {
+      id: existingId || slug,
+      name,
+      workspace_paths: wsPaths,
+      templates_dir: readSmart("pe-tpl-dir", "pe-tpl-dir-custom"),
+      word_template: readSmart("pe-word-tpl", "pe-word-tpl-custom"),
+      ppt_template: readSmart("pe-ppt-tpl", "pe-ppt-tpl-custom"),
+      excel_template: readSmart("pe-excel-tpl", "pe-excel-tpl-custom")
+    };
+    const next = profileList.slice();
+    if (editingProfileIndex >= 0 && editingProfileIndex < next.length) next[editingProfileIndex] = entry;
+    else next.push(entry);
+    try {
+      await persistProfiles(next);
+      closeProfileEditor();
+    } catch (err) {
+      setStatus("error", err && err.message ? err.message : String(err));
+    }
+  }
+
+  async function deleteProfileAt(idx) {
+    const next = profileList.filter((_, i) => i !== idx);
+    try {
+      await persistProfiles(next);
+      if (editingProfileIndex === idx) closeProfileEditor();
+      else if (editingProfileIndex > idx) editingProfileIndex -= 1;
+    } catch (err) {
+      setStatus("error", err && err.message ? err.message : String(err));
+    }
+  }
+
+  function applyTemplateProfilesState(tp) {
+    if (!tp || typeof tp !== "object") return;
+    profileList = Array.isArray(tp.profiles) ? tp.profiles.slice() : [];
+    templatesByDir = Object.assign({}, templatesByDir, tp.templatesByDir || {});
+    const statusNote = tp.exists ? "" : " (not created yet)";
+    $("prof-file-label").textContent = (tp.filePath || "") + statusNote;
+    renderProfileList();
+    if (tp.error) {
+      setStatus("error", "Template profiles warning: " + tp.error);
+    }
   }
 
   function applyState(state) {
@@ -609,6 +1019,7 @@
     if (state.version) $("ver-badge").textContent = "v" + state.version;
 
     const d = state.discovery || {};
+    lastDiscovery = d;
     const debugOpts = [["", "Disabled (Unset)"]];
     if (d.agyDebugLog) debugOpts.push([d.agyDebugLog, "Antigravity Dedicated (mcp_debug_agy_private.jsonl)"]);
     if (d.sharedDebugLog) debugOpts.push([d.sharedDebugLog, "Shared Debug Log (mcp_debug_private.jsonl)"]);
@@ -638,7 +1049,12 @@
       ["~/Desktop:~/Documents", "Block ~/Desktop and ~/Documents"]
     ];
 
+    const profilesFileOpts = [
+      ["", `Default (${d.defaultTemplateProfilesFile || "~/.gemini/config/m365_template_profiles.json"})`]
+    ];
+
     const srv = state.server || {};
+    loadedProfilesFile = srv.M365_MCP_TEMPLATE_PROFILES_FILE || "";
     installed = Boolean(srv.installed);
     $("cfg-path").textContent = installed ? srv.configPath : "Plugin mcp_config.json not found";
     setFixedVal("f-mode", srv.M365_MCP_MODE, "frontier");
@@ -661,6 +1077,9 @@
     populateSmart("f-output-dir", "f-output-dir-custom", outOpts, srv.M365_MCP_OUTPUT_DIR || "", "Custom directory...");
     populateSmart("f-temp-dir", "f-temp-dir-custom", tempOpts, srv.M365_MCP_TEMP_DIR || "", "Custom directory...");
     populateSmart("f-blocked-dirs", "f-blocked-dirs-custom", blockedOpts, srv.M365_MCP_BLOCKED_DIRS || "", "Custom colon-separated paths...");
+    populateSmart("f-profiles-file", "f-profiles-file-custom", profilesFileOpts, srv.M365_MCP_TEMPLATE_PROFILES_FILE || "", "Custom profiles .json path...");
+
+    if (state.templateProfiles) applyTemplateProfilesState(state.templateProfiles);
 
     $("btn-save").disabled = !installed;
     updateToolBadge();
@@ -684,8 +1103,10 @@
     $("btn-reload").disabled = true;
     try {
       const res = await app.callServerTool({ name: "get_word_ppt_mcp_settings", arguments: {} });
-      if (res && res.structuredContent) applyState(res.structuredContent);
-      if (!quiet) setStatus("info", "Loaded current Word and PPT settings from disk.");
+      const sc = res && res.structuredContent;
+      if (sc) applyState(sc);
+      const hasTpErr = Boolean(sc && sc.templateProfiles && sc.templateProfiles.error);
+      if (!quiet && !hasTpErr) setStatus("info", "Loaded current Word and PPT settings from disk.");
     } catch (err) {
       setStatus("error", "Reload failed: " + (err && err.message ? err.message : String(err)));
     } finally {
@@ -715,6 +1136,7 @@
         M365_MCP_TEMPLATES_DIR: readSmart("f-tpl-dir", "f-tpl-dir-custom"),
         M365_MCP_WORD_TEMPLATE: readSmart("f-word-tpl", "f-word-tpl-custom"),
         M365_MCP_PPT_TEMPLATE: readSmart("f-ppt-tpl", "f-ppt-tpl-custom"),
+        M365_MCP_TEMPLATE_PROFILES_FILE: readSmart("f-profiles-file", "f-profiles-file-custom"),
         M365_MCP_OUTPUT_DIR: readSmart("f-output-dir", "f-output-dir-custom"),
         M365_MCP_TEMP_DIR: readSmart("f-temp-dir", "f-temp-dir-custom"),
         M365_MCP_BLOCKED_DIRS: readSmart("f-blocked-dirs", "f-blocked-dirs-custom")
@@ -723,7 +1145,9 @@
       const sc = (res && res.structuredContent) || {};
       if ((res && res.isError) || sc.ok === false) throw new Error(sc.error || "Save failed.");
       applyState(sc);
-      setStatus("success", sc.message || "Saved Sjr Word and PPT 365 MCP config (0600).");
+      if (!(sc.templateProfiles && sc.templateProfiles.error)) {
+        setStatus("success", sc.message || "Saved Sjr Word and PPT 365 MCP config (0600).");
+      }
     } catch (err) {
       setStatus("error", err && err.message ? err.message : String(err));
     } finally {

@@ -17,7 +17,7 @@ from typing import Any
 from urllib.parse import unquote, urlparse
 import uuid
 
-VERSION = "3.6.0"
+VERSION = "3.6.1"
 PLUGIN_DIRNAME = "excel-365-mac-mcp-sjr"
 PLUGIN_DISPLAY_NAME = "Sjr Excel 365 Mac MCP"
 SERVER_KEY = "excel"
@@ -61,6 +61,7 @@ MANAGED_ENV_KEYS = frozenset(
         "M365_MCP_MAX_UNCOMPRESSED_MB",
         "M365_MCP_MAX_WORKBOOKS",
         "M365_MCP_TEMPLATES_DIR",
+        "M365_MCP_TEMPLATE_PROFILES_FILE",
         "M365_MCP_OUTPUT_DIR",
         "M365_MCP_TEMP_DIR",
         "M365_MCP_BLOCKED_DIRS",
@@ -196,6 +197,247 @@ def _discover_antigravity_workspaces(projects_dir: Path) -> list[dict[str, str]]
     return discovered
 
 
+DEFAULT_TEMPLATE_PROFILES_FILENAME = "m365_template_profiles.json"
+_SYSTEM_BLOCKED_PREFIXES = (
+    "/System",
+    "/Library",
+    "/Applications",
+    "/bin",
+    "/sbin",
+    "/usr",
+    "/etc",
+    "/private/etc",
+)
+
+
+def _resolve_profiles_file(home: Path, custom_path: str = "") -> Path:
+    cleaned = _validate_path_str("M365_MCP_TEMPLATE_PROFILES_FILE", custom_path)
+    if cleaned:
+        if not (cleaned.startswith("/") or cleaned.startswith("~")):
+            raise ValueError("M365_MCP_TEMPLATE_PROFILES_FILE must start with '/' or '~'.")
+        raw = Path(cleaned).expanduser()
+        if raw.suffix.lower() != ".json":
+            raise ValueError("M365_MCP_TEMPLATE_PROFILES_FILE must end with .json.")
+    else:
+        raw = home / ".gemini" / "config" / DEFAULT_TEMPLATE_PROFILES_FILENAME
+    target = raw.parent.resolve() / raw.name
+    for sys_prefix in _SYSTEM_BLOCKED_PREFIXES:
+        try:
+            sys_root = Path(sys_prefix).resolve()
+            if target == sys_root or target.is_relative_to(sys_root):
+                raise PermissionError(f"Refusing to access system path for template profiles: '{target}'.")
+        except PermissionError:
+            raise
+        except Exception:
+            continue
+    return target
+
+
+def discover_templates_in_dir(templates_dir_raw: str) -> dict[str, list[str]]:
+    cleaned = _validate_path_str("templates_dir", templates_dir_raw)
+    result: dict[str, list[str]] = {"word": [], "ppt": [], "excel": []}
+    if not cleaned:
+        return result
+    try:
+        p = Path(cleaned).expanduser().resolve()
+        if not p.is_dir():
+            return result
+        children = sorted(p.iterdir())
+    except OSError:
+        return result
+    for child in children:
+        if child.name.startswith("~$") or child.name.startswith("."):
+            continue
+        try:
+            if not child.is_file():
+                continue
+        except OSError:
+            continue
+        ext = child.suffix.lower()
+        if ext in (".dotx", ".docx"):
+            result["word"].append(child.name)
+        elif ext in (".potx", ".pptx"):
+            result["ppt"].append(child.name)
+        elif ext in (".xltx", ".xlsx", ".xlsm"):
+            result["excel"].append(child.name)
+    return result
+
+
+def _slugify_profile_id(raw_id: str, fallback_name: str) -> str:
+    base = (raw_id or fallback_name).strip().lower()
+    slug = re.sub(r"[^a-z0-9]+", "-", base).strip("-")
+    return slug or "profile"
+
+
+def _validate_template_profiles(profiles: Any) -> list[dict[str, Any]]:
+    if not isinstance(profiles, list):
+        raise ValueError("templateProfiles must be a list of profile objects.")
+    if len(profiles) > 100:
+        raise ValueError("At most 100 template profiles are supported.")
+    validated: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for idx, item in enumerate(profiles):
+        if not isinstance(item, dict):
+            raise ValueError(f"Profile #{idx + 1} must be an object.")
+        name = _validate_path_str("profile.name", item.get("name", ""))
+        if not name:
+            raise ValueError(f"Profile #{idx + 1} requires a non-empty name.")
+        if len(name) > 120:
+            raise ValueError(f"Profile '{name[:24]}...' name must be 120 characters or fewer.")
+        pid = _slugify_profile_id(_validate_path_str("profile.id", item.get("id", "")), name)
+        if pid in seen_ids:
+            raise ValueError(f"Duplicate template profile id '{pid}'. Use a distinct profile name.")
+        seen_ids.add(pid)
+
+        raw_ws = item.get("workspace_paths", [])
+        if not isinstance(raw_ws, list):
+            raise ValueError(f"Profile '{name}': workspace_paths must be a list.")
+        ws_paths: list[str] = []
+        seen_ws: set[str] = set()
+        for raw_p in raw_ws:
+            ps = _validate_path_str("workspace_paths", raw_p)
+            if not ps:
+                continue
+            if not (ps.startswith("/") or ps.startswith("~")):
+                raise ValueError(f"Profile '{name}': workspace path '{ps}' must start with '/' or '~'.")
+            if ps not in seen_ws:
+                seen_ws.add(ps)
+                ws_paths.append(ps)
+
+        tpl_dir = _validate_path_str("templates_dir", item.get("templates_dir", ""))
+        if tpl_dir and not (tpl_dir.startswith("/") or tpl_dir.startswith("~")):
+            raise ValueError(f"Profile '{name}': templates_dir must start with '/' or '~'.")
+
+        word_tpl = _validate_path_str("word_template", item.get("word_template", ""))
+        ppt_tpl = _validate_path_str("ppt_template", item.get("ppt_template", ""))
+        excel_tpl = _validate_path_str("excel_template", item.get("excel_template", ""))
+        for field_name, val, allowed_exts in (
+            ("word_template", word_tpl, (".dotx", ".docx")),
+            ("ppt_template", ppt_tpl, (".potx", ".pptx")),
+            ("excel_template", excel_tpl, (".xltx", ".xlsx", ".xlsm")),
+        ):
+            if not val:
+                continue
+            p_val = Path(val)
+            if p_val.suffix.lower() not in allowed_exts:
+                ext_list = (
+                    ", ".join(allowed_exts[:-1]) + f", or {allowed_exts[-1]}"
+                    if len(allowed_exts) > 2
+                    else " or ".join(allowed_exts)
+                )
+                raise ValueError(f"Profile '{name}': {field_name} '{val}' must end with {ext_list}.")
+            if not (val.startswith("/") or val.startswith("~")):
+                if ".." in p_val.parts:
+                    raise ValueError(
+                        f"Profile '{name}': relative {field_name} '{val}' cannot contain '..' path segments."
+                    )
+                if not tpl_dir:
+                    raise ValueError(
+                        f"Profile '{name}': relative {field_name} '{val}' requires templates_dir to be set (or use an absolute path)."
+                    )
+
+        validated.append(
+            {
+                "id": pid,
+                "name": name,
+                "workspace_paths": ws_paths,
+                "templates_dir": tpl_dir,
+                "word_template": word_tpl,
+                "ppt_template": ppt_tpl,
+                "excel_template": excel_tpl,
+            }
+        )
+    return validated
+
+
+def read_template_profiles(
+    *,
+    home_dir: Path | None = None,
+    profiles_file: str | Path | None = None,
+) -> dict[str, Any]:
+    home = (home_dir or Path.home()).expanduser().resolve()
+    target = _resolve_profiles_file(home, str(profiles_file or ""))
+    if target.is_symlink():
+        raise PermissionError(f"Refusing to read symlinked template profiles file: '{target}'.")
+    if target.exists() and not target.is_file():
+        raise IsADirectoryError(f"Template profiles path is not a regular file: '{target}'.")
+    if not target.exists():
+        return {
+            "filePath": str(target),
+            "exists": False,
+            "version": 1,
+            "profiles": [],
+            "templatesByDir": {},
+        }
+    raw_doc = json.loads(target.read_text(encoding="utf-8"))
+    raw_profiles = raw_doc.get("profiles") if isinstance(raw_doc, dict) else None
+    if not isinstance(raw_profiles, list):
+        raise ValueError(f"Malformed template profiles file at '{target}'.")
+    profiles = _validate_template_profiles(raw_profiles)
+    templates_by_dir: dict[str, dict[str, list[str]]] = {}
+    for prof in profiles:
+        tdir = prof.get("templates_dir", "")
+        if tdir and tdir not in templates_by_dir:
+            templates_by_dir[tdir] = discover_templates_in_dir(tdir)
+    return {
+        "filePath": str(target),
+        "exists": True,
+        "version": 1,
+        "profiles": profiles,
+        "templatesByDir": templates_by_dir,
+    }
+
+
+def save_template_profiles(
+    profiles: list[dict[str, Any]],
+    *,
+    home_dir: Path | None = None,
+    profiles_file: str | Path | None = None,
+) -> dict[str, Any]:
+    home = (home_dir or Path.home()).expanduser().resolve()
+    target = _resolve_profiles_file(home, str(profiles_file or ""))
+    if target.is_symlink():
+        raise PermissionError(f"Refusing to write symlinked template profiles file: '{target}'.")
+    if target.exists() and not target.is_file():
+        raise IsADirectoryError(f"Refusing to overwrite non-file path: '{target}'.")
+    validated = _validate_template_profiles(profiles)
+    if not validated and not target.is_file():
+        return {
+            "ok": True,
+            "created": False,
+            "filePath": str(target),
+            "exists": False,
+            "version": 1,
+            "profiles": [],
+            "templatesByDir": {},
+        }
+    doc = {"version": 1, "profiles": validated}
+    _atomic_write_json_0600(target, doc)
+    fresh = read_template_profiles(home_dir=home, profiles_file=target)
+    fresh["ok"] = True
+    fresh["created"] = True
+    return fresh
+
+
+def _safe_read_template_profiles(
+    *,
+    home_dir: Path,
+    profiles_file: str | Path | None = None,
+) -> dict[str, Any]:
+    try:
+        return read_template_profiles(home_dir=home_dir, profiles_file=profiles_file)
+    except (OSError, ValueError, PermissionError, json.JSONDecodeError) as exc:
+        fallback_path = str(profiles_file or (home_dir / ".gemini" / "config" / DEFAULT_TEMPLATE_PROFILES_FILENAME))
+        return {
+            "filePath": fallback_path,
+            "exists": False,
+            "version": 1,
+            "profiles": [],
+            "templatesByDir": {},
+            "error": str(exc),
+        }
+
+
 def read_settings(
     *,
     home_dir: Path | None = None,
@@ -211,6 +453,7 @@ def read_settings(
         "desktopDir": str(home / "Desktop"),
         "documentsDir": str(home / "Documents"),
         "defaultTemplatesDir": str(home / "Documents" / "Templates"),
+        "defaultTemplateProfilesFile": str(home / ".gemini" / "config" / DEFAULT_TEMPLATE_PROFILES_FILENAME),
         "runtimeTempDir": str(runtime_dir / "tmp"),
         "agyDebugLog": str(runtime_dir / "mcp_debug_agy_private.jsonl"),
         "sharedDebugLog": str(runtime_dir / "mcp_debug_private.jsonl"),
@@ -224,6 +467,7 @@ def read_settings(
             "pluginDisplayName": PLUGIN_DISPLAY_NAME,
             "server": {"installed": False, "configPath": str(cfg_file), "serverKey": SERVER_KEY},
             "discovery": discovery,
+            "templateProfiles": _safe_read_template_profiles(home_dir=home),
         }
 
     raw_doc = json.loads(cfg_file.read_text(encoding="utf-8"))
@@ -235,6 +479,7 @@ def read_settings(
             "pluginDisplayName": PLUGIN_DISPLAY_NAME,
             "server": {"installed": False, "configPath": str(cfg_file), "serverKey": SERVER_KEY},
             "discovery": discovery,
+            "templateProfiles": _safe_read_template_profiles(home_dir=home),
         }
 
     env = srv.get("env") if isinstance(srv.get("env"), dict) else {}
@@ -262,6 +507,8 @@ def read_settings(
     enable_as = _normalize_bool_str(env.get("M365_MCP_ENABLE_APPLESCRIPT"), "true")
     restrict_write = _normalize_bool_str(env.get("M365_MCP_RESTRICT_WRITE_TO_PROJECT_DIR"), "false")
     unbuffered = "0" if str(env.get("PYTHONUNBUFFERED", "1")).strip() == "0" else "1"
+    tpl_profiles_file = str(env.get("M365_MCP_TEMPLATE_PROFILES_FILE") or "").strip()
+    tpl_profiles_state = _safe_read_template_profiles(home_dir=home, profiles_file=tpl_profiles_file)
 
     server_state = {
         "installed": True,
@@ -284,6 +531,7 @@ def read_settings(
         "M365_MCP_MAX_WORKBOOKS": _clean_num_str(env.get("M365_MCP_MAX_WORKBOOKS"), ""),
         "M365_MCP_MAX_UNCOMPRESSED_MB": _clean_num_str(env.get("M365_MCP_MAX_UNCOMPRESSED_MB"), ""),
         "M365_MCP_TEMPLATES_DIR": str(env.get("M365_MCP_TEMPLATES_DIR") or "").strip(),
+        "M365_MCP_TEMPLATE_PROFILES_FILE": tpl_profiles_file,
         "M365_MCP_OUTPUT_DIR": str(env.get("M365_MCP_OUTPUT_DIR") or "").strip(),
         "M365_MCP_TEMP_DIR": str(env.get("M365_MCP_TEMP_DIR") or "").strip(),
         "M365_MCP_BLOCKED_DIRS": str(env.get("M365_MCP_BLOCKED_DIRS") or "").strip(),
@@ -294,6 +542,7 @@ def read_settings(
         "pluginDisplayName": PLUGIN_DISPLAY_NAME,
         "server": server_state,
         "discovery": discovery,
+        "templateProfiles": tpl_profiles_state,
     }
 
 
@@ -351,6 +600,8 @@ def _validate_path_str(name: str, raw: Any) -> str:
 def _atomic_write_json_0600(target: Path, doc: dict[str, Any], *, max_backups: int = 5) -> None:
     if target.is_symlink():
         raise PermissionError(f"Refusing to write symlinked config file: '{target}'.")
+    if target.exists() and not target.is_file():
+        raise IsADirectoryError(f"Refusing to overwrite non-file path: '{target}'.")
     parent = target.parent
     parent.mkdir(parents=True, exist_ok=True)
     serialized = (json.dumps(doc, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
@@ -385,14 +636,14 @@ def _atomic_write_json_0600(target: Path, doc: dict[str, Any], *, max_backups: i
             fh.write(serialized)
             fh.flush()
             os.fsync(fh.fileno())
+        os.chmod(tmp_path, 0o600)
+        os.replace(str(tmp_path), str(target))
     except BaseException:
         try:
             tmp_path.unlink()
         except OSError:
             pass
         raise
-    os.chmod(tmp_path, 0o600)
-    os.replace(str(tmp_path), str(target))
 
 
 def save_settings(
@@ -430,6 +681,9 @@ def save_settings(
     max_wb = _validate_int_range("M365_MCP_MAX_WORKBOOKS", updates.get("M365_MCP_MAX_WORKBOOKS", ""), 1, 200, allow_empty=True)
     max_mb = _validate_int_range("M365_MCP_MAX_UNCOMPRESSED_MB", updates.get("M365_MCP_MAX_UNCOMPRESSED_MB", ""), 10, 5000, allow_empty=True)
     tpl_dir = _validate_path_str("M365_MCP_TEMPLATES_DIR", updates.get("M365_MCP_TEMPLATES_DIR", ""))
+    tpl_profiles_file = _validate_path_str("M365_MCP_TEMPLATE_PROFILES_FILE", updates.get("M365_MCP_TEMPLATE_PROFILES_FILE", ""))
+    if tpl_profiles_file:
+        _resolve_profiles_file(home, tpl_profiles_file)
     output_dir = _validate_path_str("M365_MCP_OUTPUT_DIR", updates.get("M365_MCP_OUTPUT_DIR", ""))
     temp_dir = _validate_path_str("M365_MCP_TEMP_DIR", updates.get("M365_MCP_TEMP_DIR", ""))
     blocked_dirs = _validate_path_str("M365_MCP_BLOCKED_DIRS", updates.get("M365_MCP_BLOCKED_DIRS", ""))
@@ -455,6 +709,8 @@ def save_settings(
         managed_env["M365_MCP_MAX_UNCOMPRESSED_MB"] = max_mb
     if tpl_dir:
         managed_env["M365_MCP_TEMPLATES_DIR"] = tpl_dir
+    if tpl_profiles_file:
+        managed_env["M365_MCP_TEMPLATE_PROFILES_FILE"] = tpl_profiles_file
     if output_dir:
         managed_env["M365_MCP_OUTPUT_DIR"] = output_dir
     if temp_dir:
@@ -472,11 +728,27 @@ def save_settings(
     if not isinstance(srv, dict):
         raise ValueError(f"Server '{SERVER_KEY}' missing in '{cfg_file}'.")
 
+    has_profile_updates = "templateProfiles" in updates and updates["templateProfiles"] is not None
+    if has_profile_updates:
+        tp_target = _resolve_profiles_file(home, tpl_profiles_file)
+        if tp_target.is_symlink():
+            raise PermissionError(f"Refusing to write symlinked template profiles file: '{tp_target}'.")
+        if tp_target.exists() and not tp_target.is_file():
+            raise IsADirectoryError(f"Refusing to overwrite non-file path: '{tp_target}'.")
+        _validate_template_profiles(updates["templateProfiles"])
+
     existing_env = srv.get("env") if isinstance(srv.get("env"), dict) else {}
     unmanaged = {str(k): str(v) for k, v in existing_env.items() if str(k) not in MANAGED_ENV_KEYS}
     srv["timeoutSeconds"] = req_timeout
     srv["env"] = {**managed_env, **unmanaged}
     _atomic_write_json_0600(cfg_file, doc)
+
+    if has_profile_updates:
+        save_template_profiles(
+            updates["templateProfiles"],
+            home_dir=home,
+            profiles_file=tpl_profiles_file,
+        )
 
     fresh = read_settings(home_dir=home, config_path=cfg_file, projects_dir=projs)
     fresh["ok"] = True

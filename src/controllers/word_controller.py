@@ -30,7 +30,7 @@ from utils.config import (
     assert_safe_zip_size,
     get_temp_root,
     open_office_template,
-    resolve_template_path,
+    resolve_template_with_profile,
 )
 from utils.handle_store import HandleLockMixin
 from utils.logger import setup_logger
@@ -122,15 +122,19 @@ class WordController(HandleLockMixin):
         template_path: Optional[str] = None,
         add_title_heading: bool = False,
         open_in_word: bool = False,
+        template_profile: Optional[str] = None,
+        working_dir: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Create a new Word document (.docx)."""
         self._evict_if_needed()
         document_id = str(uuid.uuid4())
 
-        tpl = resolve_template_path(
+        tpl, matched_profile = resolve_template_with_profile(
             template_path,
             default_env_var="M365_MCP_WORD_TEMPLATE",
             allowed_extensions=(".docx", ".dotx"),
+            template_profile=template_profile,
+            working_dir=working_dir,
         )
         if tpl is not None:
             tpl_source = await asyncio.to_thread(open_office_template, tpl)
@@ -176,6 +180,8 @@ class WordController(HandleLockMixin):
         }
         if tpl is not None:
             metadata["template_used"] = str(tpl)
+        if matched_profile is not None:
+            metadata["template_profile"] = matched_profile["name"]
         if open_note:
             metadata["note"] = open_note
 

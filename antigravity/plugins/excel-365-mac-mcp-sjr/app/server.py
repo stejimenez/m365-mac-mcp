@@ -172,6 +172,77 @@ def build_server(
                 is_error=True,
             )
 
+    @mcp.tool(
+        name="discover_template_files",
+        title="Discover Template Files",
+        description="App-only tool to list Word, PowerPoint, and Excel template files in a local folder.",
+        annotations=ToolAnnotations(
+            readOnlyHint=True,
+            destructiveHint=False,
+            idempotentHint=True,
+            openWorldHint=False,
+        ),
+        meta=_APP_ONLY_META,
+    )
+    def discover_template_files(templates_dir: str) -> CallToolResult:
+        try:
+            found = settings_core.discover_templates_in_dir(templates_dir)
+            return CallToolResult(
+                content=[TextContent(type="text", text="Scanned template folder.")],
+                structured_content={"ok": True, "templatesDir": templates_dir, **found},
+            )
+        except Exception as exc:
+            return CallToolResult(
+                content=[TextContent(type="text", text=f"Template scan failed: {exc}")],
+                structured_content={"ok": False, "error": str(exc)},
+                is_error=True,
+            )
+
+    @mcp.tool(
+        name="save_template_profiles",
+        title="Save Template Profiles",
+        description="App-only tool to validate and atomically write (0600) the shared m365_template_profiles.json file.",
+        annotations=ToolAnnotations(
+            readOnlyHint=False,
+            destructiveHint=False,
+            idempotentHint=True,
+            openWorldHint=False,
+        ),
+        meta=_APP_ONLY_META,
+    )
+    def save_template_profiles(
+        profiles: list[dict[str, Any]],
+        profiles_file: str | None = None,
+    ) -> CallToolResult:
+        try:
+            if profiles_file is None:
+                current = settings_core.read_settings(
+                    home_dir=home_dir, config_path=config_path, projects_dir=projects_dir
+                )
+                eff_file = str((current.get("server") or {}).get("M365_MCP_TEMPLATE_PROFILES_FILE") or "").strip()
+            else:
+                eff_file = str(profiles_file).strip()
+            saved = settings_core.save_template_profiles(
+                profiles,
+                home_dir=home_dir,
+                profiles_file=eff_file,
+            )
+            msg = (
+                f"Saved {len(saved.get('profiles', []))} template profile(s) to {saved.get('filePath', '')} (0600)."
+                if saved.get("created")
+                else "No template profiles configured; shared profiles file was not created."
+            )
+            return CallToolResult(
+                content=[TextContent(type="text", text=msg)],
+                structured_content={**saved, "message": msg},
+            )
+        except Exception as exc:
+            return CallToolResult(
+                content=[TextContent(type="text", text=f"Profile validation failed: {exc}")],
+                structured_content={"ok": False, "error": str(exc)},
+                is_error=True,
+            )
+
     return mcp
 
 
