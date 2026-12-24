@@ -629,3 +629,29 @@ def sanitize_for_json(value: Any) -> Any:
     if isinstance(value, (list, tuple, set)):
         return [sanitize_for_json(v) for v in value]
     return str(value)
+
+
+_BCP47_LANG_RE = re.compile(r"^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$")
+
+
+def normalize_bcp47_language(raw: Optional[str]) -> Optional[str]:
+    """Validate and normalize a BCP-47 language tag (e.g., 'es_do' -> 'es-DO', 'fr-FR', 'en-US')."""
+    if raw is None:
+        return None
+    cleaned = str(raw).strip().replace("_", "-")
+    if not cleaned:
+        return None
+    if not _BCP47_LANG_RE.match(cleaned):
+        raise ValueError(
+            f"Invalid BCP-47 language tag '{raw}'. Use standard tags like 'es-DO', 'en-US', or 'fr-FR'."
+        )
+    parts = cleaned.split("-")
+    norm_parts = [parts[0].lower()]
+    for p in parts[1:]:
+        if len(p) == 2 and p.isalpha():
+            norm_parts.append(p.upper())
+        elif len(p) == 4 and p.isalpha():
+            norm_parts.append(p.title())
+        else:
+            norm_parts.append(p.lower())
+    return "-".join(norm_parts)

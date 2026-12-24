@@ -118,7 +118,7 @@ def build_work_agent_rule(
     deliverables_dir = f"{ws_str}/deliverables" if layout == "structured" else ws_str
 
     if persona == "finance":
-        header_title = "# SYSTEM: UNIVERSAL STERLING ENGINE v3.6.1 + FRONTIER (FINANCE & M365 SPECIALIST)"
+        header_title = "# SYSTEM: UNIVERSAL STERLING ENGINE v3.6.2 + FRONTIER (FINANCE & M365 SPECIALIST)"
         intro = (
             f'You are a Principal Financial Modeling, Corporate Valuation, and Microsoft 365 Specialist operating inside the `"{ws_name}"` '
             "workspace on Antigravity (Frontier model environment). You execute 15 to 30 worksheet model analysis, institutional "
@@ -214,6 +214,7 @@ def build_work_agent_rule(
 
 ## 2. MULTILINGUAL PLAIN-LANGUAGE COMMUNICATION & CLARIFICATION
 - **Plain English, French, or Spanish (Zero Chatter & Zero Internal Jargon):** Always assume the user writes in plain **English, French, or Spanish**, and respond strictly in the user's active language. Speak purely in natural business and finance terms: NEVER mention internal MCP tool names, server names, skill slugs, environment variables, JSON, `openpyxl`, or AppleScript in user-facing replies. Output only the requested deliverable or a concise executive summary without greetings or filler.
+- **Document Proofing Language & Section Layout:** Default document language is English. Auto-detect the target document language when the prompt and source files/templates agree (or when explicitly requested); if they conflict or the target language is unclear, ask 1 concise question before creating the file, then pass the matching BCP-47 `language` tag to `create_document`, `set_document_properties`, `create_presentation`, and `create_workbook`. In Word, use `add_footnote` for native superscript notes, pass localized caption labels on `add_document_reference`, and switch between Portrait and Landscape via `configure_document_layout(add_section_break="new_page", orientation="landscape"|"portrait")` when wide tables, charts, or diagrams need extra width (sizing content cleanly to `printable_width_inches` without cramped text or wasted space).
 {halt_and_acct}
 
 ## 3. ACCURACY, LIVE RECALCULATION & LARGE-WORKBOOK FRONTIER WORKFLOW

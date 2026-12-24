@@ -450,12 +450,122 @@ def _validate_read_range_kwargs(arguments: Dict[str, Any]) -> None:
         )
 
 
+_CHART_ELEMENTS_SUBSCHEMA: Dict[str, Any] = {
+    "type": "object",
+    "description": "Chart elements toggles. Use data_labels=false (or show_data_labels=false) to hide labels globally; override per series via series[i].data_labels.",
+    "properties": {
+        "data_labels": {"type": "boolean", "description": "Show or hide data labels globally (alias: show_data_labels)."},
+        "show_data_labels": {"type": "boolean", "description": "Alias for data_labels."},
+        "show_percent": {"type": "boolean", "description": "Show percentages on pie/doughnut labels."},
+        "show_category_name": {"type": "boolean", "description": "Show category names in data labels."},
+        "show_series_name": {"type": "boolean", "description": "Show series names in data labels."},
+        "show_values": {"type": "boolean", "description": "Show raw values on pie/doughnut charts."},
+        "show_legend": {"type": "boolean", "description": "Show or hide chart legend."},
+        "legend_position": {"type": "string", "description": "Legend placement: top, bottom, left, right, top_right."},
+        "show_gridlines": {"type": "boolean", "description": "Show major value-axis gridlines."},
+        "show_minor_gridlines": {"type": "boolean", "description": "Show minor value-axis gridlines."},
+        "show_data_table": {"type": "boolean", "description": "Show embedded data table below category axis."},
+        "end_of_line_labels": {"type": "boolean", "description": "Label only the final point on multi-series line charts."},
+        "trendline": {"type": "object", "description": "Optional trendline config ({type, order, period, display_eq, display_r2})."},
+        "error_bars": {"type": "object", "description": "Optional error bar config ({type, value, direction})."},
+    },
+}
+
+_CHART_AXIS_SUBSCHEMA: Dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "title": {"type": "string"},
+        "min": {"type": "number"},
+        "max": {"type": "number"},
+        "major_unit": {"type": "number"},
+        "minor_unit": {"type": "number"},
+        "number_format": {"type": "string"},
+        "display_units": {"type": "string", "description": "hundreds, thousands, millions, billions, trillions."},
+        "log_base": {"type": "number"},
+        "reverse_order": {"type": "boolean"},
+        "hidden": {"type": "boolean"},
+        "tick_label_pos": {"type": "string", "description": "nextTo, low, high, none."},
+    },
+}
+
+_CHART_AXES_SUBSCHEMA: Dict[str, Any] = {
+    "type": "object",
+    "description": "Axis configuration for x/category, y/primary_y, and secondary_y.",
+    "properties": {
+        "x": copy.deepcopy(_CHART_AXIS_SUBSCHEMA),
+        "category": copy.deepcopy(_CHART_AXIS_SUBSCHEMA),
+        "y": copy.deepcopy(_CHART_AXIS_SUBSCHEMA),
+        "primary_y": copy.deepcopy(_CHART_AXIS_SUBSCHEMA),
+        "secondary_y": copy.deepcopy(_CHART_AXIS_SUBSCHEMA),
+    },
+}
+
+_CHART_OPTIONS_SUBSCHEMA: Dict[str, Any] = {
+    "type": "object",
+    "description": "Chart-type-specific options.",
+    "properties": {
+        "hole_size": {"type": "integer", "description": "Doughnut hole percentage (35-80)."},
+        "split_type": {"type": "string", "description": "OfPie split type: pos, val, percent."},
+        "split_pos": {"type": "integer", "description": "OfPie split threshold."},
+        "bubble_scale": {"type": "integer", "description": "Bubble size scale percentage."},
+        "total_indices": {"type": "array", "items": {"type": "integer"}, "description": "0-based indices of subtotal/total bars in waterfall charts."},
+        "connector_lines": {"type": "boolean", "description": "Show waterfall connector lines."},
+        "parent_label_layout": {"type": "string", "description": "Treemap parent label layout: banner, overlapping, none."},
+        "bin_size": {"type": "number", "description": "Histogram bin width."},
+        "bin_count": {"type": "integer", "description": "Histogram bin count (>=2)."},
+        "quartile_method": {"type": "string", "description": "BoxWhisker quartile method: inclusive or exclusive."},
+    },
+}
+
+_CHART_SERIES_ITEM_SUBSCHEMA: Dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "name": {"type": "string"},
+        "values": {"type": "array", "items": {}},
+        "x_values": {"type": "array", "items": {}},
+        "y_values": {"type": "array", "items": {}},
+        "sizes": {"type": "array", "items": {}},
+        "color": {"type": "string", "description": "Hex color override (e.g. '#1F4E79')."},
+        "axis": {"type": "string", "description": "'primary' or 'secondary' (for combo charts)."},
+        "chart_type": {"type": "string", "description": "Series subtype in combo charts (e.g. 'line')."},
+        "number_format": {"type": "string", "description": "Per-series Excel number format."},
+        "data_labels": {"type": "boolean", "description": "Per-series override to show or hide data labels (overrides elements.data_labels)."},
+    },
+}
+
+_TABLE_CELL_PADDING_SUBSCHEMA: Dict[str, Any] = {
+    "type": "object",
+    "description": "Cell padding in points (pt; 1 pt = 20 twips/dxa, e.g. 4-8 pt). Omit to inherit <w:tblCellMar> from the named table style, or pass {} to clear per-cell overrides.",
+    "properties": {
+        "top": {"type": "number", "description": "Top padding in points (pt)."},
+        "bottom": {"type": "number", "description": "Bottom padding in points (pt)."},
+        "left": {"type": "number", "description": "Left padding in points (pt)."},
+        "right": {"type": "number", "description": "Right padding in points (pt)."},
+    },
+}
+
+
 def _enrich_tool_schema(tool_name: str, schema: Dict[str, Any]) -> None:
     """Attach compact explicit sub-schemas for high-frequency complex parameters without breaking Gemini validation."""
-    if tool_name == "batch_format_workbook" and isinstance(schema, dict):
-        props = schema.get("properties")
-        if isinstance(props, dict) and isinstance(props.get("operations"), dict):
-            props["operations"]["items"] = copy.deepcopy(_BATCH_FORMAT_OP_SUBSCHEMA)
+    if not isinstance(schema, dict):
+        return
+    props = schema.get("properties")
+    if not isinstance(props, dict):
+        return
+    if tool_name == "batch_format_workbook" and isinstance(props.get("operations"), dict):
+        props["operations"]["items"] = copy.deepcopy(_BATCH_FORMAT_OP_SUBSCHEMA)
+    elif tool_name in ("word_chart_create", "word_chart_update", "ppt_chart_create", "ppt_chart_update"):
+        if "elements" in props:
+            props["elements"] = copy.deepcopy(_CHART_ELEMENTS_SUBSCHEMA)
+        if "axes" in props:
+            props["axes"] = copy.deepcopy(_CHART_AXES_SUBSCHEMA)
+        if "options" in props:
+            props["options"] = copy.deepcopy(_CHART_OPTIONS_SUBSCHEMA)
+        if isinstance(props.get("series"), dict):
+            props["series"]["items"] = copy.deepcopy(_CHART_SERIES_ITEM_SUBSCHEMA)
+    elif tool_name in ("add_table", "format_table"):
+        if "cell_padding" in props:
+            props["cell_padding"] = copy.deepcopy(_TABLE_CELL_PADDING_SUBSCHEMA)
 
 
 def _compact_json_schema(node: Any, is_properties_map: bool = False) -> None:
@@ -857,8 +967,9 @@ async def create_document(
     open_in_word: bool = False,
     template_profile: Optional[str] = None,
     working_dir: Optional[str] = None,
+    language: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Create a new Word document (.docx) for file-level editing. Parent directories are auto-created on save_document."""
+    """Create a new Word document (.docx) for file-level editing. Optional BCP-47 language (e.g. 'es-DO', 'en-US', 'fr-FR') sets OOXML proofing language. Parent directories are auto-created on save_document."""
     try:
         return await word.create_document(
             title=title,
@@ -867,6 +978,7 @@ async def create_document(
             open_in_word=open_in_word,
             template_profile=template_profile,
             working_dir=working_dir,
+            language=language,
         )
     except Exception as exc:
         return _error_response("create_document", exc)
@@ -1067,7 +1179,7 @@ async def add_table(
     accounting_style: Optional[Dict[str, Any]] = None,
     cant_split_rows: bool = True,
 ) -> Dict[str, Any]:
-    """WORD DOCUMENTS ONLY (not PowerPoint). Add and style a Word table in one call with optional accounting subtotal_rows/total_rows (supports -1 for last row) and non-splitting rows. document_id auto-resolves if 1 Word document is active."""
+    """WORD DOCUMENTS ONLY (not PowerPoint). Add and style a Word table in one call with optional accounting subtotal_rows/total_rows (supports -1 for last row) and non-splitting rows. cell_padding values are in points (pt, 1 pt = 20 dxa); omit cell_padding or pass {} to inherit <w:tblCellMar> from the named style. document_id auto-resolves if 1 Word document is active."""
     try:
         if document_id and (
             document_id in powerpoint.active_presentations
@@ -1120,7 +1232,7 @@ async def format_table(
     accounting_style: Optional[Dict[str, Any]] = None,
     cant_split_rows: bool = True,
 ) -> Dict[str, Any]:
-    """Style an existing Word table (header shading, borders, accounting subtotal_rows/total_rows with double bottom border, cant_split_rows, padding, column widths)."""
+    """Style an existing Word table (header shading, borders, accounting subtotal_rows/total_rows with double bottom border, cant_split_rows, padding in points [pt; pass {} to clear overrides and inherit style <w:tblCellMar>], column widths)."""
     try:
         return await word.format_table(
             document_id=document_id,
@@ -1174,8 +1286,9 @@ async def set_document_properties(
     author: Optional[str] = None,
     subject: Optional[str] = None,
     comments: Optional[str] = None,
+    language: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Set core document metadata properties (title, author, subject, comments)."""
+    """Set core document metadata properties (title, author, subject, comments) and optional BCP-47 proofing language (e.g. 'es-DO', 'en-US', 'fr-FR')."""
     try:
         return await word.set_document_properties(
             document_id=document_id,
@@ -1183,6 +1296,7 @@ async def set_document_properties(
             author=author,
             subject=subject,
             comments=comments,
+            language=language,
         )
     except Exception as exc:
         return _error_response("set_document_properties", exc)
@@ -1262,12 +1376,12 @@ async def add_document_reference(
     kind: str = "toc",
     title: Optional[str] = None,
     max_level: int = 3,
-    label: str = "Figure",
+    label: Optional[str] = None,
     caption_text: Optional[str] = None,
     keep_with_next: bool = True,
     formatting: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Insert a hyperlinked Word Table of Contents ('toc'), 'table_of_figures', 'table_of_tables', or sequenced 'caption' and mark updateFields=true."""
+    """Insert a hyperlinked Word Table of Contents ('toc'), 'table_of_figures', 'table_of_tables', or sequenced 'caption' and mark updateFields=true. Omit label to default to 'Table' (for table_of_tables) or 'Figure', or pass any custom/localized label (e.g. 'Tabla', 'Figura')."""
     try:
         return await word.add_reference(
             document_id=document_id,
@@ -1281,6 +1395,37 @@ async def add_document_reference(
         )
     except Exception as exc:
         return _error_response("add_document_reference", exc)
+
+
+@_tool(app="word")
+async def add_footnote(
+    text: str,
+    document_id: Optional[str] = None,
+    paragraph_index: int = -1,
+    match_text: Optional[str] = None,
+    table_index: Optional[int] = None,
+    row: Optional[int] = None,
+    column: Optional[int] = None,
+    cell_paragraph_index: int = -1,
+    parse_markdown: bool = True,
+    formatting: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Insert a native OOXML Word footnote (word/footnotes.xml + superscript <w:footnoteReference>) anchored to any body paragraph (default last, -1) or table cell, optionally placed right after match_text."""
+    try:
+        return await word.add_footnote(
+            document_id=document_id,
+            text=text,
+            paragraph_index=paragraph_index,
+            match_text=match_text,
+            table_index=table_index,
+            row=row,
+            column=column,
+            cell_paragraph_index=cell_paragraph_index,
+            parse_markdown=parse_markdown,
+            formatting=formatting,
+        )
+    except Exception as exc:
+        return _error_response("add_footnote", exc)
 
 
 # ======================================================================
@@ -1817,8 +1962,9 @@ async def create_workbook(
     header_metadata: Optional[Dict[str, Any]] = None,
     template_profile: Optional[str] = None,
     working_dir: Optional[str] = None,
+    language: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Create a new Excel workbook (.xlsx). Pass sheet_names=['IS','BS','CF'] to create multiple tabs in one call. Optional header_metadata={'entity':'Company/Project','period':'Years 0-6','currency':'USD','magnitude':'auto'} auto-writes a 4-line institutional header block (Rows 1-4; tables start at Row 6) with Smart Magnitude scaling ($/$1,000's/$M/$B)."""
+    """Create a new Excel workbook (.xlsx). Pass sheet_names=['IS','BS','CF'] to create multiple tabs in one call. Optional language sets BCP-47 document language (e.g. 'es-DO', 'en-US', 'fr-FR'). Optional header_metadata={'entity':'Company/Project','period':'Years 0-6','currency':'USD','magnitude':'auto'} auto-writes a 4-line institutional header block (Rows 1-4; tables start at Row 6) with Smart Magnitude scaling ($/$1,000's/$M/$B)."""
     try:
         return await excel.create_workbook(
             title=title,
@@ -1830,6 +1976,7 @@ async def create_workbook(
             header_metadata=header_metadata,
             template_profile=template_profile,
             working_dir=working_dir,
+            language=language,
         )
     except Exception as exc:
         return _error_response("create_workbook", exc)
@@ -3097,8 +3244,9 @@ async def create_presentation(
     template_path: Optional[str] = None,
     template_profile: Optional[str] = None,
     working_dir: Optional[str] = None,
+    language: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Create a new PowerPoint presentation (.pptx). Parent directories are auto-created on save_presentation."""
+    """Create a new PowerPoint presentation (.pptx). Optional BCP-47 language (e.g. 'es-DO', 'en-US', 'fr-FR') sets presentation proofing language. Parent directories are auto-created on save_presentation."""
     try:
         return sanitize_for_json(
             await powerpoint.create_presentation(
@@ -3107,6 +3255,7 @@ async def create_presentation(
                 template_path=template_path,
                 template_profile=template_profile,
                 working_dir=working_dir,
+                language=language,
             )
         )
     except Exception as exc:

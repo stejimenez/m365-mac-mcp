@@ -1208,4 +1208,100 @@ async def test_word_and_ppt_custom_colors_across_classic_and_chartex(tmp_path):
     assert audit_ooxml_package_charts(ppt_out)["status"] == "ok"
 
 
+@pytest.mark.asyncio
+async def test_chart_data_labels_global_per_series_language_and_schemas(tmp_path):
+    """Verify elements.data_labels=False, per-series data_labels override, chart language, and enriched Gemini-safe schemas."""
+    import m365_mac_mcp_server as srv
+    from controllers.word_controller import WordController
+
+    # 1. Verify enriched schemas on Word/PPT chart tools and Word table tools
+    tools = srv.mcp._tool_manager._tools
+    for chart_tool in ("word_chart_create", "word_chart_update", "ppt_chart_create", "ppt_chart_update"):
+        props = tools[chart_tool].parameters["properties"]
+        assert "data_labels" in props["elements"]["properties"]
+        assert "secondary_y" in props["axes"]["properties"]
+        assert "total_indices" in props["options"]["properties"]
+        if "series" in props:
+            assert "data_labels" in props["series"]["items"]["properties"]
+    for tbl_tool in ("add_table", "format_table"):
+        cp_prop = tools[tbl_tool].parameters["properties"]["cell_padding"]
+        assert "points" in cp_prop["description"].lower()
+        assert {"top", "bottom", "left", "right"}.issubset(set(cp_prop["properties"].keys()))
+
+    wc = WordController()
+    doc_res = await wc.create_document(title="Chart Labels & Lang", language="es-DO")
+    did = doc_res["document_id"]
+    out_docx = tmp_path / "chart_labels.docx"
+    try:
+        # Chart 1: global elements={"data_labels": False} suppresses all <c:dLbls>
+        c1 = await wc.create_chart(
+            document_id=did,
+            chart_type="column_clustered",
+            categories=["Q1", "Q2", "Q3", "Q4"],
+            series=[{"name": "Ingresos", "values": [10, 20, 30, 40]}],
+            title="Global Off",
+            elements={"data_labels": False},
+            number_format="$#,##0",
+            source_footnote="Fuente: Modelo",
+        )
+        assert c1["status"] == "success"
+
+        # Chart 2: Combo chart — bars keep labels, 17-point S-Curve secondary line hides labels
+        cats_17 = [f"M{i}" for i in range(1, 18)]
+        c2 = await wc.create_chart(
+            document_id=did,
+            chart_type="combo",
+            categories=cats_17,
+            series=[
+                {"name": "Mensual", "values": [i * 10 for i in range(1, 18)], "axis": "primary", "data_labels": True},
+                {"name": "Curva S", "values": [round(i / 17.0, 2) for i in range(1, 18)], "axis": "secondary", "chart_type": "line", "data_labels": False},
+            ],
+            title="Combo Per-Series",
+            number_format="$#,##0",
+            secondary_number_format="0%",
+            source_footnote="Fuente: Modelo",
+        )
+        assert c2["status"] == "success"
+
+        # Chart 3: chartEx waterfall with elements={"data_labels": False}
+        c3 = await wc.create_chart(
+            document_id=did,
+            chart_type="waterfall",
+            categories=["Inicio", "Subida", "Total"],
+            series=[{"name": "Puente", "values": [100, 25, 125]}],
+            title="Waterfall Off",
+            elements={"data_labels": False},
+            number_format="$#,##0",
+            source_footnote="Fuente: Modelo",
+        )
+        assert c3["status"] == "success"
+
+        await wc.save_document(document_id=did, file_path=str(out_docx))
+    finally:
+        await wc.close_document(did)
+
+    with zipfile.ZipFile(out_docx, "r") as zf:
+        names = sorted(zf.namelist())
+        classic_charts = [n for n in names if n.startswith("word/charts/chart") and not n.startswith("word/charts/chartEx") and n.endswith(".xml")]
+        chartex_charts = [n for n in names if n.startswith("word/charts/chartEx") and n.endswith(".xml")]
+        assert len(classic_charts) == 2
+        assert len(chartex_charts) == 1
+
+        xml_c1 = zf.read(classic_charts[0]).decode("utf-8")
+        assert "<c:dLbls>" not in xml_c1 and "showVal" not in xml_c1
+        assert 'val="es-DO"' in xml_c1 and 'lang="es-DO"' in xml_c1
+
+        xml_c2 = zf.read(classic_charts[1]).decode("utf-8")
+        # Bar series has <c:dLbls>, secondary line series does NOT
+        bar_section = xml_c2.split("<c:lineChart>")[0]
+        line_section = xml_c2.split("<c:lineChart>")[1]
+        assert "<c:dLbls>" in bar_section
+        assert "<c:dLbls>" not in line_section
+
+        xml_c3 = zf.read(chartex_charts[0]).decode("utf-8")
+        assert "<cx:dataLabels" not in xml_c3
+        assert 'lang="es-DO"' in xml_c3
+
+
+
 

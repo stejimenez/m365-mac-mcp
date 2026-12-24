@@ -1,5 +1,5 @@
 """
-High-throughput Frontier Mode Excel analyzer for 15 to 25 worksheet (150 x 55) workbooks.
+High-throughput Frontier Mode Excel analyzer for 15 to 45 worksheet (150 x 55, up to 40K formulas/sheet) workbooks.
 
 Provides 6 read-only analytical operations:
   1. map_workbook       - Compact TOC + per-sheet structure/value hashes + cross-sheet dependency graph
@@ -38,8 +38,9 @@ from utils.validators import match_sheet_name, sanitize_for_json
 logger = setup_logger(__name__)
 
 _MAX_FRONTIER_REGEX_LEN = 256
-_FRONTIER_SEARCH_TIMEOUT_SEC = 15.0
-_FRONTIER_AUDIT_TIMEOUT_SEC = 30.0
+_FRONTIER_SEARCH_TIMEOUT_SEC = 30.0
+_FRONTIER_AUDIT_TIMEOUT_SEC = 60.0
+_MAP_COMPACT_SHEET_THRESHOLD = 25
 _LIVE_FALLBACK_MAX_BAND_CELLS = 3000
 
 
@@ -272,6 +273,8 @@ class FrontierExcelAnalyzer:
         sheets_summary: List[Dict[str, Any]] = []
         total_formulas = 0
         total_uncached = 0
+        compact_map = len(snap.sheet_order) > _MAP_COMPACT_SHEET_THRESHOLD
+        header_cap = 6 if compact_map else 12
 
         for sname in snap.sheet_order:
             sh = snap.sheets[sname]
@@ -303,10 +306,10 @@ class FrontierExcelAnalyzer:
                 item["comment_count"] = len(sh.comments)
             if sh.scenarios and sh.scenarios.get("scenario_count"):
                 item["scenario_count"] = sh.scenarios["scenario_count"]
-            hdr = _detect_header_preview(sh)
+            hdr = _detect_header_preview(sh, max_items=header_cap)
             if hdr:
                 item["header_preview"] = hdr
-            if graph is not None and sname in graph.sheet_edges:
+            if not compact_map and graph is not None and sname in graph.sheet_edges:
                 item["references_sheets"] = graph.sheet_edges[sname]
             sheets_summary.append(item)
 
@@ -322,6 +325,8 @@ class FrontierExcelAnalyzer:
             "workbook_value_hash": snap.workbook_value_hash,
             "sheets": sheets_summary,
         }
+        if compact_map:
+            out["map_compact"] = True
         if snap.file_path:
             out["file_path"] = snap.file_path
         if snap.workbook_id:
@@ -385,10 +390,15 @@ class FrontierExcelAnalyzer:
             sparse_nfmts: Dict[str, str] = {}
             uncached_in_window: List[str] = []
 
-            all_coords = sorted(set(sh.values.keys()) | set(sh.formulas.keys()))
-            for r, c in all_coords:
-                if r < r_min or r > r_end or c < c_min or c > c_end:
-                    continue
+            win_coords = {
+                coord
+                for coord in sh.values
+                if r_min <= coord[0] <= r_end and c_min <= coord[1] <= c_end
+            }
+            for coord in sh.formulas:
+                if r_min <= coord[0] <= r_end and c_min <= coord[1] <= c_end:
+                    win_coords.add(coord)
+            for r, c in sorted(win_coords):
                 col_let = get_column_letter(c)
                 coord = f"{col_let}{r}"
                 if (r, c) in sh.values:

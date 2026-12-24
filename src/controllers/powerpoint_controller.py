@@ -29,6 +29,7 @@ from utils.ooxml_preserve import reconcile_ooxml_package, snapshot_ooxml_package
 from utils.validators import (
     assert_safe_write_path,
     atomic_save_via_temp,
+    normalize_bcp47_language,
     resolve_file_path,
 )
 
@@ -132,6 +133,7 @@ class PowerPointController(HandleLockMixin):
         template_path: Optional[str] = None,
         template_profile: Optional[str] = None,
         working_dir: Optional[str] = None,
+        language: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Create a new PowerPoint presentation.
         
@@ -141,6 +143,7 @@ class PowerPointController(HandleLockMixin):
             template_path: Optional template file path
             template_profile: Optional template profile id or name override
             working_dir: Optional workspace directory for profile matching
+            language: Optional BCP-47 proofing language tag (e.g. 'es-DO', 'en-US', 'fr-FR')
             
         Returns:
             Dict with presentation metadata
@@ -148,6 +151,7 @@ class PowerPointController(HandleLockMixin):
         try:
             self._evict_if_needed()
             presentation_id = str(uuid.uuid4())
+            norm_lang = normalize_bcp47_language(language) if language is not None else None
             
             eff_template = template_path
             if not eff_template and isinstance(theme, str) and theme.strip().lower().endswith((".pptx", ".potx")):
@@ -181,6 +185,9 @@ class PowerPointController(HandleLockMixin):
                 if title_slide.shapes.title:
                     title_slide.shapes.title.text = title
             
+            if norm_lang:
+                self._apply_presentation_language(prs, norm_lang)
+
             # Register Slide 1 so callers can immediately add subtitle/text/notes to it
             now_ts = time.time()
             first_slide_id = str(uuid.uuid4())
@@ -208,6 +215,8 @@ class PowerPointController(HandleLockMixin):
                 presentation_data["template_used"] = str(resolved_template)
             if matched_profile is not None:
                 presentation_data["template_profile"] = matched_profile["name"]
+            if norm_lang:
+                presentation_data["language"] = norm_lang
             
             self.active_presentations[presentation_id] = {
                 "metadata": presentation_data,
@@ -556,6 +565,9 @@ class PowerPointController(HandleLockMixin):
                 )
 
             def _save_pptx_with_preserve(tmp_target: str) -> None:
+                pres_lang = entry["metadata"].get("language")
+                if pres_lang:
+                    self._apply_presentation_language(prs, pres_lang)
                 prs.save(tmp_target)
                 if snapshot:
                     reconcile_ooxml_package(
@@ -656,6 +668,41 @@ class PowerPointController(HandleLockMixin):
             logger.error(f"Failed to save presentation: {e}")
             raise
     
+    @staticmethod
+    def _apply_presentation_language(prs, lang: str) -> None:
+        """Set PowerPoint core language, defaultTextStyle defRPr lang, and slide text run lang attributes."""
+        a_ns = "http://schemas.openxmlformats.org/drawingml/2006/main"
+        p_ns = "http://schemas.openxmlformats.org/presentationml/2006/main"
+        prs.core_properties.language = lang
+
+        # Update <p:defaultTextStyle> <a:defRPr lang="..."/>
+        pres_el = prs._element
+        dts = pres_el.find(f"{{{p_ns}}}defaultTextStyle")
+        if dts is not None:
+            for def_rpr in dts.findall(f".//{{{a_ns}}}defRPr"):
+                def_rpr.set("lang", lang)
+
+        # Apply lang to all runs and endParaRPr across slides (and speaker notes if present)
+        for slide in prs.slides:
+            for r in slide._element.findall(f".//{{{a_ns}}}r"):
+                rpr = r.find(f"{{{a_ns}}}rPr")
+                if rpr is None:
+                    rpr = r.makeelement(f"{{{a_ns}}}rPr")
+                    r.insert(0, rpr)
+                rpr.set("lang", lang)
+            for ep in slide._element.findall(f".//{{{a_ns}}}endParaRPr"):
+                ep.set("lang", lang)
+            if slide.has_notes_slide:
+                ns_el = slide.notes_slide._element
+                for r in ns_el.findall(f".//{{{a_ns}}}r"):
+                    rpr = r.find(f"{{{a_ns}}}rPr")
+                    if rpr is None:
+                        rpr = r.makeelement(f"{{{a_ns}}}rPr")
+                        r.insert(0, rpr)
+                    rpr.set("lang", lang)
+                for ep in ns_el.findall(f".//{{{a_ns}}}endParaRPr"):
+                    ep.set("lang", lang)
+
     def _apply_text_formatting(
         self,
         text_frame,

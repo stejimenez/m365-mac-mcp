@@ -840,6 +840,149 @@ async def test_frontier_map_scenario_count_and_read_sheets_include_scenarios(tmp
     assert rd_blank["sheets"][0]["scenarios"]["scenarios"][0]["cells"]["B3"] is None
 
 
+@pytest.mark.asyncio
+async def test_frontier_45_sheet_map_compaction_and_full_workflow(tmp_path):
+    """Frontier Mode handles 45-sheet workbooks end-to-end and auto-compacts excel_frontier_map above 25 tabs."""
+    import openpyxl
+    from frontier.analyzer import FrontierExcelAnalyzer
+
+    wb = openpyxl.Workbook()
+    ws0 = wb.active
+    ws0.title = "Assumptions"
+    ws0.append(["Driver", *[f"Y{i}" for i in range(1, 12)]])
+    ws0.append(["BaseRev", *[100 + i * 10 for i in range(1, 12)]])
+
+    for idx in range(1, 45):
+        ws = wb.create_sheet(title=f"Tab_{idx:02d}")
+        ws.append(["LineItem", *[f"C{c}" for c in range(1, 12)]])
+        ws.append(["Rev", "=Assumptions!B2*1.05", *[idx * c for c in range(2, 12)]])
+
+    wb_path = tmp_path / "model_45_sheets.xlsx"
+    wb.save(wb_path)
+    wb.close()
+
+    analyzer = FrontierExcelAnalyzer(ExcelController(), None)
+    mp = await analyzer.map_workbook(file_path=str(wb_path))
+    assert mp["status"] == "success"
+    assert mp["sheet_count"] == 45
+    assert mp.get("map_compact") is True
+    for s in mp["sheets"]:
+        assert "references_sheets" not in s
+        if "header_preview" in s:
+            assert len(s["header_preview"]["columns"]) <= 6
+    assert "Tab_44" in mp["sheet_dependency_graph"]
+    assert mp["sheet_dependency_graph"]["Tab_44"] == ["Assumptions"]
+
+    rd = await analyzer.read_sheets(sheet_names=["Assumptions", "Tab_44"], file_path=str(wb_path))
+    assert rd["status"] == "success"
+    assert len(rd["sheets"]) == 2
+    assert rd["sheets"][1]["formulas"]["B2"] == "=Assumptions!B2*1.05"
+
+    srch = await analyzer.search_workbook(query="BaseRev", file_path=str(wb_path))
+    assert srch["status"] == "success"
+    assert srch["total_matches"] >= 1
+
+    aud = await analyzer.audit_workbook(file_path=str(wb_path))
+    assert aud["status"] == "success"
+    assert aud["sheets_audited"] == 45
+    assert aud["clean"] is True
+
+    diff = await analyzer.diff_workbooks(
+        baseline_file_path=str(wb_path), current_file_path=str(wb_path)
+    )
+    assert diff["status"] == "success"
+    assert diff["identical"] is True
+
+
+@pytest.mark.asyncio
+async def test_frontier_40k_formula_sheet_trace_and_slice_performance():
+    """Frontier Mode handles a 40,000-formula sheet cleanly across window slicing, row-bucketed tracing, and auditing."""
+    import time
+    from frontier.analyzer import FrontierExcelAnalyzer
+    from frontier.dependency_graph import trace_cell_dependencies
+    from frontier.snapshot_cache import SheetSnapshot, WorkbookSnapshot
+
+    # Build a 2,000-row x 20-col formula grid (40,000 formulas) + wide summary formula spanning >20 row buckets
+    vals = {(1, 1): "Input", (2, 1): 100.0}
+    fmls = {}
+    for r in range(2, 2002):
+        vals[(r, 2)] = float(r)
+        for c in range(3, 23):
+            if c == 3:
+                fmls[(r, c)] = f"=SUM(B{r}:B{min(r + 2, 2001)})"
+            else:
+                fmls[(r, c)] = f"=C{r}*{c}"
+            vals[(r, c)] = float(r * c)
+    # Wide range formula spanning all 2,000 rows (>20 buckets of 64 rows -> wide overflow list)
+    fmls[(2002, 3)] = "=SUM(B2:B2001)"
+    vals[(2002, 3)] = 2003000.0
+
+    sh = SheetSnapshot(
+        name="Calc40K",
+        hidden=False,
+        max_row=2002,
+        max_col=22,
+        values=vals,
+        formulas=fmls,
+    )
+    snap = WorkbookSnapshot(
+        source_key="mem:40k",
+        file_path=None,
+        workbook_id="wb_40k",
+        sheet_order=["Calc40K"],
+        sheets={"Calc40K": sh},
+        external_links_count=0,
+        engine="in_memory",
+        loaded_at=time.time(),
+    )
+    assert len(sh.formulas) == 40001
+
+    t0 = time.monotonic()
+    tr_dep = trace_cell_dependencies(snap, "Calc40K", "B500", direction="dependents", max_depth=1)
+    tr_prec = trace_cell_dependencies(snap, "Calc40K", "C2002", direction="precedents", max_depth=1)
+    elapsed_trace = time.monotonic() - t0
+    assert elapsed_trace < 10.0, f"40K-formula trace took too long: {elapsed_trace:.2f}s"
+
+    dep_cells = {d["dependent_cell"] for d in tr_dep["dependents"]}
+    assert "C500" in dep_cells
+    assert "C2002" in dep_cells
+    assert tr_prec["precedents"][0]["to_ref"] == "B2:B2001"
+    assert tr_prec["precedents"][0]["non_empty_cells"] == 2000
+
+    # Window-first read_sheets slice on 40K-formula sheet
+    analyzer = FrontierExcelAnalyzer(ExcelController(), None)
+
+    async def _fake_get_snapshot(*args, **kwargs):
+        return snap, True
+
+    analyzer.cache.get_snapshot = _fake_get_snapshot  # type: ignore[method-assign]
+    t1 = time.monotonic()
+    rd = await analyzer.read_sheets(
+        sheet_names=["Calc40K"], row_range="500:505", col_range="B:D", include_formulas=True
+    )
+    elapsed_slice = time.monotonic() - t1
+    assert elapsed_slice < 2.0, f"40K-formula window slice took too long: {elapsed_slice:.2f}s"
+    assert set(rd["sheets"][0]["rows"].keys()) == {"500", "501", "502", "503", "504", "505"}
+    assert rd["sheets"][0]["formulas"]["C500"] == "=SUM(B500:B502)"
+
+    aud = await analyzer.audit_workbook()
+    assert aud["status"] == "success"
+    assert aud["total_formulas"] == 40001
+    assert aud["clean"] is True
+
+
+def test_default_max_office_uncompressed_bytes_750mb(monkeypatch):
+    """Default Office uncompressed archive ceiling is 750 MB and respects M365_MCP_MAX_UNCOMPRESSED_MB."""
+    from utils.config import get_max_office_uncompressed_bytes
+
+    monkeypatch.delenv("M365_MCP_MAX_UNCOMPRESSED_MB", raising=False)
+    assert get_max_office_uncompressed_bytes() == 750 * 1024 * 1024
+
+    monkeypatch.setenv("M365_MCP_MAX_UNCOMPRESSED_MB", "1024")
+    assert get_max_office_uncompressed_bytes() == 1024 * 1024 * 1024
+
+
+
 
 
 

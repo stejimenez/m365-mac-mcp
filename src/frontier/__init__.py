@@ -1,5 +1,5 @@
 """
-Isolated Frontier Mode (M365_MCP_MODE=frontier) for 15 to 25 worksheet workbooks.
+Isolated Frontier Mode (M365_MCP_MODE=frontier) for 15 to 45 worksheet workbooks.
 
 This package is only imported and registered when M365_MCP_MODE=frontier is set,
 leaving local LLM / Bionic code paths, tool schemas, and defaults untouched.

@@ -2,7 +2,7 @@
 
 *Dual-mode (file-level + live AppleScript) MCP server for Microsoft Excel, Word, and PowerPoint — verified on **macOS 27.x** & **Microsoft Office 16.x** (`m365-mac-mcp`).*
 
-![Release](https://img.shields.io/badge/Release-v3.6.1-blue)
+![Release](https://img.shields.io/badge/Release-v3.6.2-blue)
 ![macOS](https://img.shields.io/badge/macOS-27.x%20(Apple%20Silicon)-000000?logo=apple)
 ![Microsoft Office](https://img.shields.io/badge/Microsoft%20Office%20for%20Mac-16.x-D83B01?logo=microsoftoffice)
 ![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)
@@ -28,10 +28,10 @@ This server combines **fast file-level manipulation** (`openpyxl`, `python-docx`
   - **Sparse A1 formula maps** (`{"D2": "=(C2/B2)-1", ...}`) in `inspect_workbook`, `excel_live_read_range`, and `excel_live_batch_read_ranges` eliminate duplicated 2D matrices while making formula coordinates explicit.
   - **Sparse `ws._cells` scanning & deferred working-copy saves:** Layout analysis, formula auditing, and save linting iterate only populated cells (processing 1,048,576-row corporate "ghost" sheets in ~50 ms and <1 MB RAM), while Excel, Word, and PowerPoint defer disk ZIP serialization until explicit save/export.
   - **Deduplicated Word reads (`read_document`) & 1-call PowerPoint decks (`batch_add_slides`):** Word reads cut tokens by **~40%–50%**, and `batch_add_slides` builds a 6-slide boardroom deck in **3 MCP calls instead of 26 (-88.5% round-trips)**.
-  - **Compacted MCP tool schemas & local-LLM argument coercion:** Strips Pydantic `"title"`, redundant `"default": null`, and verbose nullable `anyOf` wrappers (`0` `$defs`/`$ref`/`anyOf`/`oneOf` across all 112 tools, **-35%** per-turn schema overhead), exposes explicit JSON sub-schemas on `batch_format_workbook` (plus shorthand `fonts`/`fills`/`borders`/`alignment`, nested `cell_is`, and comment `action` normalization), fails fast on unknown `read_range` parameters (such as `start_cell`/`end_cell`), and automatically coerces common local-model tool-call quirks (Qwen, Gemma, LM Studio, Bionic, and CLI harnesses passing JSON-encoded strings for arrays/objects, single dicts for list-of-dict args, single strings for string arrays, or `"true"`/`"false"`/`"50"` for booleans/integers) before validation.
+  - **Compacted MCP tool schemas & local-LLM argument coercion:** Strips Pydantic `"title"`, redundant `"default": null`, and verbose nullable `anyOf` wrappers (`0` `$defs`/`$ref`/`anyOf`/`oneOf` across all 113 tools, **-35%** per-turn schema overhead), exposes explicit JSON sub-schemas on `batch_format_workbook`, `word_chart_create`/`update`, `ppt_chart_create`/`update`, and `add_table`/`format_table` (plus shorthand `fonts`/`fills`/`borders`/`alignment`, nested `cell_is`, and comment `action` normalization), fails fast on unknown `read_range` parameters (such as `start_cell`/`end_cell`), and automatically coerces common local-model tool-call quirks (Qwen, Gemma, LM Studio, Bionic, and CLI harnesses passing JSON-encoded strings for arrays/objects, single dicts for list-of-dict args, single strings for string arrays, or `"true"`/`"false"`/`"50"` for booleans/integers) before validation.
 - **Live Excel Auto-Sync (`M365_MCP_LIVE_SYNC=auto`) & Dirty-Save Protection:** When `save_workbook` writes to a file already open in Excel with no unsaved edits, it captures window bounds, active sheet, zoom, scroll position, and selection, reloads the saved file, and restores your exact view. If you have unsaved manual edits in Excel, it refuses to overwrite. Likewise, `excel_live_save` and `word_live_save` refuse to clobber unsaved in-memory edits (`UnsavedInMemoryEditsError`).
-- **Composable Tool Profiles (`M365_MCP_PROFILE`) & Isolated Frontier Mode (`M365_MCP_MODE=frontier`):** Trim the exposed toolset (for example, `excel,compact`, `excel`, `word`, `word,powerpoint`, or opt-in `word,powerpoint,charts` / `word,charts` / `powerpoint,charts`) to cut schema token overhead by up to 65%+ on local LLMs, or enable `M365_MCP_MODE=frontier` on cloud/Antigravity agents to add 6 high-throughput 15-to-25-tab graph, incremental diff, search, multi-hop trace, sparse-read, and full-workbook audit tools plus 1-call `excel_live_recalc_and_save` (`112` total endpoints in `full`, `34` in `excel,compact`, `50` in `word,powerpoint,charts`).
-- **Turnkey Google Antigravity Suite (`antigravity/`):** Ships a 1-command zero-dependency installer (`python3 antigravity/install.py`) packaging **`Sjr Excel 365 Mac MCP (v3.6.1)`**, **`Sjr Word and PPT 365 MCP (v3.6.1)`**, dedicated left-panel Settings MCP Apps (`Excel MCP Settings` and `Word and PPT MCP Settings`), the **`/sjr-agwsofficeinit`** Work Agent Workspace Initializer skill, and a 9-Phase / 92-Endpoint Workspace-scoped stress-test suite.
+- **Composable Tool Profiles (`M365_MCP_PROFILE`) & Isolated Frontier Mode (`M365_MCP_MODE=frontier`):** Trim the exposed toolset (for example, `excel,compact`, `excel`, `word`, `word,powerpoint`, or opt-in `word,powerpoint,charts` / `word,charts` / `powerpoint,charts`) to cut schema token overhead by up to 65%+ on local LLMs, or enable `M365_MCP_MODE=frontier` on cloud/Antigravity agents to add 6 high-throughput 15-to-45-tab graph, incremental diff, search, multi-hop trace, sparse-read, and full-workbook audit tools plus 1-call `excel_live_recalc_and_save` (`113` total endpoints in `full`, `34` in `excel,compact`, `51` in `word,powerpoint,charts`).
+- **Turnkey Google Antigravity Suite (`antigravity/`):** Ships a 1-command zero-dependency installer (`python3 antigravity/install.py`) packaging **`Sjr Excel 365 Mac MCP (v3.6.2)`**, **`Sjr Word and PPT 365 MCP (v3.6.2)`**, dedicated left-panel Settings MCP Apps (`Excel MCP Settings` and `Word and PPT MCP Settings`), the **`/sjr-agwsofficeinit`** Work Agent Workspace Initializer skill, and a 9-Phase / 92-Endpoint Workspace-scoped stress-test suite.
 - **Hardened & Modular for Modern macOS & Office for Mac:**
   - Verified on macOS (Apple Silicon) with **Microsoft Excel 16.115** and **Microsoft Word 16.115.1**, built on clean modular domain mixins (`src/controllers/excel/*` and `src/integrations/applescript/*`) behind stable facades.
   - Per-event-loop `asyncio.Lock` AppleEvent serialization, per-workbook mutation locks, session-scoped `working_dir` isolation (`ContextVar`), strict write-fence controls (`M365_MCP_BLOCKED_DIRS`, `M365_MCP_RESTRICT_WRITE_TO_PROJECT_DIR`), and unified Away-From-Keyboard (`awaiting_user_action: true`) hard-stop guards.
@@ -61,11 +61,13 @@ This server combines **fast file-level manipulation** (`openpyxl`, `python-docx`
 - **Document Operations & Lossless OOXML Preservation:** Create, open (including legacy `.doc` conversion), close, read paragraphs/tables, set document properties, search & replace, and atomic save/export to `.docx`, `.pdf`, `.rtf`, or `.txt` with optional `document_id` auto-resolution, deferred working-copy serialization, and lossless preservation of hand-authored OOXML parts, Content-Types overrides, and relationships (modern comments, people, SmartArt, `customXml`).
 - **Boardroom Report Layout, Images & References:**
   - `add_image_to_document`: Insert PNG/JPG/GIF/BMP/TIFF logos and chart figures on cover pages, in running headers/footers, or inline with aspect-preserving width/height, alignment, and sequenced `Figure` captions (`keep_with_next` locked).
-  - `configure_document_layout`: Configure margins, Portrait/Landscape section breaks (for wide financial tables), explicit page breaks, cover-page header/footer suppression (`different_first_page_header_footer`), and running headers/footers with small logos and dynamic `Page X of Y` (`PAGE`/`NUMPAGES`) fields.
-  - `add_document_reference`: Insert hyperlinked Table of Contents (`TOC`), Table of Figures/Tables (`TOF`), and sequenced `SEQ` captions with automatic `updateFields=true`.
+  - `configure_document_layout`: Configure margins, Portrait/Landscape section breaks (with automatic header/footer tab-stop, table, and divider-rule width adaptation and returned `printable_width_inches`/`printable_height_inches`), explicit page breaks, cover-page header/footer suppression (`different_first_page_header_footer`), and running headers/footers with small logos and dynamic `Page X of Y` (`PAGE`/`NUMPAGES`) fields.
+  - `add_document_reference`: Insert hyperlinked Table of Contents (`TOC`), Table of Figures/Tables (`TOF`, supporting localized labels such as `label="Tabla"`), and sequenced `SEQ` captions with automatic `updateFields=true`.
+  - `add_footnote`: Insert native OOXML Word footnotes (`word/footnotes.xml` + superscript `<w:footnoteReference>`) anchored to any body paragraph or table cell (optionally right after `match_text`).
+  - Document proofing language: Pass any BCP-47 `language` tag (e.g. `es-DO`, `en-US`, `fr-FR`) to `create_document`, `set_document_properties`, `create_presentation`, or `create_workbook` to set OOXML proofing and chart language.
 - **Rich `.docx` Styling & Accounting Tables:**
   - Inline mixed formatting (`**bold**`/`*italic*` plus explicit `runs=[...]`) on `add_paragraph`, `insert_paragraph`, and `add_list`; shaded single-cell KPI callout boxes (`callout={...}` with fill, thick left accent border, and padding); default `keep_with_next=True` on `add_heading`.
-  - Full table styling on `add_table`, `format_table`, and `update_table_cell`: column widths with automatic pt/twip unit guards, header/body styles, alternating row shading, XML borders, cell padding, `repeat_header`, default non-splitting rows (`cant_split_rows=True`), and 1-call accounting `subtotal_rows`/`total_rows` styling (bold, subtle fill, top thin border, bottom double accounting border).
+  - Full table styling on `add_table`, `format_table`, and `update_table_cell`: column widths with automatic pt/twip unit guards, header/body styles, alternating row shading, XML borders, cell padding in points (`pt`; omit or pass `{}` to inherit `<w:tblCellMar>` from the named table style), `repeat_header`, default non-splitting rows (`cant_split_rows=True`), and 1-call accounting `subtotal_rows`/`total_rows` styling (bold, subtle fill, top thin border, bottom double accounting border).
 - **Live Word Automation:** List open documents (hardened for Word 16.115.1), open, read, write/append, search & replace, recalculate TOC/TOF/captions/header fields (`word_live_update_fields` or `save_document(..., refresh_fields=True)`), save/export (with `UnsavedInMemoryEditsError` dirty-edit protection), and close directly in Microsoft Word.
 
 ### PowerPoint & Native Word/PowerPoint Charts (Opt-In `CHARTS` Role)
@@ -111,7 +113,7 @@ This server was developed, benchmarked, and end-to-end verified on the following
 | --- | --- | --- | --- | --- |
 | **16 GB M4** | `Qwen3.5-9B` *(GGUF `Q4_K_M` / MLX 4–6bit)* or `Qwen3-14B` *(4-bit, tight ctx)* | `EXCEL,COMPACT` *(26 tools, ~2.8K tok)* | `12K–16K` *(Q8 KV)* | ~20–32 tok/s; use 2-phase chunking on big builds |
 | **32 GB M4 / M4 Pro** | `Qwen3.6 35B A3B` *(GGUF `Q4_K_M`)* or `gpt-oss-20b` | `EXCEL,COMPACT` or `EXCEL` | `32K` *(Q8 KV)* | ~20–30+ tok/s; all 9 skills in 1 shot, low risk |
-| **64 GB M4 Pro / Max** | `Qwen3.6 35B A3B — GGUF Q6_K / Q8_0` *(verified reference)* | `EXCEL,COMPACT` or `FULL` *(106 standard / 112 Frontier tools)* | `65K–128K` | ~22–32 tok/s (`Q6_K`) / ~18–26 (`Q8_0`); very low risk |
+| **64 GB M4 Pro / Max** | `Qwen3.6 35B A3B — GGUF Q6_K / Q8_0` *(verified reference)* | `EXCEL,COMPACT` or `FULL` *(107 standard / 113 Frontier tools)* | `65K–128K` | ~22–32 tok/s (`Q6_K`) / ~18–26 (`Q8_0`); very low risk |
 
 > **Full Hardware, Local Model & `M365_MCP_PROFILE` Decision Guide:** See [**`docs/HARDWARE_AND_PROFILE_GUIDE.md`**](docs/HARDWARE_AND_PROFILE_GUIDE.md).
 
@@ -142,7 +144,13 @@ This server was developed, benchmarked, and end-to-end verified on the following
    - `python-docx>=1.1.0`
    - `openpyxl>=3.1.2`
    - `python-pptx>=1.0.0`
+   - `lxml>=5.0.0`
    - `pytest>=8.0.0`, `pytest-asyncio>=0.23.0`
+
+   **Optional Add-Ons:**
+   - **Frontier fast reader** (`M365_MCP_MODE=frontier`, 5x to 10x faster disk value loading on 15 to 45 sheet models): `.venv/bin/pip install -r requirements-frontier.txt` (`python-calamine>=0.3.0`; falls back automatically to `openpyxl` when omitted).
+   - **Static fallback charts** (300-DPI Sankey, Violin, Network, and Marimekko renders in Word/PowerPoint `CHARTS` suites): `.venv/bin/pip install matplotlib`.
+   - **Streamable HTTP / SSE transport** (`--transport streamable-http` or `sse`): requires `uvicorn` (included with standard `mcp` installs, or install via `.venv/bin/pip install uvicorn`).
 
 3. **Grant macOS Automation permissions**
 
@@ -166,7 +174,7 @@ This server was developed, benchmarked, and end-to-end verified on the following
 | Variable | Default | Description |
 | --- | --- | --- |
 | `M365_MCP_PROFILE` | `full` | Comma-separated, case-insensitive tool profile filter (see table below). *(Legacy `OFFICE_MCP_PROFILE` also accepted.)* |
-| `M365_MCP_MODE` | `standard` | `standard` (default, zero change to local LLM / Bionic tools) or `frontier` (loads isolated `src/frontier/` overlay with 6 high-throughput Excel analysis tools for 15 to 30 worksheet, 150x55 models on Gemini, Claude, GPT, and high-RAM local setups). |
+| `M365_MCP_MODE` | `standard` | `standard` (default, zero change to local LLM / Bionic tools) or `frontier` (loads isolated `src/frontier/` overlay with 6 high-throughput Excel analysis tools for 15 to 45 worksheet, 150x55 models with up to 40,000 formulas/sheet on Gemini, Claude, GPT, and high-RAM local setups). |
 | `M365_MCP_LIVE_SYNC` | `auto` | `auto` (reloads open saved Excel workbooks with view restore on `save_workbook`) or `off`. *(Legacy `OFFICE_MCP_LIVE_SYNC` also accepted.)* |
 | `M365_MCP_FORMULA_GUARD` | `literals_only` | Protects existing Excel formulas from accidental overwrites: `literals_only` (default), `strict`, or `off`. *(Legacy `OFFICE_MCP_FORMULA_GUARD` also accepted.)* |
 | `M365_MCP_BACKGROUND_MODE` | `no_focus` | Focus-safe background multitasking: `no_focus` (default — never steals OS focus via `open -g -j`, ignores LLM `activate=True`, minimizes newly opened MCP Office windows, and restores your active Excel workbook/Word doc), `strict` (hides newly opened MCP windows), or `off` (legacy foreground behavior). |
@@ -185,7 +193,7 @@ This server was developed, benchmarked, and end-to-end verified on the following
 | `M365_MCP_OUTPUT_DIR` | *(unset / none)* | Optional Priority #3 fallback folder for bare relative filenames when no explicit path (#1) and no active Project Working Folder (#2) is configured. Writes inside the MCP server's own project folder are always blocked. |
 | `M365_MCP_BLOCKED_DIRS` | *(unset / none)* | Optional colon- or semicolon-separated list of directories blocked for all file-writing tools (e.g., `~/Desktop/Private:~/Documents/Archive`). Triggers an immediate `PermissionError` + `HARD STOP`. |
 | `M365_MCP_RESTRICT_WRITE_TO_PROJECT_DIR` | `false` | When `true`, restricts all Office file writes strictly to the active session's Project Working Folder (or `M365_MCP_OUTPUT_DIR`), blocking writes anywhere else. |
-| `M365_MCP_MAX_UNCOMPRESSED_MB` | `500` | Uncompressed ZIP XML safety limit in megabytes for `.xlsx`, `.xlsm`, `.docx`, and `.pptx` files (blocks zip-bomb archives before parsing while accommodating 15 to 25 worksheet workbooks; `.potx`/`.dotx` templates use a 100 MB ceiling). |
+| `M365_MCP_MAX_UNCOMPRESSED_MB` | `750` | Uncompressed ZIP XML safety limit in megabytes for `.xlsx`, `.xlsm`, `.docx`, and `.pptx` files (blocks zip-bomb archives before parsing while accommodating 15 to 45 worksheet workbooks; `.potx`/`.dotx` templates use a 100 MB ceiling). |
 | `M365_MCP_GRANT_ACCESS_TIMEOUT` | `45.0` | Extended AppleScript timeout (clamped `15–55s`, safely under MCP client caps) when opening files *outside* the active Project Working Folder so macOS `Grant Access` prompts have room without hanging unattended runs. |
 | `M365_MCP_DEBUG_LOG` | *(unset / off)* | Optional local JSONL file path to log every MCP tool call, arguments, latency (ms), warnings, and errors for debugging. |
 | `M365_MCP_TRANSPORT` | `stdio` | Transport protocol: `stdio` (default for Antigravity, Bionic, LM Studio, Claude Desktop, and CLIs), `streamable-http` (opt-in HTTP MCP endpoint), or `sse`. Also configurable via `--transport`. |
@@ -205,15 +213,15 @@ To keep context usage low and tool selection fast on local models (such as LM St
 | --- | :---: | :---: | :---: | --- |
 | `excel,compact` | 26 | 34 | ~2.8K / ~3.4K | **Recommended** for daily Excel modeling, live recalc & all 8 Excel Finance Skills on local models |
 | `excel` | 57 | 63 | ~5.8K / ~6.2K | Full Excel toolset (all single-op + batch tools, Excel chart CRUD, `excel_live_recalc_and_save`, `excel_live_test_scenarios`, views, cell styles) |
-| `word` | 30 | 30 | ~2.7K | Word-only document creation, boardroom layout, styling, and live automation |
-| `word,charts` | 36 | 36 | ~3.4K | Full Word + independent 6-tool `word_chart_*` native classic/`chartEx` chart suite |
+| `word` | 31 | 31 | ~2.8K | Word-only document creation, boardroom layout, footnotes, styling, and live automation |
+| `word,charts` | 37 | 37 | ~3.5K | Full Word + independent 6-tool `word_chart_*` native classic/`chartEx` chart suite |
 | `powerpoint` | 9 | 9 | ~0.7K | PowerPoint slide decks (`batch_add_slides`) and PNG/PDF export |
 | `powerpoint,charts` | 15 | 15 | ~1.4K | Full PowerPoint + independent 6-tool `ppt_chart_*` native classic/`chartEx` chart suite |
-| `word,powerpoint` | 38 | 38 | ~3.2K | Secondary MCP entry for Word + PowerPoint (lean, without chart suites) |
-| `word,powerpoint,charts` | 50 | 50 | ~4.5K | Secondary MCP entry for Word + PowerPoint + both native chart suites |
-| `compact` | 46 | 54 | ~4.6K / ~5.0K | Core Excel, Word, and PowerPoint combined (`CHARTS` excluded to keep compact lean) |
-| `excel,word` | 82 | 88 | ~8.0K / ~8.2K | Full Excel + Word without PowerPoint |
-| `full` *(default)* | 106 | 112 | ~10.2K / ~10.8K | All Excel, Word, PowerPoint, and native chart tools |
+| `word,powerpoint` | 39 | 39 | ~3.3K | Secondary MCP entry for Word + PowerPoint (lean, without chart suites) |
+| `word,powerpoint,charts` | 51 | 51 | ~4.6K | Secondary MCP entry for Word + PowerPoint + both native chart suites |
+| `compact` | 47 | 55 | ~4.7K / ~5.1K | Core Excel, Word, and PowerPoint combined (`CHARTS` excluded to keep compact lean) |
+| `excel,word` | 87 | 93 | ~8.3K / ~8.7K | Full Excel + Word without PowerPoint |
+| `full` *(default)* | 107 | 113 | ~10.3K / ~10.9K | All Excel, Word, PowerPoint, and native chart tools |
 
 - Values are **case-insensitive** (`EXCEL,COMPACT`, `Excel,Compact`, `excel,compact`, or `XLS,Compact` are equivalent) and accept any comma-separated combination of `excel` (`xls`/`xlsx`), `word` (`doc`/`docx`), `powerpoint` (`ppt`/`pptx`), `charts` (`chart`/`graphs`), and `compact`. `compact` profiles strictly exclude `charts` to stay lean.
 - Unknown values log a warning to `stderr` and fall back safely to `full`.
@@ -221,16 +229,16 @@ To keep context usage low and tool selection fast on local models (such as LM St
 
 ### Frontier Mode (`M365_MCP_MODE=frontier`)
 
-Set `M365_MCP_MODE=frontier` when connecting cloud frontier models (Google Gemini, Anthropic Claude, OpenAI GPT) to analyze or audit large workbooks (**15 to 25 worksheets**, up to **150 rows x 55 columns** per sheet). When unset or `standard`, `src/frontier/` is never imported and local/Bionic tool schemas remain untouched.
+Set `M365_MCP_MODE=frontier` when connecting cloud frontier models (Google Gemini, Anthropic Claude, OpenAI GPT) to analyze or audit large workbooks (**15 to 45 worksheets**, up to **150 rows x 55 columns** per sheet, including tabs with up to **40,000 formulas**). When unset or `standard`, `src/frontier/` is never imported and local/Bionic tool schemas remain untouched.
 
 - **Optional Fast Reader:** Install `pip install -r requirements-frontier.txt` (`python-calamine>=0.3.0`) for 5x to 10x faster disk value loading with automatic `openpyxl` fallback.
 - **Profile Interaction:** Registers the 6 read-only Frontier Excel tools whenever Excel is enabled in `M365_MCP_PROFILE` (`full`, `excel`, `excel,compact`) and skips them on non-Excel profiles (`word,powerpoint`).
 - **6 Dedicated Tools:**
-  1. `excel_frontier_map`: 1-call TOC (dimensions, hidden state, formula/uncached counts, per-sheet `structure_hash` / `value_hash` fingerprints, header previews, cross-sheet dependency graph).
+  1. `excel_frontier_map`: 1-call TOC (dimensions, hidden state, formula/uncached counts, per-sheet `structure_hash` / `value_hash` fingerprints, header previews, cross-sheet dependency graph; auto-compacts above 25 tabs by trimming header previews to 6 columns and keeping edges in the top-level graph).
   2. `excel_frontier_read_sheets`: Reads 1 to 5 wide sheets (up to `160 x 60`) as coordinate-keyed sparse rows (`{"14": {"A": "EBITDA", "AU": 4500}}`) + sparse formula maps, with opt-in read-only `live_fallback=true` for uncached formulas.
   3. `excel_frontier_search`: Sub-50ms cross-sheet value/formula/regex search with row label and column header context.
-  4. `excel_frontier_trace`: Multi-hop cross-sheet precedent and dependent tracer with range-node summarization.
-  5. `excel_frontier_audit`: Full or targeted (`sheet_names`) 25-tab audit for Excel errors, broken cross-sheet links, circular refs, R1C1 row-formula breaks, hardcoded literals, external links, and uncached formulas.
+  4. `excel_frontier_trace`: Multi-hop cross-sheet precedent and dependent tracer with row-bucketed range indexing and range-node summarization.
+  5. `excel_frontier_audit`: Full or targeted (`sheet_names`) 45-tab audit for Excel errors, broken cross-sheet links, circular refs, R1C1 row-formula breaks, hardcoded literals, external links, and uncached formulas.
   6. `excel_frontier_diff`: Fast 1-call workbook diff comparing a baseline checkpoint against the current workbook, separating direct user input/formula edits from cascading recalculation counts, flagging new Excel errors on downstream tabs, skipping unchanged sheets, and listing `recommended_sheets_to_audit`.
 - **Companion Prompt:** See [`Sample Model Config/SYSTEM_PROMPT_FRONTIER.md`](Sample%20Model%20Config/SYSTEM_PROMPT_FRONTIER.md).
 
@@ -290,7 +298,7 @@ Register two entries pointing to the same server `.venv`:
 - **Memory:** `Offload KV Cache to GPU = ON`, `Unified KV Cache = ON`, `Context Checkpoints = 32`, `Keep Model in Memory = ON`, `Try mmap() = ON`, `Speculative Decoding = Off` *(after editing Model Defaults, eject & reload the model or restart Bionic to flush cached KV checkpoints)*
 - **Sampling:** `Top K = 20`, `Top P = 0.95`, `Min P = 0.05`, `Repeat Penalty = 1.0` (`Off` — prevents JSON quote corruption on large 2D arrays), `Presence Penalty = 0.2` (`On` — gently prevents repetitive tool loops without corrupting JSON), `Number of Experts = 8`
 - **Shell Commands (Strongly Recommended in Bionic):** Click the command-approval icon next to `+` in the Bionic chat composer and set **Command approvals → `Off` (*Don't allow shell commands*)**. This enforces zero Python/bash bypasses at the client level, protects your Office files, and keeps local models routed 100% through `m365-mac-mcp`.
-- **System Prompt:** Copy [`Sample Model Config/SYSTEM_PROMPT.md`](Sample%20Model%20Config/SYSTEM_PROMPT.md) (`UNIVERSAL STERLING ENGINE v3.6.1`, Finance & M365 Specialist) into your client's System Prompt so the agent stays concise, anchors MCP routing (`check_office_status`) cleanly across both wrapper clients (Bionic) and native MCP CLIs, uses Smart Hybrid Live-First editing on open workbooks, inspects native styles via `inspect_workbook(sections=...)` on existing corporate models before styling new tabs, avoids built-in folder/shell bypasses, respects `M365_MCP_FORMULA_GUARD`, and uses your custom Finance `skills/` cleanly.
+- **System Prompt:** Copy [`Sample Model Config/SYSTEM_PROMPT.md`](Sample%20Model%20Config/SYSTEM_PROMPT.md) (`UNIVERSAL STERLING ENGINE v3.6.2`, Finance & M365 Specialist) into your client's System Prompt so the agent stays concise, anchors MCP routing (`check_office_status`) cleanly across both wrapper clients (Bionic) and native MCP CLIs, uses Smart Hybrid Live-First editing on open workbooks, inspects native styles via `inspect_workbook(sections=...)` on existing corporate models before styling new tabs, avoids built-in folder/shell bypasses, respects `M365_MCP_FORMULA_GUARD`, and uses your custom Finance `skills/` cleanly.
   > **Disclosure:** Applying `Sample Model Config/SYSTEM_PROMPT.md` **highly customizes the model for financial modeling, corporate valuation, Excel/VBA, and Microsoft 365 work only**. If you also use Bionic / LM Studio for general chat or non-finance coding, apply this prompt inside a dedicated Finance Project rather than as your global default.
 
 #### For Claude Desktop
@@ -359,7 +367,7 @@ M365_MCP_AUTH_TOKEN="<your-random-secret>" \
 
 ---
 
-## Tool Reference (106 Standard Tools + 6 Frontier Analyzer Tools = 112 Total)
+## Tool Reference (107 Standard Tools + 6 Frontier Analyzer Tools = 113 Total)
 
 ### Excel File-Level Tools (34)
 | Category | Tools |
@@ -395,7 +403,7 @@ M365_MCP_AUTH_TOKEN="<your-random-secret>" \
 | **Lifecycle & Metadata** | `create_document`, `open_document`, `close_document`, `save_document`, `list_active_documents`, `set_document_properties` |
 | **Reading** | `read_document` *(deduplicated paragraphs; opt-in `include_full_text=True`)*, `read_tables` |
 | **Content & Editing** | `add_heading`, `add_paragraph` *(inline runs + callout boxes)*, `insert_paragraph`, `delete_paragraph`, `replace_document_text`, `add_list` |
-| **Images, Layout & References** | `add_image_to_document`, `configure_document_layout`, `add_document_reference` |
+| **Images, Layout & References** | `add_image_to_document`, `configure_document_layout`, `add_document_reference`, `add_footnote` |
 | **Styling & Tables** | `format_paragraph`, `add_table` *(accounting rows + cantSplit)*, `format_table`, `update_table_cell` |
 
 ### Word Live-App Tools (9)
@@ -513,9 +521,9 @@ Run the full unit and integration test suite with the project virtual environmen
 .venv/bin/pytest tests/ -v
 ```
 
-This runs **170 tests** across 10 test modules covering:
+This runs **179 tests** across 10 test modules covering:
 - Excel file-level read/write, `header_metadata` 4-line institutional headers & Smart Magnitude scaling, layout-agnostic multi-table semantic analysis (`src/utils/sheet_layout.py`), sparse `ws._cells` 500k+ ghost-sheet scanning, `batch_write_ranges` (`fill_formula` 1D/2D & dict translation, aliases, quote sanitization, single-active-workbook `workbook_id` auto-resolution), batch formatting, named styles, tables, cross-sheet charts, data validation, lossless `x14` extensions, Threaded Comments/Notes, Scenario Manager preservation/CRUD/apply, R1C1 formula auditing & save linters, atomic `os.replace()` saves, `M365_MCP_FORMULA_GUARD` (`literals_only`/`strict`/`off`), and `M365_MCP_LIVE_SYNC` view-restore / unsaved-edits protection.
-- Frontier Mode (`M365_MCP_MODE=frontier`): 15-to-25-tab mapping, sparse reads, cross-sheet search, multi-hop trace, full-workbook audit, incremental diff, and `excel_live_test_scenarios`.
+- Frontier Mode (`M365_MCP_MODE=frontier`): 15-to-45-tab mapping (with auto-compaction above 25 tabs), 40,000-formula sheet slicing and row-bucketed tracing, sparse reads, cross-sheet search, multi-hop trace, full-workbook audit, incremental diff, and `excel_live_test_scenarios`.
 - Word & PowerPoint capabilities and native charts: optional `document_id` / `presentation_id` auto-resolution, Word deferred working-copy saves, `word_live_save` dirty-edit guard (`UnsavedInMemoryEditsError`), rich `.docx` paragraph/table/layout/TOC styling, 16:9 widescreen decks, 1-call `batch_add_slides`, and independent native `word_chart_*` / `ppt_chart_*` classic + `chartEx` chart suites.
 - Multi-Workspace Template Profiles, strict per-workspace template isolation, Antigravity plugins/installer/Settings Apps env-var & profile drift guards, `/sjr-agwsofficeinit` workspace guards, security & session isolation (`ContextVar`, MCP project-folder write protection, `M365_MCP_BLOCKED_DIRS`, `M365_MCP_RESTRICT_WRITE_TO_PROJECT_DIR`), AFK (`awaiting_user_action: true`) hard-stop guards, and automated validation of all 9 Finance `skills/*/SKILL.md` playbooks.
 
@@ -548,7 +556,7 @@ m365-mac-mcp/
 ├── src/
 │   ├── m365_mac_mcp_server.py        # Main MCP server, tool registration, profiles & session hooks
 │   ├── office365_mcp_server.py       # Backwards-compatible deprecation shim
-│   ├── frontier/                     # Isolated Frontier Mode 15-25 tab engine (analyzer, dependency_graph, snapshot_cache, register)
+│   ├── frontier/                     # Isolated Frontier Mode 15-45 tab engine (analyzer, dependency_graph, snapshot_cache, register)
 │   ├── charts/                       # Independent native Word & PowerPoint classic + chartEx studio chart engine
 │   ├── controllers/
 │   │   ├── excel_controller.py       # ExcelController facade composing modular domain mixins
@@ -585,7 +593,7 @@ m365-mac-mcp/
 │   ├── EXECUTIVE_COMPARISON_MATRIX.md          # Standalone 16GB/32GB/64GB M4 comparison matrix
 │   └── HARDWARE_AND_PROFILE_GUIDE.md           # 16GB/32GB/64GB M4 model & M365_MCP_PROFILE guide
 ├── Model-MCP Stress Test/
-│   └── STRESS_TEST_SUITE.md                    # 9-Phase / 13-Chat model-agnostic stress-test suite (all 83 standard tools)
+│   └── STRESS_TEST_SUITE.md                    # 9-Phase / 13-Chat model-agnostic stress-test suite (all 106 standard tools)
 ├── Sample Model Config/
 │   ├── SYSTEM_PROMPT.md                        # Recommended Qwen3.6 Finance & M365 system prompt
 │   ├── SYSTEM_PROMPT_FRONTIER.md               # Frontier Mode system prompt for Gemini, Claude & GPT
@@ -605,6 +613,7 @@ m365-mac-mcp/
 │   └── boardroom-brief-generator/SKILL.md
 ├── requirements.txt
 ├── requirements-frontier.txt
+├── CHANGELOG.md
 ├── LICENSE
 ├── NOTICE
 └── README.md

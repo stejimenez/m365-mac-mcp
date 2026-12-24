@@ -867,3 +867,273 @@ async def test_p0_p1_ooxml_xsd_order_chart_labels_tornado_and_live_safety(tmp_pa
     # Corrupt [Content_Types].xml on reconcile logs warning and does not raise
     reconcile_ooxml_package(big_zip, {"parts": {"customXml/x.xml": b"<x/>"}, "ct_overrides": {"/customXml/x.xml": "application/xml"}})
 
+
+@pytest.mark.asyncio
+async def test_word_native_footnotes_and_roundtrip(tmp_path):
+    """Verify native word/footnotes.xml creation, superscript references, match_text splitting, table cell footnotes, and round-trip preservation."""
+    from lxml import etree
+
+    wc = WordController()
+    c = await wc.create_document(title="Footnotes Test", language="es-DO")
+    did = c["document_id"]
+    try:
+        await wc.add_paragraph(document_id=did, text="EBITDA reached $42.5M in FY2025 before adjustments.")
+        await wc.add_table(document_id=did, data=[["Metric", "Value"], ["IRR", "18.4%"]])
+
+        fn1 = await wc.add_footnote(
+            document_id=did,
+            text="Excludes **one-time** restructuring charges.",
+            paragraph_index=-1,
+            match_text="$42.5M",
+            formatting={"font_size": 8.5, "color": "#595959"},
+        )
+        assert fn1["status"] == "success"
+        assert fn1["footnote_id"] == 1
+        assert fn1["location"] == "body"
+
+        fn2 = await wc.add_footnote(
+            document_id=did,
+            text="Calculated on unlevered cash flows.",
+            table_index=0,
+            row=1,
+            column=0,
+        )
+        assert fn2["status"] == "success"
+        assert fn2["footnote_id"] == 2
+        assert fn2["location"] == "table"
+
+        with pytest.raises(ValueError, match="not found"):
+            await wc.add_footnote(document_id=did, text="Missing anchor", paragraph_index=-1, match_text="NONEXISTENT")
+
+        out_path = tmp_path / "footnotes.docx"
+        await wc.save_document(document_id=did, file_path=str(out_path))
+    finally:
+        await wc.close_document(did)
+
+    with zipfile.ZipFile(out_path, "r") as zf:
+        names = set(zf.namelist())
+        assert "word/footnotes.xml" in names
+        ct_xml = zf.read("[Content_Types].xml").decode("utf-8")
+        assert "wordprocessingml.footnotes+xml" in ct_xml
+        rels_xml = zf.read("word/_rels/document.xml.rels").decode("utf-8")
+        assert "relationships/footnotes" in rels_xml
+        settings_xml = zf.read("word/settings.xml").decode("utf-8")
+        assert "footnotePr" in settings_xml
+        styles_xml = zf.read("word/styles.xml").decode("utf-8")
+        assert 'styleId="FootnoteReference"' in styles_xml
+        assert 'val="superscript"' in styles_xml
+        assert 'styleId="FootnoteText"' in styles_xml
+
+        fn_root = etree.fromstring(zf.read("word/footnotes.xml"))
+        w_ns = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+        fn_ids = [el.get(f"{w_ns}id") for el in fn_root.findall(f"{w_ns}footnote")]
+        assert "-1" in fn_ids and "0" in fn_ids and "1" in fn_ids and "2" in fn_ids
+        fn_xml_str = zf.read("word/footnotes.xml").decode("utf-8")
+        assert "one-time" in fn_xml_str and "unlevered cash flows" in fn_xml_str
+        # ECMA-376 CT_RPr order: <w:color> must precede <w:sz> / <w:szCs>
+        assert fn_xml_str.index("w:color") < fn_xml_str.index("w:sz")
+
+        doc_xml_str = zf.read("word/document.xml").decode("utf-8")
+        assert 'footnoteReference w:id="1"' in doc_xml_str
+        assert 'footnoteReference w:id="2"' in doc_xml_str
+
+    # Round-trip: reopen saved docx and append a 3rd footnote without losing #1 or #2
+    opened = await wc.open_document(str(out_path))
+    did2 = opened["document_id"]
+    try:
+        fn3 = await wc.add_footnote(document_id=did2, text="Third methodology note.", paragraph_index=-1)
+        assert fn3["footnote_id"] == 3
+        out2 = tmp_path / "footnotes_rt.docx"
+        await wc.save_document(document_id=did2, file_path=str(out2))
+    finally:
+        await wc.close_document(did2)
+
+    with zipfile.ZipFile(out2, "r") as zf:
+        fn_root2 = etree.fromstring(zf.read("word/footnotes.xml"))
+        w_ns = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+        fn_ids2 = [el.get(f"{w_ns}id") for el in fn_root2.findall(f"{w_ns}footnote")]
+        assert {"-1", "0", "1", "2", "3"}.issubset(set(fn_ids2))
+
+
+@pytest.mark.asyncio
+async def test_table_of_tables_custom_spanish_label_and_cell_padding_inheritance(tmp_path):
+    """Verify table_of_tables respects custom label='Tabla', defaults to 'Table', and cell_padding pt/inheritance."""
+    wc = WordController()
+    c = await wc.create_document(title="Spanish Refs & Table Padding")
+    did = c["document_id"]
+    try:
+        r_es = await wc.add_reference(document_id=did, kind="table_of_tables", label="Tabla", title="Índice de Tablas")
+        assert r_es["label"] == "Tabla"
+        r_en = await wc.add_reference(document_id=did, kind="table_of_tables")
+        assert r_en["label"] == "Table"
+
+        # Table 0: omit cell_padding -> zero <w:tcMar> (inherits <w:tblCellMar> from table style)
+        await wc.add_table(document_id=did, data=[["A", "B"], ["1", "2"]], style="Table Grid")
+        # Table 1: explicit cell_padding in points -> 4pt=80dxa, 6pt=120dxa
+        await wc.add_table(
+            document_id=did,
+            data=[["C", "D"], ["3", "4"]],
+            cell_padding={"top": 4, "bottom": 4, "left": 6, "right": 6},
+        )
+        # Table 2: explicit padding then cleared via cell_padding={}
+        await wc.add_table(
+            document_id=did,
+            data=[["E", "F"], ["5", "6"]],
+            cell_padding={"top": 5, "bottom": 5, "left": 8, "right": 8},
+        )
+        await wc.format_table(document_id=did, table_index=2, cell_padding={})
+
+        out_path = tmp_path / "refs_padding.docx"
+        await wc.save_document(document_id=did, file_path=str(out_path))
+    finally:
+        await wc.close_document(did)
+
+    with zipfile.ZipFile(out_path, "r") as zf:
+        doc_xml = zf.read("word/document.xml").decode("utf-8")
+        assert 'TOC \\h \\z \\c "Tabla"' in doc_xml
+        assert 'TOC \\h \\z \\c "Table"' in doc_xml
+
+    doc = Document(str(out_path))
+    qn_tcmar = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}tcMar"
+    qn_top = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}top"
+    qn_left = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}left"
+    qn_w = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}w"
+    # Table 0 has zero <w:tcMar>
+    assert doc.tables[0].cell(0, 0)._tc.find(f".//{qn_tcmar}") is None
+    # Table 1 has exact pt -> dxa (4pt=80, 6pt=120)
+    t1_mar = doc.tables[1].cell(0, 0)._tc.find(f".//{qn_tcmar}")
+    assert t1_mar is not None
+    assert t1_mar.find(qn_top).get(qn_w) == "80"
+    assert t1_mar.find(qn_left).get(qn_w) == "120"
+    # Table 2 had <w:tcMar> cleared by format_table(cell_padding={})
+    assert doc.tables[2].cell(0, 0)._tc.find(f".//{qn_tcmar}") is None
+
+
+@pytest.mark.asyncio
+async def test_landscape_portrait_section_breaks_auto_resize_header_footer(tmp_path):
+    """Verify Portrait -> Landscape -> Portrait section breaks auto-clone, preserve logo rels, and resize header/footer widths."""
+    from lxml import etree
+
+    # Create a tiny valid 1x1 PNG logo
+    logo_path = tmp_path / "logo.png"
+    logo_path.write_bytes(
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+        b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0"
+        b"\x00\x00\x03\x01\x01\x00\x18\xdd\x8d\xb0\x00\x00\x00\x00IEND\xaeB`\x82"
+    )
+
+    wc = WordController()
+    c = await wc.create_document(title="Orientation Auto-Width")
+    did = c["document_id"]
+    try:
+        # Section 0: Portrait 8.5" x 11", margins 0.85" -> printable width 6.8" (9792 dxa)
+        r0 = await wc.configure_layout(
+            document_id=did,
+            orientation="portrait",
+            margins={"top": 0.85, "bottom": 0.85, "left": 0.85, "right": 0.85},
+            header={"left": "Executive Report", "center": "Confidential", "right": "FY2025", "logo_path": str(logo_path), "logo_width": 0.5},
+            footer={"left": "Client Memo", "page_numbers": True},
+        )
+        assert r0["printable_width_inches"] == 6.8
+
+        # Section 1: Landscape 11" x 8.5", margins 0.75" -> printable width 9.5" (13680 dxa), NO replacement header/footer
+        r1 = await wc.configure_layout(
+            document_id=did,
+            add_section_break="new_page",
+            orientation="landscape",
+            margins={"top": 0.75, "bottom": 0.75, "left": 0.75, "right": 0.75},
+        )
+        assert r1["orientation"] == "landscape"
+        assert r1["printable_width_inches"] == 9.5
+
+        # Section 2: Return to Portrait 8.5" x 11", margins 0.85" -> printable width 6.8" (9792 dxa)
+        r2 = await wc.configure_layout(
+            document_id=did,
+            add_section_break="new_page",
+            orientation="portrait",
+            margins={"top": 0.85, "bottom": 0.85, "left": 0.85, "right": 0.85},
+        )
+        assert r2["orientation"] == "portrait"
+        assert r2["printable_width_inches"] == 6.8
+
+        out_path = tmp_path / "orientations.docx"
+        await wc.save_document(document_id=did, file_path=str(out_path))
+    finally:
+        await wc.close_document(did)
+
+    doc = Document(str(out_path))
+    assert len(doc.sections) == 3
+    w_ns = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+
+    def _right_tab_pos(hf) -> int:
+        tabs = [t for t in hf._element.findall(f".//{w_ns}tab") if t.get(f"{w_ns}val") == "right"]
+        assert tabs, "Expected right-aligned tab stop"
+        return int(tabs[0].get(f"{w_ns}pos"))
+
+    # Section 0 stays Portrait 6.8" (9792 dxa)
+    assert abs(_right_tab_pos(doc.sections[0].header) - 9792) <= 20
+    # Section 1 auto-unlinked & widened to Landscape 9.5" (13680 dxa), preserving logo rel
+    assert not doc.sections[1].header.is_linked_to_previous
+    assert abs(_right_tab_pos(doc.sections[1].header) - 13680) <= 20
+    assert abs(_right_tab_pos(doc.sections[1].footer) - 13680) <= 20
+    assert any("image" in rel.reltype for rel in doc.sections[1].header.part.rels.values())
+    # Section 2 auto-narrowed back to Portrait 6.8" (9792 dxa)
+    assert not doc.sections[2].header.is_linked_to_previous
+    assert abs(_right_tab_pos(doc.sections[2].header) - 9792) <= 20
+
+
+@pytest.mark.asyncio
+async def test_document_proofing_language_word_ppt_excel(tmp_path):
+    """Verify BCP-47 language propagates across Word, PowerPoint, and Excel core/proofing XML."""
+    from controllers.excel_controller import ExcelController
+    from controllers.powerpoint_controller import PowerPointController
+
+    # 1. Word
+    wc = WordController()
+    wd = await wc.create_document(title="Informe Financiero", language="es-DO")
+    wd_id = wd["document_id"]
+    try:
+        assert wd["language"] == "es-DO"
+        await wc.add_paragraph(document_id=wd_id, text="Resumen Ejecutivo")
+        w_out = tmp_path / "es_do.docx"
+        await wc.save_document(document_id=wd_id, file_path=str(w_out))
+        upd = await wc.set_document_properties(document_id=wd_id, language="fr-FR")
+        assert upd["properties"]["language"] == "fr-FR"
+    finally:
+        await wc.close_document(wd_id)
+
+    with zipfile.ZipFile(w_out, "r") as zf:
+        assert "es-DO" in zf.read("docProps/core.xml").decode("utf-8")
+        assert 'w:val="es-DO"' in zf.read("word/styles.xml").decode("utf-8")
+
+    # 2. PowerPoint
+    pc = PowerPointController()
+    pd = await pc.create_presentation(title="Presentación Ejecutiva", language="es-DO")
+    pd_id = pd["presentation_id"]
+    try:
+        assert pd["language"] == "es-DO"
+        await pc.add_text(slide_id=pd["first_slide_id"], text="Resultados Q4")
+        p_out = tmp_path / "es_do.pptx"
+        await pc.save_presentation(presentation_id=pd_id, file_path=str(p_out))
+    finally:
+        pc.active_presentations.pop(pd_id, None)
+
+    with zipfile.ZipFile(p_out, "r") as zf:
+        assert "es-DO" in zf.read("docProps/core.xml").decode("utf-8")
+        assert 'lang="es-DO"' in zf.read("ppt/slides/slide1.xml").decode("utf-8")
+
+    # 3. Excel
+    ec = ExcelController()
+    ed = await ec.create_workbook(title="Modelo Financiero", language="es-DO")
+    ed_id = ed["workbook_id"]
+    try:
+        assert ed["language"] == "es-DO"
+        e_out = tmp_path / "es_do.xlsx"
+        await ec.save_workbook(workbook_id=ed_id, file_path=str(e_out))
+    finally:
+        await ec.close_workbook(ed_id)
+
+    with zipfile.ZipFile(e_out, "r") as zf:
+        assert "es-DO" in zf.read("docProps/core.xml").decode("utf-8")
+
+

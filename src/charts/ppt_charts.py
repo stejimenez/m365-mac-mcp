@@ -676,6 +676,7 @@ class PowerPointChartManager:
             preserve_link=preserve_link,
             extra_meta=extra,
             applescript=self.pc.applescript,
+            language=meta.get("language"),
         )
 
     async def create_chart(
@@ -738,6 +739,7 @@ class PowerPointChartManager:
                 "layout": dict(layout or {}),
             },
             applescript=self.pc.applescript,
+            language=pres_entry["metadata"].get("language") or (prs.core_properties.language or None),
         )
 
         async with self.pc._get_handle_lock(prs_id):

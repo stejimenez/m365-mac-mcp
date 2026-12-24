@@ -319,6 +319,34 @@ def _resolve_waterfall_totals(raw_vals: Sequence[Optional[float]], total_indices
     return sorted(set(out))
 
 
+def _resolve_cx_show_data_labels(el_cfg: Dict[str, Any], default: bool = True) -> bool:
+    for key in ("data_labels", "show_data_labels"):
+        if key in el_cfg and el_cfg[key] is not None:
+            raw = el_cfg[key]
+            if isinstance(raw, dict):
+                if "show" in raw:
+                    return bool(raw["show"])
+                if "enabled" in raw:
+                    return bool(raw["enabled"])
+                return True
+            return bool(raw)
+    return default
+
+
+def _series_cx_show_data_labels(series_dict: Dict[str, Any], chart_default: bool) -> bool:
+    for key in ("data_labels", "show_data_labels"):
+        if key in series_dict and series_dict[key] is not None:
+            raw = series_dict[key]
+            if isinstance(raw, dict):
+                if "show" in raw:
+                    return bool(raw["show"])
+                if "enabled" in raw:
+                    return bool(raw["enabled"])
+                return True
+            return bool(raw)
+    return chart_default
+
+
 def build_chartex_xml(
     *,
     chart_type: str,
@@ -337,6 +365,7 @@ def build_chartex_xml(
     options: Optional[Dict[str, Any]] = None,
     hierarchy_levels: Optional[Sequence[Sequence[str]]] = None,
     external_rid: str = "rId1",
+    language: Optional[str] = None,
 ) -> bytes:
     """Build a complete, Office 365 for Mac compatible <cx:chartSpace> XML document."""
     el_cfg = dict(elements or {})
@@ -455,7 +484,7 @@ def build_chartex_xml(
         "pareto": "clusteredColumn",
     }
     layout_id = layout_map[chart_type]
-    show_dlbls = el_cfg.get("show_data_labels", chart_type not in ("box_whisker",))
+    show_dlbls = _resolve_cx_show_data_labels(el_cfg, chart_type not in ("box_whisker",))
 
     for s_pos, (orig_i, s) in enumerate(vis_pairs):
         ser_guid = "{" + str(uuid.uuid4()).upper() + "}"
@@ -491,7 +520,7 @@ def build_chartex_xml(
                 _sub(ln, _a("noFill"))
 
         use_light_lbl = _use_light_inner_labels(chart_type, theme, opt_cfg.get("parent_label_layout"))
-        if show_dlbls:
+        if _series_cx_show_data_labels(s, show_dlbls):
             dl_attrs: Dict[str, str] = {}
             if is_waterfall or chart_type in ("histogram", "pareto"):
                 dl_attrs["pos"] = "outEnd"
@@ -592,4 +621,10 @@ def build_chartex_xml(
 
     # Note: Do NOT emit custom <cx:extLst> elements inside <cx:chartSpace> — Office 365 rejects unknown
     # chartEx extensions. Host adapters store metadata on <p:cNvPr descr> / <wp:docPr descr> instead.
+    eff_lang = str(language or "en-US").strip() or "en-US"
+    if eff_lang != "en-US":
+        for node in root.iter():
+            if node.get("lang") == "en-US":
+                node.set("lang", eff_lang)
+
     return etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)

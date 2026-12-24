@@ -8,6 +8,7 @@ live Word integration (PDF/RTF/TXT export & open-in-app) via AppleScriptBridge.
 
 import asyncio
 import atexit
+import copy
 import re
 import shutil
 import time
@@ -19,9 +20,13 @@ from docx import Document
 from docx.enum.section import WD_ORIENT, WD_SECTION
 from docx.enum.table import WD_ALIGN_VERTICAL, WD_TABLE_ALIGNMENT
 from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_TAB_ALIGNMENT
+from docx.opc.constants import CONTENT_TYPE, RELATIONSHIP_TYPE
+from docx.opc.packuri import PackURI
+from docx.opc.part import Part
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.shared import Inches, Pt, RGBColor
+from lxml import etree
 
 from charts.word_charts import WordChartManager
 from integrations.applescript_bridge import AppleScriptBridge
@@ -40,6 +45,7 @@ from utils.validators import (
     atomic_save_via_temp,
     get_client_project_dir,
     is_within_trusted_project_dir,
+    normalize_bcp47_language,
     resolve_file_path,
     sanitize_for_json,
 )
@@ -124,10 +130,12 @@ class WordController(HandleLockMixin):
         open_in_word: bool = False,
         template_profile: Optional[str] = None,
         working_dir: Optional[str] = None,
+        language: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Create a new Word document (.docx)."""
         self._evict_if_needed()
         document_id = str(uuid.uuid4())
+        norm_lang = self._normalize_bcp47_language(language) if language is not None else None
 
         tpl, matched_profile = resolve_template_with_profile(
             template_path,
@@ -148,6 +156,8 @@ class WordController(HandleLockMixin):
             doc.core_properties.title = title
             if add_title_heading and title != "New Document":
                 doc.add_heading(title, level=1)
+        if norm_lang:
+            self._set_document_language(doc, norm_lang)
 
         temp_file = self.temp_dir / f"{document_id}.docx"
         await asyncio.to_thread(doc.save, str(temp_file))
@@ -182,6 +192,8 @@ class WordController(HandleLockMixin):
             metadata["template_used"] = str(tpl)
         if matched_profile is not None:
             metadata["template_profile"] = matched_profile["name"]
+        if norm_lang:
+            metadata["language"] = norm_lang
         if open_note:
             metadata["note"] = open_note
 
@@ -1032,12 +1044,15 @@ class WordController(HandleLockMixin):
         author: Optional[str] = None,
         subject: Optional[str] = None,
         comments: Optional[str] = None,
+        language: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Update document core metadata properties."""
+        """Update document core metadata properties and optional OOXML proofing language."""
+        norm_lang = self._normalize_bcp47_language(language) if language is not None else None
         document_id = self._resolve_document_id(document_id)
         entry = self._get_entry(document_id)
         async with self._get_handle_lock(document_id):
-            cp = entry["docx_object"].core_properties
+            doc = entry["docx_object"]
+            cp = doc.core_properties
             if title is not None:
                 cp.title = title
                 entry["metadata"]["title"] = title
@@ -1047,12 +1062,16 @@ class WordController(HandleLockMixin):
                 cp.subject = subject
             if comments is not None:
                 cp.comments = comments
+            if norm_lang is not None:
+                self._set_document_language(doc, norm_lang)
+                entry["metadata"]["language"] = norm_lang
             await self._save_working_copy(entry)
             props_out = {
                 "title": cp.title or "",
                 "author": cp.author or "",
                 "subject": cp.subject or "",
                 "comments": cp.comments or "",
+                "language": cp.language or "",
             }
         return {
             "status": "success",
@@ -1182,12 +1201,15 @@ class WordController(HandleLockMixin):
                 sb_key = str(add_section_break).strip().lower()
                 if sb_key not in sb_map:
                     raise ValueError(f"Invalid add_section_break '{add_section_break}'. Use one of {sorted(sb_map)}.")
+                prev_sec_for_width = doc.sections[-1]
+                old_printable_dxa = self._section_printable_dxa(prev_sec_for_width)
                 sec = doc.add_section(sb_map[sb_key])
                 sec_idx_out = len(doc.sections) - 1
             else:
                 sec = self._resolve_section(doc, section_index)
                 n_secs = len(doc.sections)
                 sec_idx_out = n_secs + section_index if section_index < 0 else section_index
+                old_printable_dxa = self._section_printable_dxa(sec)
 
             if orientation is not None:
                 o_key = str(orientation).strip().lower()
@@ -1223,6 +1245,7 @@ class WordController(HandleLockMixin):
                 sec.different_first_page_header_footer = True
 
             fields_added = False
+            explicit_slots: set[str] = set()
             for slot_name, slot_spec in (
                 ("header", header),
                 ("footer", footer),
@@ -1230,11 +1253,35 @@ class WordController(HandleLockMixin):
                 ("first_page_footer", first_page_footer),
             ):
                 if slot_spec is not None:
+                    explicit_slots.add(slot_name)
                     slot_obj = getattr(sec, slot_name)
                     used_fields = await self._populate_header_footer(
                         slot_obj, slot_spec, is_header=("header" in slot_name), section=sec
                     )
                     fields_added = fields_added or used_fields
+
+            # Auto-widen/narrow inherited or existing headers/footers when printable width changes
+            # (e.g. Portrait letterhead .dotx -> Landscape wide-table section -> Portrait return)
+            new_printable_dxa = self._section_printable_dxa(sec)
+            if (
+                old_printable_dxa > 0
+                and new_printable_dxa > 0
+                and abs(new_printable_dxa - old_printable_dxa) > 20
+            ):
+                for slot_name in ("header", "footer", "first_page_header", "first_page_footer"):
+                    if slot_name in explicit_slots:
+                        continue
+                    if slot_name.startswith("first_page_") and not sec.different_first_page_header_footer:
+                        continue
+                    slot_obj = getattr(sec, slot_name)
+                    if slot_obj.is_linked_to_previous and sec_idx_out > 0:
+                        self._clone_and_resize_header_footer(
+                            doc, sec_idx_out, slot_name, old_printable_dxa, new_printable_dxa
+                        )
+                    elif not slot_obj.is_linked_to_previous:
+                        self._resize_hf_element_widths(
+                            slot_obj._element, old_printable_dxa, new_printable_dxa
+                        )
 
             if fields_added:
                 self._enable_update_fields_on_open(doc)
@@ -1243,6 +1290,11 @@ class WordController(HandleLockMixin):
             await self._save_working_copy(entry)
             sec_count = len(doc.sections)
             orient_out = "landscape" if sec.orientation == WD_ORIENT.LANDSCAPE else "portrait"
+            printable_w_in = round(new_printable_dxa / 1440.0, 2) if new_printable_dxa > 0 else None
+            ph = getattr(sec, "page_height", None) or Inches(11.0)
+            tm = getattr(sec, "top_margin", None) or Inches(1.0)
+            bm = getattr(sec, "bottom_margin", None) or Inches(1.0)
+            printable_h_in = round(max(0, int(ph) - int(tm) - int(bm)) / 914400.0, 2)
 
         return {
             "status": "success",
@@ -1250,6 +1302,8 @@ class WordController(HandleLockMixin):
             "section_index": sec_idx_out,
             "section_count": sec_count,
             "orientation": orient_out,
+            "printable_width_inches": printable_w_in,
+            "printable_height_inches": printable_h_in,
             "different_first_page_header_footer": bool(sec.different_first_page_header_footer),
             "page_break_added": bool(add_page_break),
             "section_break_added": add_section_break,
@@ -1261,7 +1315,7 @@ class WordController(HandleLockMixin):
         kind: str = "toc",
         title: Optional[str] = None,
         max_level: int = 3,
-        label: str = "Figure",
+        label: Optional[str] = None,
         caption_text: Optional[str] = None,
         keep_with_next: bool = True,
         formatting: Optional[Dict[str, Any]] = None,
@@ -1276,7 +1330,10 @@ class WordController(HandleLockMixin):
         entry = self._get_entry(document_id)
         async with self._get_handle_lock(document_id):
             doc = entry["docx_object"]
-            eff_label = "Table" if k == "table_of_tables" else (label or "Figure")
+            if label is not None and str(label).strip():
+                eff_label = str(label).strip()
+            else:
+                eff_label = "Table" if k == "table_of_tables" else "Figure"
 
             if k == "caption":
                 if not caption_text:
@@ -1335,6 +1392,627 @@ class WordController(HandleLockMixin):
             "paragraph_index": para_idx,
             "update_fields_on_open": True,
         }
+
+    # ------------------------------------------------------------------
+    # Native Word Footnotes (ISO/IEC 29500-1 §17.11)
+    # ------------------------------------------------------------------
+
+    async def add_footnote(
+        self,
+        document_id: Optional[str] = None,
+        text: str = "",
+        paragraph_index: int = -1,
+        match_text: Optional[str] = None,
+        table_index: Optional[int] = None,
+        row: Optional[int] = None,
+        column: Optional[int] = None,
+        cell_paragraph_index: int = -1,
+        parse_markdown: bool = True,
+        formatting: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Insert a native OOXML Word footnote (word/footnotes.xml + superscript <w:footnoteReference>)."""
+        fn_text = "" if text is None else str(text)
+        if not fn_text.strip():
+            raise ValueError("Footnote text must be non-empty.")
+
+        document_id = self._resolve_document_id(document_id)
+        entry = self._get_entry(document_id)
+        async with self._get_handle_lock(document_id):
+            doc = entry["docx_object"]
+            location = "body"
+            resolved_para_idx: int
+
+            if table_index is not None:
+                if row is None or column is None:
+                    raise ValueError("row and column are required when table_index is provided.")
+                if table_index < 0 or table_index >= len(doc.tables):
+                    raise IndexError(f"table_index {table_index} out of range (0..{len(doc.tables) - 1})")
+                tbl = doc.tables[table_index]
+                r_idx = len(tbl.rows) + row if row < 0 else row
+                c_idx = len(tbl.columns) + column if column < 0 else column
+                if r_idx < 0 or r_idx >= len(tbl.rows):
+                    raise IndexError(f"row {row} out of range (0..{len(tbl.rows) - 1})")
+                if c_idx < 0 or c_idx >= len(tbl.columns):
+                    raise IndexError(f"column {column} out of range (0..{len(tbl.columns) - 1})")
+                cell = tbl.cell(r_idx, c_idx)
+                n_cp = len(cell.paragraphs)
+                resolved_para_idx = n_cp + cell_paragraph_index if cell_paragraph_index < 0 else cell_paragraph_index
+                if resolved_para_idx < 0 or resolved_para_idx >= n_cp:
+                    raise IndexError(f"cell_paragraph_index {cell_paragraph_index} out of range (0..{n_cp - 1})")
+                target_para = cell.paragraphs[resolved_para_idx]
+                location = "table"
+            else:
+                n_p = len(doc.paragraphs)
+                if n_p == 0:
+                    raise ValueError("Document has no paragraphs to anchor a footnote. Add a paragraph first.")
+                resolved_para_idx = n_p + paragraph_index if paragraph_index < 0 else paragraph_index
+                if resolved_para_idx < 0 or resolved_para_idx >= n_p:
+                    raise IndexError(f"paragraph_index {paragraph_index} out of range (0..{n_p - 1})")
+                target_para = doc.paragraphs[resolved_para_idx]
+
+            # Validate match_text before mutating footnotes.xml so failures remain atomic
+            if match_text is not None and match_text != "":
+                if match_text not in (target_para.text or ""):
+                    raise ValueError(
+                        f"match_text '{match_text}' not found in target paragraph ({location} index {resolved_para_idx})."
+                    )
+
+            fn_part, fn_root, is_xml_part = self._get_or_create_footnotes_part(doc)
+            existing_ids: List[int] = [0]
+            for fn_el in fn_root.findall(qn("w:footnote")):
+                raw_id = fn_el.get(qn("w:id"))
+                if raw_id is not None and raw_id.lstrip("-").isdigit():
+                    existing_ids.append(int(raw_id))
+            next_id = max(existing_ids) + 1
+
+            self._ensure_footnote_styles(doc)
+            self._ensure_settings_footnote_pr(doc)
+
+            # Build <w:footnote w:id="{next_id}">
+            doc_lang = entry["metadata"].get("language") or (doc.core_properties.language or None)
+            fn_node = etree.SubElement(fn_root, qn("w:footnote"))
+            fn_node.set(qn("w:id"), str(next_id))
+            fn_p = etree.SubElement(fn_node, qn("w:p"))
+            fn_ppr = etree.SubElement(fn_p, qn("w:pPr"))
+            fn_pstyle = etree.SubElement(fn_ppr, qn("w:pStyle"))
+            fn_pstyle.set(qn("w:val"), "FootnoteText")
+
+            # Leading <w:footnoteRef/> mark
+            ref_r = etree.SubElement(fn_p, qn("w:r"))
+            ref_rpr = etree.SubElement(ref_r, qn("w:rPr"))
+            ref_rstyle = etree.SubElement(ref_rpr, qn("w:rStyle"))
+            ref_rstyle.set(qn("w:val"), "FootnoteReference")
+            etree.SubElement(ref_r, qn("w:footnoteRef"))
+
+            # Space separator after footnote number
+            sp_r = etree.SubElement(fn_p, qn("w:r"))
+            sp_t = etree.SubElement(sp_r, qn("w:t"))
+            sp_t.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+            sp_t.text = " "
+
+            # Append formatted/markdown text runs into fn_p
+            self._append_ooxml_text_runs(
+                fn_p,
+                fn_text,
+                parse_markdown=parse_markdown,
+                formatting=formatting,
+                language=doc_lang,
+            )
+
+            if not is_xml_part:
+                fn_part._blob = etree.tostring(
+                    fn_root, xml_declaration=True, encoding="UTF-8", standalone=True
+                )
+
+            # Insert superscript <w:footnoteReference w:id="{next_id}"/> into anchor paragraph
+            self._insert_footnote_reference_in_paragraph(
+                target_para, next_id, match_text=match_text
+            )
+
+            await self._save_working_copy(entry)
+
+        return {
+            "status": "success",
+            "document_id": document_id,
+            "footnote_id": next_id,
+            "location": location,
+            "paragraph_index": resolved_para_idx,
+            "anchored_after": match_text,
+        }
+
+    # ------------------------------------------------------------------
+    # Footnote, Language & Section Header/Footer Auto-Width Helpers
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _normalize_bcp47_language(raw: Optional[str]) -> Optional[str]:
+        return normalize_bcp47_language(raw)
+
+    @classmethod
+    def _set_document_language(cls, doc, lang: str) -> None:
+        """Set Word core language, styles.xml docDefaults/Normal w:lang, and update existing w:lang overrides."""
+        doc.core_properties.language = lang
+        styles_el = doc.styles.element
+
+        # 1. <w:docDefaults><w:rPrDefault><w:rPr><w:lang w:val="..."/>
+        doc_defaults = styles_el.find(qn("w:docDefaults"))
+        if doc_defaults is None:
+            doc_defaults = OxmlElement("w:docDefaults")
+            styles_el.insert(0, doc_defaults)
+        rpr_default = doc_defaults.find(qn("w:rPrDefault"))
+        if rpr_default is None:
+            rpr_default = OxmlElement("w:rPrDefault")
+            doc_defaults.insert(0, rpr_default)
+        rpr = rpr_default.find(qn("w:rPr"))
+        if rpr is None:
+            rpr = OxmlElement("w:rPr")
+            rpr_default.append(rpr)
+        lang_el = rpr.find(qn("w:lang"))
+        if lang_el is None:
+            lang_el = OxmlElement("w:lang")
+            rpr.append(lang_el)
+        lang_el.set(qn("w:val"), lang)
+
+        # 2. Default paragraph style (Normal)
+        for st in styles_el.findall(qn("w:style")):
+            if st.get(qn("w:type")) == "paragraph" and (
+                st.get(qn("w:default")) == "1" or st.get(qn("w:styleId")) == "Normal"
+            ):
+                st_rpr = st.find(qn("w:rPr"))
+                if st_rpr is None:
+                    st_rpr = OxmlElement("w:rPr")
+                    st.append(st_rpr)
+                st_lang = st_rpr.find(qn("w:lang"))
+                if st_lang is None:
+                    st_lang = OxmlElement("w:lang")
+                    st_rpr.append(st_lang)
+                st_lang.set(qn("w:val"), lang)
+
+        # 3. Update any existing explicit <w:lang> tags on body and header/footer runs
+        for existing_lang in doc.element.body.findall(f".//{qn('w:lang')}"):
+            existing_lang.set(qn("w:val"), lang)
+        for sec in doc.sections:
+            for slot in ("header", "footer", "first_page_header", "first_page_footer"):
+                hf = getattr(sec, slot, None)
+                if hf is not None and not hf.is_linked_to_previous:
+                    for existing_lang in hf._element.findall(f".//{qn('w:lang')}"):
+                        existing_lang.set(qn("w:val"), lang)
+
+    @staticmethod
+    def _section_printable_dxa(section) -> int:
+        pw = getattr(section, "page_width", None) or Inches(8.5)
+        lm = getattr(section, "left_margin", None) or Inches(1.0)
+        rm = getattr(section, "right_margin", None) or Inches(1.0)
+        printable_emu = int(pw) - int(lm) - int(rm)
+        return max(0, int(round(printable_emu / 635.0)))
+
+    @classmethod
+    def _hf_has_content(cls, hf_el) -> bool:
+        if hf_el.findall(f".//{qn('w:tbl')}") or hf_el.findall(f".//{qn('w:drawing')}") or hf_el.findall(f".//{qn('w:pict')}"):
+            return True
+        if hf_el.findall(f".//{qn('w:tab')}") or hf_el.findall(f".//{qn('w:fldSimple')}") or hf_el.findall(f".//{qn('w:instrText')}"):
+            return True
+        for t in hf_el.findall(f".//{qn('w:t')}"):
+            if t.text and t.text.strip():
+                return True
+        return False
+
+    @classmethod
+    def _clone_and_resize_header_footer(
+        cls,
+        doc,
+        sec_idx: int,
+        slot_name: str,
+        old_printable_dxa: int,
+        new_printable_dxa: int,
+    ) -> None:
+        """Clone an inherited header/footer from the nearest linked ancestor section and resize widths."""
+        src_hf = None
+        src_idx = -1
+        for idx in range(sec_idx - 1, -1, -1):
+            cand = getattr(doc.sections[idx], slot_name)
+            if not cand.is_linked_to_previous or idx == 0:
+                src_hf = cand
+                src_idx = idx
+                break
+        if src_hf is None or not cls._hf_has_content(src_hf._element):
+            return
+
+        src_printable_dxa = cls._section_printable_dxa(doc.sections[src_idx]) or old_printable_dxa
+
+        dst_hf = getattr(doc.sections[sec_idx], slot_name)
+        dst_hf.is_linked_to_previous = False
+
+        # Copy relationships (images/logos, hyperlinks, etc.) and build old->new rId map
+        rid_map: Dict[str, str] = {}
+        for old_rid, rel in src_hf.part.rels.items():
+            if rel.is_external:
+                new_rid = dst_hf.part.relate_to(rel.target_ref, rel.reltype, is_external=True)
+            else:
+                new_rid = dst_hf.part.relate_to(rel.target_part, rel.reltype)
+            rid_map[old_rid] = new_rid
+
+        # Replace default empty XML in dst_hf with deep-copied children from src_hf
+        dst_el = dst_hf._element
+        for child in list(dst_el):
+            dst_el.remove(child)
+
+        r_attrs = (
+            "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}embed",
+            "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id",
+            "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}link",
+        )
+        for child in list(src_hf._element):
+            cloned = copy.deepcopy(child)
+            if rid_map:
+                for node in cloned.iter():
+                    for attr in r_attrs:
+                        val = node.get(attr)
+                        if val in rid_map:
+                            node.set(attr, rid_map[val])
+            dst_el.append(cloned)
+
+        cls._resize_hf_element_widths(dst_el, src_printable_dxa, new_printable_dxa)
+
+    @staticmethod
+    def _resize_hf_element_widths(hf_el, old_dxa: int, new_dxa: int) -> None:
+        """Resize right/center tab stops, full-width tables, and horizontal divider rules in a header/footer."""
+        if old_dxa <= 0 or new_dxa <= 0 or abs(new_dxa - old_dxa) <= 20:
+            return
+        scale = float(new_dxa) / float(old_dxa)
+
+        # 1. Right-aligned and center-aligned paragraph tab stops
+        for tab in hf_el.findall(f".//{qn('w:tab')}"):
+            t_val = (tab.get(qn("w:val")) or "").lower()
+            raw_pos = tab.get(qn("w:pos"))
+            if not raw_pos or not raw_pos.lstrip("-").isdigit():
+                continue
+            pos = int(raw_pos)
+            if t_val == "right" and pos >= int(old_dxa * 0.80):
+                tab.set(qn("w:pos"), str(new_dxa))
+            elif t_val == "center" and int(old_dxa * 0.35) <= pos <= int(old_dxa * 0.65):
+                tab.set(qn("w:pos"), str(new_dxa // 2))
+
+        # 2. Full-width header/footer tables (dxa widths near old printable width)
+        for tbl in hf_el.findall(f".//{qn('w:tbl')}"):
+            tbl_pr = tbl.find(qn("w:tblPr"))
+            tbl_w_el = tbl_pr.find(qn("w:tblW")) if tbl_pr is not None else None
+            tbl_w_dxa = 0
+            if tbl_w_el is not None and (tbl_w_el.get(qn("w:type")) or "dxa") == "dxa":
+                raw_w = tbl_w_el.get(qn("w:w")) or "0"
+                if raw_w.isdigit():
+                    tbl_w_dxa = int(raw_w)
+            grid = tbl.find(qn("w:tblGrid"))
+            grid_cols = grid.findall(qn("w:gridCol")) if grid is not None else []
+            grid_sum = sum(
+                int(gc.get(qn("w:w"))) for gc in grid_cols if (gc.get(qn("w:w")) or "").isdigit()
+            )
+            eff_tbl_w = tbl_w_dxa or grid_sum
+            if eff_tbl_w >= int(old_dxa * 0.80):
+                if tbl_w_el is not None and (tbl_w_el.get(qn("w:type")) or "dxa") == "dxa":
+                    tbl_w_el.set(qn("w:w"), str(new_dxa))
+                if grid_cols and grid_sum > 0:
+                    scaled_cols = [max(180, int(round(int(gc.get(qn("w:w"))) * scale))) for gc in grid_cols if (gc.get(qn("w:w")) or "").isdigit()]
+                    if len(scaled_cols) == len(grid_cols):
+                        diff = new_dxa - sum(scaled_cols)
+                        scaled_cols[-1] = max(180, scaled_cols[-1] + diff)
+                        for gc, new_w in zip(grid_cols, scaled_cols):
+                            gc.set(qn("w:w"), str(new_w))
+                for tr in tbl.findall(qn("w:tr")):
+                    tcs = tr.findall(qn("w:tc"))
+                    tc_ws = []
+                    for tc in tcs:
+                        tc_pr = tc.find(qn("w:tcPr"))
+                        tc_w = tc_pr.find(qn("w:tcW")) if tc_pr is not None else None
+                        if tc_w is not None and (tc_w.get(qn("w:type")) or "dxa") == "dxa" and (tc_w.get(qn("w:w")) or "").isdigit():
+                            tc_ws.append((tc_w, int(tc_w.get(qn("w:w")))))
+                    if tc_ws and sum(w for _, w in tc_ws) >= int(old_dxa * 0.80):
+                        new_tc_ws = [max(180, int(round(w * scale))) for _, w in tc_ws]
+                        diff = new_dxa - sum(new_tc_ws)
+                        new_tc_ws[-1] = max(180, new_tc_ws[-1] + diff)
+                        for (tc_w, _), nw in zip(tc_ws, new_tc_ws):
+                            tc_w.set(qn("w:w"), str(nw))
+
+        # 3. Full-width horizontal DrawingML divider rules (skip logos/images taller than 10pt = 127000 EMU)
+        old_emu = old_dxa * 635
+        new_emu = new_dxa * 635
+        for tag_q in (
+            "{http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing}extent",
+            "{http://schemas.openxmlformats.org/drawingml/2006/main}ext",
+        ):
+            for ext in hf_el.findall(f".//{tag_q}"):
+                cx_s = ext.get("cx")
+                cy_s = ext.get("cy")
+                if cx_s and cy_s and cx_s.isdigit() and cy_s.isdigit():
+                    cx, cy = int(cx_s), int(cy_s)
+                    if cx >= int(old_emu * 0.80) and cy <= 127000:
+                        ext.set("cx", str(new_emu))
+
+    @staticmethod
+    def _get_or_create_footnotes_part(doc):
+        """Return (part, root_element, is_xml_part) for word/footnotes.xml with mandatory Word separators."""
+        w_ns = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+        r_ns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+
+        fn_part = None
+        for rel in doc.part.rels.values():
+            if rel.reltype == RELATIONSHIP_TYPE.FOOTNOTES:
+                fn_part = rel.target_part
+                break
+
+        if fn_part is not None:
+            if hasattr(fn_part, "_element") and fn_part._element is not None:
+                root = fn_part._element
+                is_xml_part = True
+            else:
+                root = etree.fromstring(fn_part.blob)
+                is_xml_part = False
+        else:
+            root = etree.Element(f"{{{w_ns}}}footnotes", nsmap={"w": w_ns, "r": r_ns})
+            blob = etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
+            fn_part = Part(
+                PackURI("/word/footnotes.xml"),
+                CONTENT_TYPE.WML_FOOTNOTES,
+                blob=blob,
+                package=doc.part.package,
+            )
+            doc.part.relate_to(fn_part, RELATIONSHIP_TYPE.FOOTNOTES)
+            is_xml_part = False
+
+        # Ensure Office 365 for Mac mandatory separator (id=-1) and continuationSeparator (id=0)
+        existing_ids = {el.get(qn("w:id")) for el in root.findall(qn("w:footnote"))}
+        if "-1" not in existing_ids:
+            sep_fn = etree.Element(qn("w:footnote"))
+            sep_fn.set(qn("w:type"), "separator")
+            sep_fn.set(qn("w:id"), "-1")
+            p = etree.SubElement(sep_fn, qn("w:p"))
+            ppr = etree.SubElement(p, qn("w:pPr"))
+            sp = etree.SubElement(ppr, qn("w:spacing"))
+            sp.set(qn("w:after"), "0")
+            sp.set(qn("w:line"), "240")
+            sp.set(qn("w:lineRule"), "auto")
+            r = etree.SubElement(p, qn("w:r"))
+            etree.SubElement(r, qn("w:separator"))
+            root.insert(0, sep_fn)
+        if "0" not in existing_ids:
+            csep_fn = etree.Element(qn("w:footnote"))
+            csep_fn.set(qn("w:type"), "continuationSeparator")
+            csep_fn.set(qn("w:id"), "0")
+            p = etree.SubElement(csep_fn, qn("w:p"))
+            ppr = etree.SubElement(p, qn("w:pPr"))
+            sp = etree.SubElement(ppr, qn("w:spacing"))
+            sp.set(qn("w:after"), "0")
+            sp.set(qn("w:line"), "240")
+            sp.set(qn("w:lineRule"), "auto")
+            r = etree.SubElement(p, qn("w:r"))
+            etree.SubElement(r, qn("w:continuationSeparator"))
+            insert_idx = 1 if len(root) >= 1 and root[0].get(qn("w:id")) == "-1" else 0
+            root.insert(insert_idx, csep_fn)
+
+        return fn_part, root, is_xml_part
+
+    @staticmethod
+    def _ensure_footnote_styles(doc) -> None:
+        """Ensure FootnoteReference (superscript character style) and FootnoteText (paragraph style) exist."""
+        styles_el = doc.styles.element
+        existing_ids = {st.get(qn("w:styleId")) for st in styles_el.findall(qn("w:style"))}
+
+        if "FootnoteReference" not in existing_ids:
+            st = OxmlElement("w:style")
+            st.set(qn("w:type"), "character")
+            st.set(qn("w:styleId"), "FootnoteReference")
+            nm = OxmlElement("w:name")
+            nm.set(qn("w:val"), "footnote reference")
+            st.append(nm)
+            bo = OxmlElement("w:basedOn")
+            bo.set(qn("w:val"), "DefaultParagraphFont")
+            st.append(bo)
+            rpr = OxmlElement("w:rPr")
+            va = OxmlElement("w:vertAlign")
+            va.set(qn("w:val"), "superscript")
+            rpr.append(va)
+            st.append(rpr)
+            styles_el.append(st)
+
+        if "FootnoteText" not in existing_ids:
+            st = OxmlElement("w:style")
+            st.set(qn("w:type"), "paragraph")
+            st.set(qn("w:styleId"), "FootnoteText")
+            nm = OxmlElement("w:name")
+            nm.set(qn("w:val"), "footnote text")
+            st.append(nm)
+            bo = OxmlElement("w:basedOn")
+            bo.set(qn("w:val"), "Normal")
+            st.append(bo)
+            ppr = OxmlElement("w:pPr")
+            sp = OxmlElement("w:spacing")
+            sp.set(qn("w:after"), "0")
+            sp.set(qn("w:line"), "240")
+            sp.set(qn("w:lineRule"), "auto")
+            ppr.append(sp)
+            st.append(ppr)
+            rpr = OxmlElement("w:rPr")
+            sz = OxmlElement("w:sz")
+            sz.set(qn("w:val"), "18")  # 9pt
+            szcs = OxmlElement("w:szCs")
+            szcs.set(qn("w:val"), "18")
+            rpr.append(sz)
+            rpr.append(szcs)
+            st.append(rpr)
+            styles_el.append(st)
+
+    @staticmethod
+    def _ensure_settings_footnote_pr(doc) -> None:
+        """Register separator (-1) and continuationSeparator (0) in word/settings.xml <w:footnotePr>."""
+        settings_el = doc.settings.element
+        if settings_el.find(qn("w:footnotePr")) is not None:
+            return
+        fn_pr = OxmlElement("w:footnotePr")
+        for fid in ("-1", "0"):
+            fn_el = OxmlElement("w:footnote")
+            fn_el.set(qn("w:id"), fid)
+            fn_pr.append(fn_el)
+        # Maintain valid CT_Settings schema order (w:updateFields precedes w:footnotePr; endnotePr/compat/rsids follow)
+        trailing = {
+            qn("w:endnotePr"),
+            qn("w:compat"),
+            qn("w:docVars"),
+            qn("w:rsids"),
+            qn("w:themeFontLang"),
+            qn("w:clrSchemeMapping"),
+        }
+        for idx, child in enumerate(settings_el):
+            if child.tag in trailing:
+                settings_el.insert(idx, fn_pr)
+                return
+        settings_el.append(fn_pr)
+
+    @classmethod
+    def _append_ooxml_text_runs(
+        cls,
+        p_el,
+        text: str,
+        *,
+        parse_markdown: bool = True,
+        formatting: Optional[Dict[str, Any]] = None,
+        language: Optional[str] = None,
+    ) -> None:
+        """Append plain or **bold**/*italic* markdown runs onto a raw lxml <w:p> element."""
+        fmt = formatting if isinstance(formatting, dict) else {}
+
+        def _make_run(chunk: str, bold_override: bool = False, italic_override: bool = False) -> None:
+            r = etree.SubElement(p_el, qn("w:r"))
+            rpr = etree.SubElement(r, qn("w:rPr"))
+            has_rpr = False
+            if fmt.get("font_name") or fmt.get("font_family"):
+                fname = str(fmt.get("font_name") or fmt.get("font_family"))
+                rf = etree.SubElement(rpr, qn("w:rFonts"))
+                rf.set(qn("w:ascii"), fname)
+                rf.set(qn("w:hAnsi"), fname)
+                has_rpr = True
+            if bold_override or fmt.get("bold"):
+                etree.SubElement(rpr, qn("w:b"))
+                has_rpr = True
+            if italic_override or fmt.get("italic"):
+                etree.SubElement(rpr, qn("w:i"))
+                has_rpr = True
+            raw_color = fmt.get("color", fmt.get("font_color"))
+            if isinstance(raw_color, str):
+                norm_c = cls._normalize_hex_color(raw_color)
+                if norm_c:
+                    clr = etree.SubElement(rpr, qn("w:color"))
+                    clr.set(qn("w:val"), norm_c)
+                    has_rpr = True
+            if fmt.get("font_size") is not None:
+                half_pt = str(int(round(float(fmt["font_size"]) * 2)))
+                sz = etree.SubElement(rpr, qn("w:sz"))
+                sz.set(qn("w:val"), half_pt)
+                szcs = etree.SubElement(rpr, qn("w:szCs"))
+                szcs.set(qn("w:val"), half_pt)
+                has_rpr = True
+            if language:
+                lg = etree.SubElement(rpr, qn("w:lang"))
+                lg.set(qn("w:val"), language)
+                has_rpr = True
+            if not has_rpr:
+                r.remove(rpr)
+            t = etree.SubElement(r, qn("w:t"))
+            if chunk.startswith(" ") or chunk.endswith(" ") or "  " in chunk:
+                t.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+            t.text = chunk
+
+        if not parse_markdown or "*" not in text:
+            _make_run(text)
+            return
+
+        matches = list(cls._INLINE_MD_RE.finditer(text))
+        if not matches:
+            _make_run(text)
+            return
+
+        pos = 0
+        for m in matches:
+            if m.start() > pos:
+                _make_run(text[pos : m.start()])
+            if m.group(1) is not None:
+                _make_run(m.group(1), bold_override=True)
+            else:
+                _make_run(m.group(2), italic_override=True)
+            pos = m.end()
+        if pos < len(text):
+            _make_run(text[pos:])
+
+    @staticmethod
+    def _insert_footnote_reference_in_paragraph(
+        para,
+        footnote_id: int,
+        match_text: Optional[str] = None,
+    ) -> None:
+        """Insert a superscript <w:footnoteReference w:id='...'> run at the end of para or right after match_text."""
+        fn_run = OxmlElement("w:r")
+        fn_rpr = OxmlElement("w:rPr")
+        fn_rstyle = OxmlElement("w:rStyle")
+        fn_rstyle.set(qn("w:val"), "FootnoteReference")
+        fn_rpr.append(fn_rstyle)
+        fn_run.append(fn_rpr)
+        fn_ref = OxmlElement("w:footnoteReference")
+        fn_ref.set(qn("w:id"), str(footnote_id))
+        fn_run.append(fn_ref)
+
+        p_el = para._p
+        if not match_text:
+            p_el.append(fn_run)
+            return
+
+        # Locate exact run containing the end of the first match_text occurrence
+        runs = [child for child in p_el if child.tag == qn("w:r")]
+        run_spans: List[tuple[Any, int, int, str]] = []
+        cursor = 0
+        for r_el in runs:
+            r_txt = "".join(t.text or "" for t in r_el.findall(qn("w:t")))
+            run_spans.append((r_el, cursor, cursor + len(r_txt), r_txt))
+            cursor += len(r_txt)
+
+        full_text = "".join(s[3] for s in run_spans)
+        idx = full_text.find(match_text)
+        if idx < 0:
+            p_el.append(fn_run)
+            return
+        end_pos = idx + len(match_text)
+
+        for r_el, r_start, r_end, r_txt in run_spans:
+            if r_start < end_pos <= r_end:
+                split_offset = end_pos - r_start
+                p_idx = list(p_el).index(r_el)
+                if split_offset < len(r_txt):
+                    # Split this run preserving <w:rPr> on both halves
+                    before_txt = r_txt[:split_offset]
+                    after_txt = r_txt[split_offset:]
+                    for t_node in list(r_el.findall(qn("w:t"))):
+                        r_el.remove(t_node)
+                    t_before = OxmlElement("w:t")
+                    if before_txt.startswith(" ") or before_txt.endswith(" "):
+                        t_before.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+                    t_before.text = before_txt
+                    r_el.append(t_before)
+
+                    tail_run = OxmlElement("w:r")
+                    orig_rpr = r_el.find(qn("w:rPr"))
+                    if orig_rpr is not None:
+                        tail_run.append(copy.deepcopy(orig_rpr))
+                    t_after = OxmlElement("w:t")
+                    if after_txt.startswith(" ") or after_txt.endswith(" "):
+                        t_after.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+                    t_after.text = after_txt
+                    tail_run.append(t_after)
+
+                    p_el.insert(p_idx + 1, fn_run)
+                    p_el.insert(p_idx + 2, tail_run)
+                else:
+                    p_el.insert(p_idx + 1, fn_run)
+                return
+
+        p_el.append(fn_run)
 
     # ------------------------------------------------------------------
     # Save / Export
@@ -2147,14 +2825,20 @@ class WordController(HandleLockMixin):
             is_total = r_idx in total_set
             is_subtotal = (not is_total) and (r_idx in subtotal_set)
             for c_idx, cell in enumerate(row.cells):
-                if cell_padding:
-                    self._set_cell_margins(
-                        cell,
-                        top=cell_padding.get("top"),
-                        bottom=cell_padding.get("bottom"),
-                        left=cell_padding.get("left"),
-                        right=cell_padding.get("right"),
-                    )
+                if cell_padding is not None:
+                    if isinstance(cell_padding, dict) and len(cell_padding) == 0:
+                        tcPr = cell._tc.tcPr
+                        if tcPr is not None:
+                            for existing in tcPr.findall(qn("w:tcMar")):
+                                tcPr.remove(existing)
+                    elif isinstance(cell_padding, dict):
+                        self._set_cell_margins(
+                            cell,
+                            top=cell_padding.get("top"),
+                            bottom=cell_padding.get("bottom"),
+                            left=cell_padding.get("left"),
+                            right=cell_padding.get("right"),
+                        )
 
                 if r_idx == 0 and not is_total and not is_subtotal:
                     fmt = dict(header_formatting) if header_formatting else {}

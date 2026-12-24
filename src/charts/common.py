@@ -112,6 +112,7 @@ async def compile_chart_artifact(
     preserve_link: Optional[Dict[str, Any]] = None,
     extra_meta: Optional[Dict[str, Any]] = None,
     applescript: Any = None,
+    language: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Resolve data, validate guardrails, and compile XML/xlsx/PNG bytes for a chart."""
     canonical_type, meta = resolve_chart_type(chart_type)
@@ -226,6 +227,8 @@ async def compile_chart_artifact(
         "categories": cats,
         "series": ser_list,
     }
+    if language:
+        state_meta["language"] = language
     if extra_meta:
         state_meta.update(extra_meta)
 
@@ -359,6 +362,7 @@ async def compile_chart_artifact(
             options=opt,
             external_rid="rId1",
             metadata=state_meta,
+            language=language,
         )
     elif meta.tier == "native_chartex_office":
         result["chart_xml"] = build_chartex_xml(
@@ -378,6 +382,7 @@ async def compile_chart_artifact(
             options=opt,
             hierarchy_levels=hierarchy_levels,
             external_rid="rId1",
+            language=language,
         )
         result["style_xml"] = build_chart_style_xml(
             theme,

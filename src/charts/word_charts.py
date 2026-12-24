@@ -938,6 +938,7 @@ class WordChartManager:
                 "caption_label": meta.get("caption_label", "Figure"),
             },
             applescript=self.wc.applescript,
+            language=meta.get("language"),
         )
         return compiled
 
@@ -1072,6 +1073,7 @@ class WordChartManager:
                 "caption_label": caption_label,
             },
             applescript=self.wc.applescript,
+            language=entry["metadata"].get("language") or (doc.core_properties.language or None),
         )
 
         async with self.wc._get_handle_lock(doc_id):

@@ -49,7 +49,7 @@ def register_frontier_tools(
         workbook_id: Optional[str] = None,
         include_dependency_graph: bool = True,
     ) -> Dict[str, Any]:
-        """Frontier Mode: Instant 15-25 tab workbook TOC (dimensions, hidden state, formula/uncached counts, per-sheet structure/value hashes, header previews, and cross-sheet dependency graph)."""
+        """Frontier Mode: Instant 15-45 tab workbook TOC (dimensions, hidden state, formula/uncached counts, per-sheet structure/value hashes, header previews, and cross-sheet dependency graph; auto-compacts above 25 tabs)."""
         try:
             return await analyzer.map_workbook(
                 file_path=file_path,

@@ -198,7 +198,7 @@ def test_sjr_agwsofficeinit_workspace_guards_and_hidden_rule_generation(tmp_path
     assert not (ws_flat / "AGENTS.md").exists()
     assert not (ws_flat / "inputs").exists()
     rule_txt = rule_p.read_text(encoding="utf-8")
-    assert "UNIVERSAL STERLING ENGINE v3.6.1 + FRONTIER" in rule_txt
+    assert "UNIVERSAL STERLING ENGINE v3.6.2 + FRONTIER" in rule_txt
     assert "excel_frontier_diff" in rule_txt
     assert "excel_live_reorder_sheets" in rule_txt
     assert "excel_live_recalc_and_save" in rule_txt
@@ -628,6 +628,48 @@ def test_settings_apps_env_and_profile_drift_guard(tmp_path):
                     config_path=cfg_file,
                     projects_dir=tmp_path,
                 )
+
+
+def test_readme_profile_tool_counts_and_requirements_in_sync():
+    """Drift guard: README.md profile tool counts and Installation requirements match live server & requirements.txt."""
+    import re
+
+    readme_text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    core = _load_module(
+        "settings_core_readme_drift",
+        ANTIGRAVITY_DIR / "plugins" / "excel-365-mac-mcp-sjr" / "app" / "settings_core.py",
+    )
+
+    # 1. Every row in the README Tool Profiles table matches TOOL_COUNT_MAP (standard & frontier)
+    m_table = re.search(
+        r"### Tool Profiles \(`M365_MCP_PROFILE`\)(.*?)\n- Values are",
+        readme_text,
+        re.DOTALL,
+    )
+    assert m_table is not None, "Could not locate Tool Profiles table in README.md"
+    row_re = re.compile(
+        r"^\|\s*`([^`]+)`(?:\s*\*\(default\)\*)?\s*\|\s*(\d+)\s*\|\s*(\d+)\s*\|",
+        re.MULTILINE,
+    )
+    rows = row_re.findall(m_table.group(1))
+    assert len(rows) >= 10, f"Expected >=10 profile rows in README.md, found {len(rows)}"
+    for prof_raw, std_s, fr_s in rows:
+        prof = prof_raw.strip().upper()
+        expected_std = core.TOOL_COUNT_MAP[(prof, "standard", "true")]
+        expected_fr = core.TOOL_COUNT_MAP[(prof, "frontier", "true")]
+        assert int(std_s) == expected_std, f"README {prof} standard count {std_s} != {expected_std}"
+        assert int(fr_s) == expected_fr, f"README {prof} frontier count {fr_s} != {expected_fr}"
+
+    # 2. Every requirement in requirements.txt is documented in README.md Installation
+    req_lines = [
+        ln.strip()
+        for ln in (REPO_ROOT / "requirements.txt").read_text(encoding="utf-8").splitlines()
+        if ln.strip() and not ln.strip().startswith("#")
+    ]
+    assert req_lines, "requirements.txt should not be empty"
+    for pkg_spec in req_lines:
+        assert f"`{pkg_spec}`" in readme_text, f"README.md missing requirement `{pkg_spec}` from requirements.txt"
+
 
 
 

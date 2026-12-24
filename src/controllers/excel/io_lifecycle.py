@@ -136,6 +136,7 @@ class ExcelIOMixin:
         header_metadata: Optional[Dict[str, Any]] = None,
         template_profile: Optional[str] = None,
         working_dir: Optional[str] = None,
+        language: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Create a new Excel workbook (.xlsx), optionally with multiple worksheets & 4-line institutional headers."""
         self._evict_if_needed()
@@ -143,6 +144,9 @@ class ExcelIOMixin:
         keep_vba = False
 
         from utils.config import assert_safe_zip_size, match_template_profile, resolve_template_with_profile
+        from utils.validators import normalize_bcp47_language
+
+        norm_lang = normalize_bcp47_language(language) if language is not None else None
 
         tpl: Optional[Path] = None
         matched_profile: Optional[Dict[str, Any]] = None
@@ -255,6 +259,9 @@ class ExcelIOMixin:
                 s_ws.row_dimensions[5].height = 8
             setattr(wb, "_m365_header_metadata", resolved_header_meta)
 
+        if norm_lang:
+            wb.properties.language = norm_lang
+
         ext = ".xlsm" if keep_vba else ".xlsx"
         temp_file = self.temp_dir / f"{workbook_id}{ext}"
         await asyncio.to_thread(self._save_workbook_ooxml, wb, temp_file)
@@ -291,6 +298,8 @@ class ExcelIOMixin:
             metadata["template_used"] = str(tpl)
         if matched_profile is not None:
             metadata["template_profile"] = matched_profile["name"]
+        if norm_lang:
+            metadata["language"] = norm_lang
         if resolved_header_meta is not None:
             metadata["header_metadata"] = resolved_header_meta
             metadata["table_start_row"] = 6

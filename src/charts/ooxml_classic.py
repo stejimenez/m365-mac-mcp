@@ -350,6 +350,36 @@ def read_meta_from_xml(xml_bytes: bytes) -> Dict[str, Any]:
     return {}
 
 
+def _resolve_show_data_labels(el_cfg: Dict[str, Any], default: bool = True) -> bool:
+    """Resolve global data-label visibility from elements['data_labels'] or elements['show_data_labels']."""
+    for key in ("data_labels", "show_data_labels"):
+        if key in el_cfg and el_cfg[key] is not None:
+            raw = el_cfg[key]
+            if isinstance(raw, dict):
+                if "show" in raw:
+                    return bool(raw["show"])
+                if "enabled" in raw:
+                    return bool(raw["enabled"])
+                return True
+            return bool(raw)
+    return default
+
+
+def _series_show_data_labels(series_dict: Dict[str, Any], chart_default: bool) -> bool:
+    """Resolve per-series data_labels override (falls back to chart-level default)."""
+    for key in ("data_labels", "show_data_labels"):
+        if key in series_dict and series_dict[key] is not None:
+            raw = series_dict[key]
+            if isinstance(raw, dict):
+                if "show" in raw:
+                    return bool(raw["show"])
+                if "enabled" in raw:
+                    return bool(raw["enabled"])
+                return True
+            return bool(raw)
+    return chart_default
+
+
 def build_classic_chart_xml(
     *,
     chart_type: str,
@@ -369,6 +399,7 @@ def build_classic_chart_xml(
     options: Optional[Dict[str, Any]] = None,
     external_rid: str = "rId1",
     metadata: Optional[Dict[str, Any]] = None,
+    language: Optional[str] = None,
 ) -> bytes:
     """Build a complete, schema-valid, designer-styled ECMA-376 <c:chartSpace> XML document."""
     el_cfg = dict(elements or {})
@@ -404,9 +435,10 @@ def build_classic_chart_xml(
         highlight_series=st_cfg.get("highlight_series") or fl_cfg.get("highlight_series"),
     )
 
+    eff_lang = str(language or "en-US").strip() or "en-US"
     root = etree.Element(_c("chartSpace"), nsmap=NSMAP)
     _sub(root, _c("date1904"), val="0")
-    _sub(root, _c("lang"), val="en-US")
+    _sub(root, _c("lang"), val=eff_lang)
     _sub(root, _c("roundedCorners"), val="1" if st_cfg.get("rounded_corners") else "0")
 
     chart = _sub(root, _c("chart"))
@@ -427,7 +459,7 @@ def build_classic_chart_xml(
             return [float(v) if v is not None else None for v in raw_vals]
         return [float(raw_vals[i]) if raw_vals[i] is not None else None for i in cat_indices]
 
-    show_dlbls = el_cfg.get("show_data_labels", True)
+    show_dlbls = _resolve_show_data_labels(el_cfg, True)
     dlbl_pct = bool(el_cfg.get("show_percent", chart_type in ("pie", "doughnut", "pie_of_pie", "bar_of_pie")))
     dlbl_cat = bool(el_cfg.get("show_category_name", chart_type in ("pie", "doughnut", "pie_of_pie", "bar_of_pie")))
     dlbl_ser = bool(el_cfg.get("show_series_name", chart_type == "slope"))
@@ -502,7 +534,7 @@ def build_classic_chart_xml(
                     psp = _sub(dpt, _c("spPr"))
                     _add_solid_fill(psp, theme.positive if pv >= 0 else theme.negative)
 
-            if show_dlbls and not s.get("hidden_offset") and chart_type != "lollipop":
+            if _series_show_data_labels(s, show_dlbls) and not s.get("hidden_offset") and chart_type != "lollipop":
                 is_combo_bar = bool(secondary_list)
                 pos = "ctr" if is_stacked else ("inEnd" if is_combo_bar else "outEnd")
                 lbl_clr = pick_contrast_text(colors[v_i]) if (is_stacked or is_combo_bar) else theme.ink
@@ -554,7 +586,7 @@ def build_classic_chart_xml(
                 msp = _sub(mk, _c("spPr"))
                 _add_solid_fill(msp, colors[v_i])
                 _add_line_sppr(msp, "FFFFFF", width_pt=1.25)
-                if show_dlbls:
+                if _series_show_data_labels(s, show_dlbls):
                     _add_data_labels(ser, show_val=True, num_fmt=s.get("number_format") or number_format, position="t", theme=theme, typo=typo)
                 _add_str_ref(ser, "cat", cat_ref, vis_cats)
                 _add_num_ref(ser, "val", sref["val_ref"], _slice_vals(s.get("values") or []), s.get("number_format") or number_format)
@@ -590,7 +622,7 @@ def build_classic_chart_xml(
                 msp = _sub(mk, _c("spPr"))
                 _add_solid_fill(msp, line_color)
                 _add_line_sppr(msp, "FFFFFF", width_pt=1.0)
-                if show_dlbls:
+                if _series_show_data_labels(s, show_dlbls):
                     _add_data_labels(
                         ser,
                         show_val=True,
@@ -633,7 +665,7 @@ def build_classic_chart_xml(
                 _add_solid_fill(msp, colors[v_i])
                 _add_line_sppr(msp, "FFFFFF", width_pt=1.0)
             vals = _slice_vals(s.get("values") or [])
-            if show_dlbls:
+            if _series_show_data_labels(s, show_dlbls):
                 _add_data_labels(
                     ser,
                     show_val=True,
@@ -673,7 +705,7 @@ def build_classic_chart_xml(
             _add_solid_fill(sp, colors[v_i], alpha_pct=72 if grp == "standard" else 88)
             _add_line_sppr(sp, colors[v_i], width_pt=1.5)
             vals = _slice_vals(s.get("values") or [])
-            if show_dlbls and len(vis_series) == 1:
+            if _series_show_data_labels(s, show_dlbls) and (len(vis_series) == 1 or "data_labels" in s or "show_data_labels" in s):
                 _add_data_labels(ser, show_val=True, num_fmt=s.get("number_format") or number_format, theme=theme, typo=typo)
             _add_str_ref(ser, "cat", cat_ref, vis_cats)
             _add_num_ref(ser, "val", sref["val_ref"], vals, s.get("number_format") or number_format)
@@ -701,7 +733,7 @@ def build_classic_chart_xml(
             psp = _sub(dpt, _c("spPr"))
             _add_solid_fill(psp, slice_colors[p_i % len(slice_colors)])
             _add_line_sppr(psp, "FFFFFF", width_pt=1.5)
-        if show_dlbls:
+        if _series_show_data_labels(s, show_dlbls):
             _add_data_labels(
                 ser,
                 show_val=bool(el_cfg.get("show_values", False)),
@@ -943,6 +975,11 @@ def build_classic_chart_xml(
     # External / embedded workbook link
     ext_data = _sub(root, _c("externalData"), **{_r("id"): external_rid})
     _sub(ext_data, _c("autoUpdate"), val="0")
+
+    if eff_lang != "en-US":
+        for node in root.iter():
+            if node.get("lang") == "en-US":
+                node.set("lang", eff_lang)
 
     if metadata:
         _append_meta_ext(root, metadata)

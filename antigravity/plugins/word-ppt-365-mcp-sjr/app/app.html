@@ -458,7 +458,7 @@
 
   const PROTOCOL_VERSION = "2026-01-26";
   const RAW_VERSION = "{{VERSION}}";
-  const APP_VERSION = RAW_VERSION.indexOf("VERSION") === -1 ? RAW_VERSION : "3.6.1";
+  const APP_VERSION = RAW_VERSION.indexOf("VERSION") === -1 ? RAW_VERSION : "3.6.2";
   const CUSTOM_SENTINEL = "__custom__";
 
   const TOOL_COUNTS = {
@@ -700,8 +700,8 @@
       ["5", "5"], ["10", "10"], ["20", "20 (Explicit)"], ["50", "50"], ["100", "100"]
     ],
     maxMb: [
-      ["", "500 MB (Server Default)"],
-      ["100", "100 MB"], ["250", "250 MB"], ["500", "500 MB (Explicit)"], ["1000", "1000 MB (1 GB)"], ["2000", "2000 MB (2 GB)"]
+      ["", "750 MB (Server Default)"],
+      ["100", "100 MB"], ["250", "250 MB"], ["500", "500 MB"], ["750", "750 MB (Explicit)"], ["1000", "1000 MB (1 GB)"], ["2000", "2000 MB (2 GB)"]
     ],
     unbuffered: [
       ["1", "1 (Default: Unbuffered Stdio)"],

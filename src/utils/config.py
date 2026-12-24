@@ -15,11 +15,11 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 from urllib.parse import unquote, urlparse
 
 _MAX_TEMPLATE_UNCOMPRESSED_BYTES = 100 * 1024 * 1024  # 100 MB corporate template zip-bomb ceiling
-_MAX_OFFICE_UNCOMPRESSED_BYTES = 500 * 1024 * 1024  # 500 MB default Office archive ceiling (supports 25-sheet models)
+_MAX_OFFICE_UNCOMPRESSED_BYTES = 750 * 1024 * 1024  # 750 MB default Office archive ceiling (supports 45-sheet models)
 
 
 def get_max_office_uncompressed_bytes() -> int:
-    """Return uncompressed ZIP safety limit in bytes (default 500 MB, overridable via M365_MCP_MAX_UNCOMPRESSED_MB)."""
+    """Return uncompressed ZIP safety limit in bytes (default 750 MB, overridable via M365_MCP_MAX_UNCOMPRESSED_MB)."""
     raw = (os.getenv("M365_MCP_MAX_UNCOMPRESSED_MB") or "").strip()
     if raw:
         try:

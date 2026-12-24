@@ -8,6 +8,8 @@ multi-hop precedent and dependent tracing.
 
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
+from collections import deque
 import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -107,6 +109,10 @@ def extract_formula_refs(formula: str, default_sheet: str) -> List[Dict[str, Any
     return refs
 
 
+_RANGE_ROW_BUCKET_SIZE = 64
+_RANGE_MAX_BUCKETS = 20
+
+
 @dataclass
 class WorkbookDependencyGraph:
     """Cached dependency indices for a WorkbookSnapshot."""
@@ -117,6 +123,54 @@ class WorkbookDependencyGraph:
     precedents: Dict[Tuple[str, str], List[Dict[str, Any]]] = field(default_factory=dict)
     direct_dependents: Dict[Tuple[str, str], List[Tuple[str, str]]] = field(default_factory=dict)
     range_dependents: Dict[str, List[Tuple[int, int, int, int, str, str]]] = field(default_factory=dict)
+    range_dependents_by_bucket: Dict[str, Dict[int, List[Tuple[int, int, int, int, str, str]]]] = field(
+        default_factory=dict
+    )
+    range_dependents_wide: Dict[str, List[Tuple[int, int, int, int, str, str]]] = field(
+        default_factory=dict
+    )
+    sheet_value_rows: Dict[str, Dict[int, List[int]]] = field(default_factory=dict)
+
+
+def _get_sheet_value_rows(
+    graph: WorkbookDependencyGraph, sh: SheetSnapshot
+) -> Dict[int, List[int]]:
+    """Lazily index populated value columns per row for fast range non-empty counts."""
+    cached = graph.sheet_value_rows.get(sh.name)
+    if cached is not None:
+        return cached
+    rows_map: Dict[int, List[int]] = {}
+    for rr, cc in sh.values:
+        rows_map.setdefault(rr, []).append(cc)
+    for cols in rows_map.values():
+        cols.sort()
+    graph.sheet_value_rows[sh.name] = rows_map
+    return rows_map
+
+
+def _count_non_empty_in_range(
+    graph: WorkbookDependencyGraph,
+    sh: SheetSnapshot,
+    min_row: int,
+    max_row: int,
+    min_col: int,
+    max_col: int,
+) -> int:
+    """Count populated value cells in a rectangular range without full-sheet scans."""
+    rows_map = _get_sheet_value_rows(graph, sh)
+    if not rows_map:
+        return 0
+    count = 0
+    if (max_row - min_row) <= len(rows_map):
+        for rr in range(min_row, max_row + 1):
+            cols = rows_map.get(rr)
+            if cols:
+                count += bisect_right(cols, max_col) - bisect_left(cols, min_col)
+    else:
+        for rr, cols in rows_map.items():
+            if min_row <= rr <= max_row:
+                count += bisect_right(cols, max_col) - bisect_left(cols, min_col)
+    return count
 
 
 def build_dependency_graph(snapshot: WorkbookSnapshot) -> WorkbookDependencyGraph:
@@ -133,6 +187,12 @@ def build_dependency_graph(snapshot: WorkbookSnapshot) -> WorkbookDependencyGrap
     precedents: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
     direct_deps: Dict[Tuple[str, str], List[Tuple[str, str]]] = {}
     range_deps: Dict[str, List[Tuple[int, int, int, int, str, str]]] = {
+        s: [] for s in snapshot.sheet_order
+    }
+    range_deps_by_bucket: Dict[str, Dict[int, List[Tuple[int, int, int, int, str, str]]]] = {
+        s: {} for s in snapshot.sheet_order
+    }
+    range_deps_wide: Dict[str, List[Tuple[int, int, int, int, str, str]]] = {
         s: [] for s in snapshot.sheet_order
     }
 
@@ -176,7 +236,16 @@ def build_dependency_graph(snapshot: WorkbookSnapshot) -> WorkbookDependencyGrap
                         self_circ.append(
                             {"sheet": sname, "cell": src_cell, "formula": formula}
                         )
-                    range_deps[t_sheet].append((min_r, max_r, min_c, max_c, sname, src_cell))
+                    entry = (min_r, max_r, min_c, max_c, sname, src_cell)
+                    range_deps[t_sheet].append(entry)
+                    b_start = min_r // _RANGE_ROW_BUCKET_SIZE
+                    b_end = max_r // _RANGE_ROW_BUCKET_SIZE
+                    if (b_end - b_start) <= _RANGE_MAX_BUCKETS:
+                        sheet_buckets = range_deps_by_bucket[t_sheet]
+                        for b_idx in range(b_start, b_end + 1):
+                            sheet_buckets.setdefault(b_idx, []).append(entry)
+                    else:
+                        range_deps_wide[t_sheet].append(entry)
                 else:
                     if t_sheet == sname and ref["row"] == r and ref["col"] == c:
                         self_circ.append(
@@ -194,6 +263,8 @@ def build_dependency_graph(snapshot: WorkbookSnapshot) -> WorkbookDependencyGrap
         precedents=precedents,
         direct_dependents=direct_deps,
         range_dependents=range_deps,
+        range_dependents_by_bucket=range_deps_by_bucket,
+        range_dependents_wide=range_deps_wide,
     )
     snapshot.graph_cache = graph
     return graph
@@ -270,10 +341,10 @@ def trace_cell_dependencies(
         visited: Set[Tuple[str, str]] = {(sheet_name, clean_cell)}
         edges_out: List[Dict[str, Any]] = []
         truncated = False
-        frontier_q: List[Tuple[str, str, int]] = [(sheet_name, clean_cell, 0)]
+        frontier_q: deque[Tuple[str, str, int]] = deque([(sheet_name, clean_cell, 0)])
 
         while frontier_q and len(edges_out) < max_nodes:
-            cur_s, cur_c, depth = frontier_q.pop(0)
+            cur_s, cur_c, depth = frontier_q.popleft()
             if depth >= max_depth:
                 continue
             for ref in graph.precedents.get((cur_s, cur_c), []):
@@ -284,11 +355,18 @@ def trace_cell_dependencies(
                 t_ref = ref["ref"]
                 if ref["is_range"]:
                     sh = snapshot.sheets.get(t_s)
-                    non_empty = 0
-                    if sh is not None:
-                        for (rr, cc) in sh.values:
-                            if ref["min_row"] <= rr <= ref["max_row"] and ref["min_col"] <= cc <= ref["max_col"]:
-                                non_empty += 1
+                    non_empty = (
+                        _count_non_empty_in_range(
+                            graph,
+                            sh,
+                            ref["min_row"],
+                            ref["max_row"],
+                            ref["min_col"],
+                            ref["max_col"],
+                        )
+                        if sh is not None
+                        else 0
+                    )
                     edges_out.append(
                         {
                             "depth": depth + 1,
@@ -327,10 +405,10 @@ def trace_cell_dependencies(
         visited_d: Set[Tuple[str, str]] = {(sheet_name, clean_cell)}
         deps_out: List[Dict[str, Any]] = []
         truncated_d = False
-        q_dep: List[Tuple[str, str, int]] = [(sheet_name, clean_cell, 0)]
+        q_dep: deque[Tuple[str, str, int]] = deque([(sheet_name, clean_cell, 0)])
 
         while q_dep and len(deps_out) < max_nodes:
-            cur_s, cur_c, depth = q_dep.pop(0)
+            cur_s, cur_c, depth = q_dep.popleft()
             if depth >= max_depth:
                 continue
             cur_rc = _parse_coord_rc(cur_c)
@@ -338,13 +416,18 @@ def trace_cell_dependencies(
                 continue
             cur_r, cur_col, _ = cur_rc
 
-            # Direct cell dependents + range dependents covering (cur_r, cur_col)
+            # Direct cell dependents + row-bucketed range dependents covering (cur_r, cur_col)
             candidates: List[Tuple[str, str, str]] = [
                 (ds, dc, "direct") for ds, dc in graph.direct_dependents.get((cur_s, cur_c), [])
             ]
-            for min_r, max_r, min_c, max_c, ds, dc in graph.range_dependents.get(cur_s, []):
-                if min_r <= cur_r <= max_r and min_c <= cur_col <= max_c:
-                    candidates.append((ds, dc, "via_range"))
+            bucket_entries = graph.range_dependents_by_bucket.get(cur_s, {}).get(
+                cur_r // _RANGE_ROW_BUCKET_SIZE, ()
+            )
+            wide_entries = graph.range_dependents_wide.get(cur_s, ())
+            for range_list in (bucket_entries, wide_entries):
+                for min_r, max_r, min_c, max_c, ds, dc in range_list:
+                    if min_r <= cur_r <= max_r and min_c <= cur_col <= max_c:
+                        candidates.append((ds, dc, "via_range"))
 
             seen_step: Set[Tuple[str, str]] = set()
             for ds, dc, via in candidates:

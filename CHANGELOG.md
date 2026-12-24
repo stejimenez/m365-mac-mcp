@@ -9,6 +9,26 @@ This project follows [Semantic Versioning (`MAJOR.MINOR.PATCH`)](https://semver.
 
 ---
 
+## [v3.6.2] - 2026-12-23
+
+### Added
+- **Native Word Footnotes (`add_footnote`, `src/controllers/word_controller.py`, `src/m365_mac_mcp_server.py`):**
+  - Added `@_tool(app="word")` (`compact=True`) `add_footnote(...)` writing ISO/IEC 29500-1 §17.11 compliant `word/footnotes.xml` (including Office 365 for Mac required `separator` and `continuationSeparator` nodes, `FootnoteReference` superscript & `FootnoteText` styles, and `word/settings.xml` `<w:footnotePr>`) and inserting `<w:footnoteReference>` superscripts into any body paragraph or table cell (optionally anchored immediately after `match_text`), with full round-trip preservation.
+- **Generic BCP-47 Document Proofing Language Support (Word, PowerPoint, Excel & Charts):**
+  - Added optional `language` parameter (validated/normalized via `normalize_bcp47_language()`) on `create_document`, `set_document_properties`, `create_presentation`, and `create_workbook`, propagating to `docProps/core.xml`, Word `styles.xml` (`docDefaults`/`Normal`/existing runs), PowerPoint `defaultTextStyle` and slide/notes runs, and classic/`chartEx` XML (`<c:lang>` and `lang="..."`).
+
+### Fixed & Hardened
+- **Chart Data-Label Controls & Gemini-Safe Schema Enrichment (`src/charts/`, `src/m365_mac_mcp_server.py`):**
+  - Fixed global `elements={"data_labels": false}` (alongside `show_data_labels`) and added per-series `series[i].data_labels` overrides across classic OOXML and `chartEx` chart builders so dense line/target series can hide labels while primary bars keep them.
+  - Enriched `word_chart_create`, `word_chart_update`, `ppt_chart_create`, `ppt_chart_update`, `add_table`, and `format_table` with compact, Gemini-safe (`0` `anyOf`/`oneOf`/`$ref`/`$defs`) sub-property schemas for `elements`, `axes`, `options`, `series`, and `cell_padding`.
+- **Localized Caption Labels on `add_document_reference(kind="table_of_tables")`:** Respected explicit `label` values (such as `label="Tabla"` or `label="Tableau"`) instead of unconditionally overwriting to `"Table"`, while keeping `"Table"` as the default when omitted.
+- **Portrait / Landscape Section Break Header/Footer Auto-Width (`configure_document_layout`):** Automatically clones, unlinks, and resizes inherited letterhead headers/footers (right/center tab stops, full-width tables, and horizontal divider rules while preserving logo relationships and skipping tall images) whenever printable width changes across section breaks without replacement headers/footers, and returns `printable_width_inches` and `printable_height_inches`.
+- **Table `cell_padding` Units & `<w:tblCellMar>` Style Inheritance (`add_table`, `format_table`):** Explicitly documented `cell_padding` values in points (`pt`, `1 pt = 20 dxa`) and cleared per-cell `<w:tcMar>` overrides when `cell_padding={}` is passed so named table styles inherit cleanly.
+- **Frontier Mode 45-Sheet Scaling & Performance (`src/frontier/`):** Added compact header previews and deduplicated `sheet_dependency_graph` on >25-tab workbooks, row-bucketed range-dependent indexing, `deque` BFS tracing, and `bisect` range counting, plus explicit `lxml>=5.0.0` in `requirements.txt`.
+- **Unified `v3.6.2` Sync:** Synced all code, plugin manifests (`Sjr Excel 365 Mac MCP (v3.6.2)`, `Sjr Word and PPT 365 MCP (v3.6.2)`), `TOOL_COUNT_MAP` (`107` standard / `113` Frontier), Antigravity Settings Apps, `init_workspace.py`, system prompt headers, and docs to `v3.6.2`.
+
+---
+
 ## [v3.6.1] - 2026-12-23
 
 ### Added

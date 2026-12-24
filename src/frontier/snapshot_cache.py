@@ -1,5 +1,5 @@
 """
-Bounded LRU snapshot cache for Frontier Mode (15 to 25 worksheet workbooks).
+Bounded LRU snapshot cache for Frontier Mode (15 to 45 worksheet workbooks).
 
 Loads cached values via optional `python-calamine` (Rust XML reader, 5x-10x faster)
 with automatic fallback to `openpyxl(data_only=True, read_only=True)`, and extracts
