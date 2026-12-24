@@ -1137,3 +1137,37 @@ async def test_document_proofing_language_word_ppt_excel(tmp_path):
         assert "es-DO" in zf.read("docProps/core.xml").decode("utf-8")
 
 
+@pytest.mark.asyncio
+async def test_word_live_update_fields_dropbox_hfs_save_fallback(tmp_path):
+    """Verify update_word_fields skips redundant HFS probe when file_path is verified, passes POSIX fallback path, and normalizes Users: HFS paths."""
+    from integrations.applescript_bridge import AppleScriptBridge
+
+    bridge = AppleScriptBridge()
+    # 1. HFS path missing volume prefix (e.g., Dropbox/CloudStorage FileProvider quirk) preserves leading /Users
+    assert (
+        bridge._normalize_office_full_name("Users:alice:Library:CloudStorage:Dropbox:Report.docx")
+        == "/Users/alice/Library/CloudStorage/Dropbox/Report.docx"
+    )
+
+    # 2. update_word_fields(file_path=..., save_after=True) does not re-probe HFS via _assert_live_word_inplace_write_allowed
+    #    and passes verified POSIX path as item 4 of argv with `save as` fallback inside AppleScript
+    target = tmp_path / "dropbox_report.docx"
+    Document().save(str(target))
+    exec_mock = AsyncMock(return_value="dropbox_report.docx\x1f1\x1f1\x1f2")
+    probe_mock = AsyncMock(side_effect=AssertionError("Should not run redundant HFS probe when file_path is already verified"))
+    with patch.object(bridge, "open_word_file", new=AsyncMock(return_value={"document_name": "dropbox_report.docx", "already_open": False, "saved": True})), \
+         patch.object(bridge, "_assert_live_word_inplace_write_allowed", new=probe_mock), \
+         patch.object(bridge, "execute_applescript", new=exec_mock), \
+         patch.object(bridge, "close_word_document", new=AsyncMock()):
+        res = await bridge.update_word_fields(file_path=str(target), save_after=True, close_if_opened=True)
+
+    assert res["status"] == "success"
+    assert res["saved"] is True
+    probe_mock.assert_not_awaited()
+    script_arg = exec_mock.await_args.args[0]
+    argv_arg = exec_mock.await_args.kwargs["args"]
+    assert "save as targetDoc file name hfsPath file format format document" in script_arg
+    assert argv_arg[3] == str(target.resolve())
+
+
+

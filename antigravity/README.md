@@ -89,7 +89,7 @@ Whenever you open a new project folder in Antigravity where you want an autonomo
 2. Type **`/sjr-agwsofficeinit`** in chat (in **English**, **French**, or **Spanish**).
 3. Select your preferences in the 1-turn setup prompt:
    - **Work Agent Persona:**
-     - **Institutional Finance & Valuation Specialist (`v3.6.2 + Frontier`):** Enforces IFRS / US GAAP / SOX 404 discipline, 4-line institutional `header_metadata`, pure-input `Assumptions` tabs in exact base currency, Smart Halt (`0` tools) when core numeric drivers are missing, Smart Split native style discovery, Smart Hybrid Live-First editing, and 15 to 30 tab Frontier analysis.
+     - **Institutional Finance & Valuation Specialist (`v3.6.3 + Frontier`):** Enforces IFRS / US GAAP / SOX 404 discipline, 4-line institutional `header_metadata`, pure-input `Assumptions` tabs in exact base currency, Smart Halt (`0` tools) when core numeric drivers are missing, Smart Split native style discovery, Smart Hybrid Live-First editing, and 15 to 30 tab Frontier analysis.
      - **Executive M365 Office & Operations Analyst (`Frontier`):** General business spreadsheets, tables, charts, executive Word memos/PDFs, PowerPoint decks, and Frontier large-workbook reads without strict DCF/GAAP halts on casual spreadsheets.
      - **Custom Domain Work Agent:** Injects your custom business role alongside full Frontier and AFK safety guards.
    - **9 Finance Playbooks Toggle (`Yes` / `No`):**

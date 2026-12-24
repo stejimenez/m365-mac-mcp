@@ -129,6 +129,8 @@ class AppleScriptBaseMixin:
                 vol = parts[0]
                 rel = [p for p in parts[1:] if p]
                 if vol:
+                    if vol in ("Users", "Applications", "Library", "System", "Volumes", "private", "tmp", "var"):
+                        return "/" + "/".join([vol, *rel])
                     vol_root = Path("/Volumes") / vol
                     try:
                         if vol_root.exists():

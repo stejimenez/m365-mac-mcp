@@ -1251,10 +1251,11 @@ class AppleScriptWordMixin:
         """Recalculate all TOCs, Tables of Figures/Tables, and fields in live Microsoft Word."""
         target_name = document_name or ""
         opened_here = False
+        verified_posix_path = ""
         if file_path and str(file_path).strip():
             resolved = resolve_file_path(file_path, must_exist=True, extensions=[".docx", ".doc", ".dotx"])
             if save_after:
-                self._verify_live_inplace_write_path(str(resolved), "word_live_update_fields")
+                verified_posix_path = self._verify_live_inplace_write_path(str(resolved), "word_live_update_fields")
             open_res = await self.open_word_file(str(resolved), read_only=False, activate=False)
             target_name = str(open_res.get("document_name") or "")
             was_already_open = bool(open_res.get("already_open"))
@@ -1266,8 +1267,8 @@ class AppleScriptWordMixin:
                 )
 
         try:
-            if save_after:
-                await self._assert_live_word_inplace_write_allowed(target_name or None)
+            if save_after and not verified_posix_path:
+                verified_posix_path = await self._assert_live_word_inplace_write_allowed(target_name or None)
 
             bg_mode = get_background_mode()
             script = """
@@ -1275,6 +1276,11 @@ class AppleScriptWordMixin:
             set targetName to item 1 of argv
             set saveOpt to (item 2 of argv) is "true"
             set bgMode to item 3 of argv
+            set posixOut to item 4 of argv
+            set hfsPath to ""
+            if posixOut is not "" then
+                set hfsPath to (POSIX file posixOut) as text
+            end if
             set us to character id 31
             set prevFrontApp to ""
             set wasFrontmost to false
@@ -1354,7 +1360,15 @@ class AppleScriptWordMixin:
                     end repeat
                 end try
                 if saveOpt then
-                    save targetDoc
+                    try
+                        save targetDoc
+                    on error saveErr
+                        if hfsPath is not "" then
+                            save as targetDoc file name hfsPath file format format document
+                        else
+                            error saveErr
+                        end if
+                    end try
                 end if
             end tell
             if bgMode is not "off" and (not wasFrontmost) and prevFrontApp is not "" then
@@ -1371,7 +1385,14 @@ class AppleScriptWordMixin:
         """
             raw = await self.execute_applescript(
                 script,
-                args=[target_name, "true" if save_after else "false", bg_mode],
+                args=[
+                    target_name,
+                    "true" if save_after else "false",
+                    bg_mode,
+                    verified_posix_path
+                    if (verified_posix_path.startswith("/") and verified_posix_path.lower().endswith(".docx"))
+                    else "",
+                ],
                 timeout=45.0,
             )
         finally:

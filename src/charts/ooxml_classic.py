@@ -483,18 +483,28 @@ def build_classic_chart_xml(
         is_stacked = chart_type in ("column_stacked", "column_stacked_100", "bar_stacked", "bar_stacked_100", "tornado")
         is_pct = chart_type in ("column_stacked_100", "bar_stacked_100")
 
-        # Partition primary vs secondary series for combo/lollipop/bullet
+        # Partition primary bars, primary-axis lines, and secondary-axis lines for combo/lollipop/bullet
         primary_list: List[Tuple[int, int, Dict[str, Any]]] = []
+        primary_line_list: List[Tuple[int, int, Dict[str, Any]]] = []
         secondary_list: List[Tuple[int, int, Dict[str, Any]]] = []
         if chart_type == "combo":
             for v_i, (orig_i, s) in enumerate(vis_series_pairs):
-                is_sec = str(s.get("axis", "")).lower() == "secondary" or str(s.get("chart_type", s.get("type", ""))).lower() == "line"
-                (secondary_list if is_sec else primary_list).append((v_i, orig_i, s))
-            if not secondary_list and len(primary_list) >= 2:
+                ax_raw = str(s.get("axis") or "").strip().lower()
+                st_raw = str(s.get("chart_type", s.get("type", "")) or "").strip().lower()
+                if ax_raw == "secondary":
+                    secondary_list.append((v_i, orig_i, s))
+                elif st_raw == "line" and ax_raw == "primary":
+                    primary_line_list.append((v_i, orig_i, s))
+                elif st_raw == "line":
+                    # Backwards-compatible default: line series without explicit axis plots on secondary Y
+                    secondary_list.append((v_i, orig_i, s))
+                else:
+                    primary_list.append((v_i, orig_i, s))
+            if not secondary_list and not primary_line_list and len(primary_list) >= 2:
                 secondary_list.append(primary_list.pop())
-            if not primary_list or not secondary_list:
-                raise ValueError("combo chart requires at least 1 primary series and 1 secondary line series.")
-            need_secondary_val_ax = True
+            if not primary_list or (not secondary_list and not primary_line_list):
+                raise ValueError("combo chart requires at least 1 primary series and 1 line/secondary series.")
+            need_secondary_val_ax = bool(secondary_list)
         else:
             primary_list = [(v_i, orig_i, s) for v_i, (orig_i, s) in enumerate(vis_series_pairs)]
 
@@ -535,7 +545,7 @@ def build_classic_chart_xml(
                     _add_solid_fill(psp, theme.positive if pv >= 0 else theme.negative)
 
             if _series_show_data_labels(s, show_dlbls) and not s.get("hidden_offset") and chart_type != "lollipop":
-                is_combo_bar = bool(secondary_list)
+                is_combo_bar = bool(primary_line_list or secondary_list)
                 pos = "ctr" if is_stacked else ("inEnd" if is_combo_bar else "outEnd")
                 lbl_clr = pick_contrast_text(colors[v_i]) if (is_stacked or is_combo_bar) else theme.ink
                 _add_data_labels(
@@ -593,51 +603,59 @@ def build_classic_chart_xml(
             _sub(line_el, _c("axId"), val=cat_ax_id)
             _sub(line_el, _c("axId"), val=val_ax_id)
 
-        # Secondary line overlay for combo charts (use focal_accent for crisp contrast unless caller explicitly overrode/highlighted colors or a primary bar already uses focal_accent)
-        if secondary_list:
-            line_el = _sub(plot_area, _c("lineChart"))
-            _sub(line_el, _c("grouping"), val="standard")
-            _sub(line_el, _c("varyColors"), val="0")
+        # Line overlay(s) for combo charts: primary-axis lines share val_ax_id; secondary-axis lines use val_ax2_id
+        if primary_line_list or secondary_list:
             has_explicit_colors = bool(
                 st_cfg.get("colors") or st_cfg.get("highlight_series") or fl_cfg.get("highlight_series")
             )
             primary_colors = {normalize_hex(colors[v_i]) for v_i, _, _ in primary_list}
             focal_hex = normalize_hex(theme.focal_accent)
-            for sec_pos, (v_i, orig_i, s) in enumerate(secondary_list):
-                line_color = (
-                    colors[v_i]
-                    if (has_explicit_colors or s.get("color") or sec_pos > 0 or focal_hex in primary_colors)
-                    else focal_hex
-                )
-                ser = _sub(line_el, _c("ser"))
-                _sub(ser, _c("idx"), val=str(v_i))
-                _sub(ser, _c("order"), val=str(v_i))
-                sref = ser_refs[orig_i] if orig_i < len(ser_refs) else {"name_ref": "Sheet1!$C$1", "val_ref": "Sheet1!$C$2:$C$2"}
-                _add_series_tx(ser, sref["name_ref"], str(s.get("name") or f"Series {v_i + 1}"))
-                sp = _sub(ser, _c("spPr"))
-                _add_line_sppr(sp, line_color, width_pt=stroke_w)
-                mk = _sub(ser, _c("marker"))
-                _sub(mk, _c("symbol"), val="circle")
-                _sub(mk, _c("size"), val="6")
-                msp = _sub(mk, _c("spPr"))
-                _add_solid_fill(msp, line_color)
-                _add_line_sppr(msp, "FFFFFF", width_pt=1.0)
-                if _series_show_data_labels(s, show_dlbls):
-                    _add_data_labels(
-                        ser,
-                        show_val=True,
-                        num_fmt=s.get("number_format") or secondary_number_format,
-                        position="t",
-                        theme=theme,
-                        typo=typo,
-                        text_color=line_color,
-                        bold=True,
+            line_pos = 0
+            for group_list, target_val_ax_id, group_num_fmt in (
+                (primary_line_list, val_ax_id, number_format),
+                (secondary_list, val_ax2_id, secondary_number_format),
+            ):
+                if not group_list:
+                    continue
+                line_el = _sub(plot_area, _c("lineChart"))
+                _sub(line_el, _c("grouping"), val="standard")
+                _sub(line_el, _c("varyColors"), val="0")
+                for v_i, orig_i, s in group_list:
+                    line_color = (
+                        colors[v_i]
+                        if (has_explicit_colors or s.get("color") or line_pos > 0 or focal_hex in primary_colors)
+                        else focal_hex
                     )
-                _add_str_ref(ser, "cat", cat_ref, vis_cats)
-                _add_num_ref(ser, "val", sref["val_ref"], _slice_vals(s.get("values") or []), s.get("number_format") or secondary_number_format)
-                _sub(ser, _c("smooth"), val="0")
-            _sub(line_el, _c("axId"), val=cat_ax_id)
-            _sub(line_el, _c("axId"), val=val_ax2_id)
+                    line_pos += 1
+                    ser = _sub(line_el, _c("ser"))
+                    _sub(ser, _c("idx"), val=str(v_i))
+                    _sub(ser, _c("order"), val=str(v_i))
+                    sref = ser_refs[orig_i] if orig_i < len(ser_refs) else {"name_ref": "Sheet1!$C$1", "val_ref": "Sheet1!$C$2:$C$2"}
+                    _add_series_tx(ser, sref["name_ref"], str(s.get("name") or f"Series {v_i + 1}"))
+                    sp = _sub(ser, _c("spPr"))
+                    _add_line_sppr(sp, line_color, width_pt=stroke_w)
+                    mk = _sub(ser, _c("marker"))
+                    _sub(mk, _c("symbol"), val="circle")
+                    _sub(mk, _c("size"), val="6")
+                    msp = _sub(mk, _c("spPr"))
+                    _add_solid_fill(msp, line_color)
+                    _add_line_sppr(msp, "FFFFFF", width_pt=1.0)
+                    if _series_show_data_labels(s, show_dlbls):
+                        _add_data_labels(
+                            ser,
+                            show_val=True,
+                            num_fmt=s.get("number_format") or group_num_fmt,
+                            position="t",
+                            theme=theme,
+                            typo=typo,
+                            text_color=line_color,
+                            bold=True,
+                        )
+                    _add_str_ref(ser, "cat", cat_ref, vis_cats)
+                    _add_num_ref(ser, "val", sref["val_ref"], _slice_vals(s.get("values") or []), s.get("number_format") or group_num_fmt)
+                    _sub(ser, _c("smooth"), val="0")
+                _sub(line_el, _c("axId"), val=cat_ax_id)
+                _sub(line_el, _c("axId"), val=target_val_ax_id)
 
     elif chart_type in ("line", "line_markers", "line_smooth", "line_stacked", "line_stacked_100", "slope"):
         need_cat_val_axes = True

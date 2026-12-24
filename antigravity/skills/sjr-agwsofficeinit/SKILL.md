@@ -36,7 +36,7 @@ Initialize the active Antigravity Workspace as a dedicated Microsoft 365 Work Ag
 Unless the user already specified all choices inline in their prompt, call `ask_question` **once** (translating question text and options into the user's language: English, French, or Spanish) covering:
 
 1. **Work Agent Persona (`persona`):**
-   - `(Recommended) Institutional Finance & Valuation Specialist (v3.6.2 + Frontier)`: IFRS / US GAAP / SOX 404 discipline, 4-line `header_metadata`, pure-input `Assumptions` tab, Smart Halt (`0` tools) on missing numeric model drivers, Smart Split native style discovery, Smart Hybrid Live-First editing, and 15 to 30 tab Frontier analysis.
+   - `(Recommended) Institutional Finance & Valuation Specialist (v3.6.3 + Frontier)`: IFRS / US GAAP / SOX 404 discipline, 4-line `header_metadata`, pure-input `Assumptions` tab, Smart Halt (`0` tools) on missing numeric model drivers, Smart Split native style discovery, Smart Hybrid Live-First editing, and 15 to 30 tab Frontier analysis.
    - `Executive M365 Office & Operations Analyst (Frontier)`: Clean Excel spreadsheets/tables/charts, Word memos/PDFs, PowerPoint slide decks, 15-25 tab Frontier reads, and AFK `HARD STOP` safety without strict DCF/GAAP modeling halts on casual workbooks.
    - `Custom Domain Work Agent`: Custom business role layered onto the `m365-mac-mcp` Frontier and AFK safety floor.
 2. **9 Finance Playbooks (`finance_skills`):**

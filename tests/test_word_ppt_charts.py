@@ -1303,5 +1303,72 @@ async def test_chart_data_labels_global_per_series_language_and_schemas(tmp_path
         assert 'lang="es-DO"' in xml_c3
 
 
+@pytest.mark.asyncio
+async def test_combo_chart_primary_axis_line_omits_secondary_axis(tmp_path):
+    """Verify combo chart with axis='primary' line series plots on primary Y-axis with zero secondary Y-axis."""
+    from controllers.word_controller import WordController
+
+    wc = WordController()
+    doc_res = await wc.create_document(title="Combo Primary Axis Test")
+    did = doc_res["document_id"]
+    out_docx = tmp_path / "combo_primary.docx"
+    try:
+        # Chart 1: bars + primary target line -> NO secondary valAx (100003)
+        c1 = await wc.create_chart(
+            document_id=did,
+            chart_type="combo",
+            categories=["Q1", "Q2", "Q3", "Q4"],
+            series=[
+                {"name": "Actual", "values": [80, 95, 110, 125], "axis": "primary"},
+                {"name": "Target", "values": [100, 100, 100, 100], "axis": "primary", "chart_type": "line", "data_labels": False},
+            ],
+            title="Primary-Axis Combo",
+            number_format="$#,##0",
+            source_footnote="Source: Model",
+        )
+        assert c1["status"] == "success"
+
+        # Chart 2: bars + line with omitted axis -> keeps backwards-compatible secondary valAx (100003)
+        c2 = await wc.create_chart(
+            document_id=did,
+            chart_type="combo",
+            categories=["Q1", "Q2", "Q3", "Q4"],
+            series=[
+                {"name": "Revenue", "values": [80, 95, 110, 125]},
+                {"name": "Margin %", "values": [0.22, 0.24, 0.26, 0.28], "chart_type": "line"},
+            ],
+            title="Dual-Axis Combo Default",
+            number_format="$#,##0",
+            secondary_number_format="0.0%",
+            source_footnote="Source: Model",
+        )
+        assert c2["status"] == "success"
+
+        await wc.save_document(document_id=did, file_path=str(out_docx))
+    finally:
+        await wc.close_document(did)
+
+    with zipfile.ZipFile(out_docx, "r") as zf:
+        charts = sorted(
+            n for n in zf.namelist()
+            if n.startswith("word/charts/chart") and not n.startswith("word/charts/chartEx") and n.endswith(".xml")
+        )
+        assert len(charts) == 2
+
+        xml1 = zf.read(charts[0]).decode("utf-8")
+        assert "<c:barChart>" in xml1 and "<c:lineChart>" in xml1
+        # Zero secondary Y-axis (100003); both barChart and lineChart reference primary valAx (100002)
+        assert 'val="100003"' not in xml1
+        line_sec1 = xml1.split("<c:lineChart>")[1].split("</c:lineChart>")[0]
+        assert '<c:axId val="100002"/>' in line_sec1
+        assert "<c:dLbls>" not in line_sec1
+
+        xml2 = zf.read(charts[1]).decode("utf-8")
+        assert 'val="100003"' in xml2
+        line_sec2 = xml2.split("<c:lineChart>")[1].split("</c:lineChart>")[0]
+        assert '<c:axId val="100003"/>' in line_sec2
+
+
+
 
 

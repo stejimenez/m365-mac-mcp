@@ -9,6 +9,15 @@ This project follows [Semantic Versioning (`MAJOR.MINOR.PATCH`)](https://semver.
 
 ---
 
+## [v3.6.3] - 2026-12-23
+
+### Fixed
+- **Combo Chart Primary-Axis Line Series (`src/charts/ooxml_classic.py`):** Honored explicit `axis="primary"` on `combo` line series (shared across Word and PowerPoint) so primary-axis target/reference lines plot on primary `valAx` (`100002`) without creating an unwanted secondary Y-axis (`100003`), while keeping `axis="secondary"` and omitted-axis lines backwards-compatible.
+- **`word_live_update_fields(save_after=True)` CloudStorage/Dropbox HFS Save Quirk (`src/integrations/applescript/word_bridge.py`, `src/integrations/applescript/base.py`):** Skipped the redundant HFS `full name` probe when `file_path` is already verified, added a `.docx` AppleScript `save as ... file format format document` fallback when bare `save targetDoc` fails on CloudStorage paths, and preserved leading macOS root segments (`/Users`, etc.) in `_normalize_office_full_name` when Word omits the volume prefix.
+- **Unified `v3.6.3` Sync:** Synced code, Antigravity plugin manifests (`Sjr Excel 365 Mac MCP (v3.6.3)`, `Sjr Word and PPT 365 MCP (v3.6.3)`), Settings Apps, system prompt headers, and docs to `v3.6.3`.
+
+---
+
 ## [v3.6.2] - 2026-12-23
 
 ### Added
