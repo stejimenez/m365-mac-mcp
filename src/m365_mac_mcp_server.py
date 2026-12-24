@@ -594,11 +594,14 @@ _READ_ONLY_TOOLS = set({
     "list_active_presentations",
     "word_chart_list",
     "ppt_chart_list",
+    "excel_chart_list",
+    "excel_chart_inspect",
 })
 
 _DESTRUCTIVE_TOOLS = frozenset({
     "delete_paragraph",
     "delete_worksheet",
+    "excel_chart_delete",
     "word_chart_delete",
     "word_chart_export_image",
     "ppt_chart_delete",
@@ -1299,6 +1302,7 @@ async def word_chart_create(
     number_format: Optional[str] = None,
     secondary_number_format: Optional[str] = None,
     theme: Optional[str] = None,
+    colors: Optional[List[str]] = None,
     font_family: Optional[str] = None,
     elements: Optional[Dict[str, Any]] = None,
     axes: Optional[Dict[str, Any]] = None,
@@ -1313,7 +1317,7 @@ async def word_chart_create(
     options: Optional[Dict[str, Any]] = None,
     strict_design: bool = False,
 ) -> Dict[str, Any]:
-    """Insert a studio-styled native editable Word chart (classic OOXML, chartEx Waterfall/Funnel/Treemap/Sunburst/Histogram/BoxWhisker/Pareto, native KPI cards/Heatmap, or high-DPI Sankey/Violin/Network/Marimekko). Always compute math in Excel first: use data_mode='linked_excel' with excel_link={workbook_path, sheet_name, cell_range} or pass evaluated values in 'embedded' mode. Default theme='executive_petrol'."""
+    """Insert a studio-styled native editable Word chart (classic OOXML, chartEx Waterfall/Funnel/Treemap/Sunburst/Histogram/BoxWhisker/Pareto, native KPI cards/Heatmap, or high-DPI Sankey/Violin/Network/Marimekko). Always compute math in Excel first: use data_mode='linked_excel' with excel_link={workbook_path, sheet_name, cell_range} or pass evaluated values in 'embedded' mode. Default theme='executive_petrol'; pass colors=['#004E89', '#D9EAF7'] for custom brand palettes."""
     try:
         return sanitize_for_json(
             await word.create_chart(
@@ -1329,6 +1333,7 @@ async def word_chart_create(
                 number_format=number_format,
                 secondary_number_format=secondary_number_format,
                 theme=theme,
+                colors=colors,
                 font_family=font_family,
                 elements=elements,
                 axes=axes,
@@ -1360,6 +1365,7 @@ async def word_chart_update(
     number_format: Optional[str] = None,
     secondary_number_format: Optional[str] = None,
     theme: Optional[str] = None,
+    colors: Optional[List[str]] = None,
     font_family: Optional[str] = None,
     elements: Optional[Dict[str, Any]] = None,
     axes: Optional[Dict[str, Any]] = None,
@@ -1371,7 +1377,7 @@ async def word_chart_update(
     options: Optional[Dict[str, Any]] = None,
     strict_design: bool = False,
 ) -> Dict[str, Any]:
-    """Update an existing Word chart in place without re-entering data: swap chart_type (including classic <-> chartEx), switch_row_column, configure primary/secondary axes, toggle Chart Elements (+), apply Chart Styles/themes, apply non-destructive Chart Filters (hide/show/reorder series or categories), or adjust Word wrap/layout options."""
+    """Update an existing Word chart in place without re-entering data: swap chart_type (including classic <-> chartEx), switch_row_column, configure primary/secondary axes, toggle Chart Elements (+), apply Chart Styles/themes/custom colors, apply non-destructive Chart Filters (hide/show/reorder series or categories), or adjust Word wrap/layout options."""
     try:
         return sanitize_for_json(
             await word.update_chart(
@@ -1385,6 +1391,7 @@ async def word_chart_update(
                 number_format=number_format,
                 secondary_number_format=secondary_number_format,
                 theme=theme,
+                colors=colors,
                 font_family=font_family,
                 elements=elements,
                 axes=axes,
@@ -2406,8 +2413,25 @@ async def create_chart(
     chart_title: str = "",
     position: str = "E5",
     theme: Optional[str] = None,
+    colors: Optional[List[str]] = None,
+    width: Optional[float] = None,
+    height: Optional[float] = None,
+    x_axis_title: Optional[str] = None,
+    y_axis_title: Optional[str] = None,
+    y_axis_format: Optional[str] = None,
+    y_axis_min: Optional[float] = None,
+    y_axis_max: Optional[float] = None,
+    legend_position: Optional[str] = None,
+    show_data_labels: bool = False,
+    data_label_format: Optional[str] = None,
+    secondary_data_range: Optional[str] = None,
+    secondary_chart_type: str = "line_markers",
+    secondary_y_axis_title: Optional[str] = None,
+    secondary_y_axis_format: Optional[str] = None,
+    secondary_y_axis_min: Optional[float] = None,
+    secondary_y_axis_max: Optional[float] = None,
 ) -> Dict[str, Any]:
-    """Create an executive-styled chart (column, bar_clustered, column_stacked, line, line_markers, line_smooth, area, area_stacked, scatter, scatter_lines, pie, doughnut) from a worksheet range. Default theme='executive_petrol'. workbook_id auto-resolves if 1 workbook is active."""
+    """Create an executive-styled Excel chart (column, bar_clustered, column_stacked, line, line_markers, line_smooth, area, area_stacked, scatter, scatter_lines, pie, doughnut, or combo with secondary_data_range) from a worksheet range. Default theme='executive_petrol'; pass colors=['#004E89', '#D9EAF7'] for custom brand palettes and width/height in inches. workbook_id auto-resolves if 1 workbook is active."""
     try:
         return await excel.create_chart(
             workbook_id=excel._resolve_workbook_id(workbook_id),
@@ -2417,9 +2441,136 @@ async def create_chart(
             chart_title=chart_title,
             position=position,
             theme=theme,
+            colors=colors,
+            width=width,
+            height=height,
+            x_axis_title=x_axis_title,
+            y_axis_title=y_axis_title,
+            y_axis_format=y_axis_format,
+            y_axis_min=y_axis_min,
+            y_axis_max=y_axis_max,
+            legend_position=legend_position,
+            show_data_labels=show_data_labels,
+            data_label_format=data_label_format,
+            secondary_data_range=secondary_data_range,
+            secondary_chart_type=secondary_chart_type,
+            secondary_y_axis_title=secondary_y_axis_title,
+            secondary_y_axis_format=secondary_y_axis_format,
+            secondary_y_axis_min=secondary_y_axis_min,
+            secondary_y_axis_max=secondary_y_axis_max,
         )
     except Exception as exc:
         return _error_response("create_chart", exc)
+
+
+@_tool(app="excel", compact=False, charts=False)
+async def excel_chart_list(
+    workbook_id: Optional[str] = None,
+    sheet_name: Optional[str] = None,
+) -> Dict[str, Any]:
+    """List all charts in an active Excel workbook (or one worksheet) with chart_id, chart_type, title, position, size (inches), series_count, and secondary-axis status."""
+    try:
+        return await excel.list_charts(
+            workbook_id=excel._resolve_workbook_id(workbook_id),
+            sheet_name=sheet_name,
+        )
+    except Exception as exc:
+        return _error_response("excel_chart_list", exc)
+
+
+@_tool(app="excel", compact=False, charts=False)
+async def excel_chart_inspect(
+    workbook_id: Optional[str] = None,
+    sheet_name: Optional[str] = None,
+    chart_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Inspect a single Excel chart in detail: series range references and hex colors, primary/secondary axis titles, number formats, bounds, legend, data labels, position, and size in inches."""
+    try:
+        return await excel.inspect_chart(
+            workbook_id=excel._resolve_workbook_id(workbook_id),
+            sheet_name=sheet_name,
+            chart_id=chart_id,
+        )
+    except Exception as exc:
+        return _error_response("excel_chart_inspect", exc)
+
+
+@_tool(app="excel", compact=False, charts=False)
+async def excel_chart_update(
+    workbook_id: Optional[str] = None,
+    sheet_name: Optional[str] = None,
+    chart_id: Optional[str] = None,
+    chart_type: Optional[str] = None,
+    data_range: Optional[str] = None,
+    chart_title: Optional[str] = None,
+    position: Optional[str] = None,
+    width: Optional[float] = None,
+    height: Optional[float] = None,
+    theme: Optional[str] = None,
+    colors: Optional[List[str]] = None,
+    x_axis_title: Optional[str] = None,
+    y_axis_title: Optional[str] = None,
+    y_axis_format: Optional[str] = None,
+    y_axis_min: Optional[float] = None,
+    y_axis_max: Optional[float] = None,
+    legend_position: Optional[str] = None,
+    show_data_labels: Optional[bool] = None,
+    data_label_format: Optional[str] = None,
+    secondary_data_range: Optional[str] = None,
+    secondary_chart_type: Optional[str] = None,
+    secondary_y_axis_title: Optional[str] = None,
+    secondary_y_axis_format: Optional[str] = None,
+    secondary_y_axis_min: Optional[float] = None,
+    secondary_y_axis_max: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Update an existing Excel chart in place: change title, custom hex colors/theme, width/height (inches), position, axis titles/formats/bounds, legend, data labels, or rebuild with a new chart_type/data_range/secondary_data_range."""
+    try:
+        return await excel.update_chart(
+            workbook_id=excel._resolve_workbook_id(workbook_id),
+            sheet_name=sheet_name,
+            chart_id=chart_id,
+            chart_type=chart_type,
+            data_range=data_range,
+            chart_title=chart_title,
+            position=position,
+            width=width,
+            height=height,
+            theme=theme,
+            colors=colors,
+            x_axis_title=x_axis_title,
+            y_axis_title=y_axis_title,
+            y_axis_format=y_axis_format,
+            y_axis_min=y_axis_min,
+            y_axis_max=y_axis_max,
+            legend_position=legend_position,
+            show_data_labels=show_data_labels,
+            data_label_format=data_label_format,
+            secondary_data_range=secondary_data_range,
+            secondary_chart_type=secondary_chart_type,
+            secondary_y_axis_title=secondary_y_axis_title,
+            secondary_y_axis_format=secondary_y_axis_format,
+            secondary_y_axis_min=secondary_y_axis_min,
+            secondary_y_axis_max=secondary_y_axis_max,
+        )
+    except Exception as exc:
+        return _error_response("excel_chart_update", exc)
+
+
+@_tool(app="excel", compact=False, charts=False)
+async def excel_chart_delete(
+    workbook_id: Optional[str] = None,
+    sheet_name: Optional[str] = None,
+    chart_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Delete an existing chart from an active Excel workbook by chart_id (e.g. 'Summary!chart_1'), 1-based index, or title."""
+    try:
+        return await excel.delete_chart(
+            workbook_id=excel._resolve_workbook_id(workbook_id),
+            sheet_name=sheet_name,
+            chart_id=chart_id,
+        )
+    except Exception as exc:
+        return _error_response("excel_chart_delete", exc)
 
 
 @_tool(app="excel")
@@ -3059,6 +3210,7 @@ async def ppt_chart_create(
     number_format: Optional[str] = None,
     secondary_number_format: Optional[str] = None,
     theme: Optional[str] = None,
+    colors: Optional[List[str]] = None,
     font_family: Optional[str] = None,
     elements: Optional[Dict[str, Any]] = None,
     axes: Optional[Dict[str, Any]] = None,
@@ -3070,7 +3222,7 @@ async def ppt_chart_create(
     options: Optional[Dict[str, Any]] = None,
     strict_design: bool = False,
 ) -> Dict[str, Any]:
-    """Insert a studio-styled native editable PowerPoint chart (classic OOXML, chartEx Waterfall/Funnel/Treemap/Sunburst/Histogram/BoxWhisker/Pareto, native KPI cards/Heatmap, or high-DPI Sankey/Violin/Network/Marimekko). Always compute math in Excel first: use data_mode='linked_excel' with excel_link={workbook_path, sheet_name, cell_range} or pass evaluated values in 'embedded' mode. Default theme='executive_petrol'. slide_id auto-resolves to latest slide when 1 deck is active."""
+    """Insert a studio-styled native editable PowerPoint chart (classic OOXML, chartEx Waterfall/Funnel/Treemap/Sunburst/Histogram/BoxWhisker/Pareto, native KPI cards/Heatmap, or high-DPI Sankey/Violin/Network/Marimekko). Always compute math in Excel first: use data_mode='linked_excel' with excel_link={workbook_path, sheet_name, cell_range} or pass evaluated values in 'embedded' mode. Default theme='executive_petrol'; pass colors=['#004E89', '#D9EAF7'] for custom brand palettes. slide_id auto-resolves to latest slide when 1 deck is active."""
     try:
         return sanitize_for_json(
             await powerpoint.create_chart(
@@ -3086,6 +3238,7 @@ async def ppt_chart_create(
                 number_format=number_format,
                 secondary_number_format=secondary_number_format,
                 theme=theme,
+                colors=colors,
                 font_family=font_family,
                 elements=elements,
                 axes=axes,
@@ -3114,6 +3267,7 @@ async def ppt_chart_update(
     number_format: Optional[str] = None,
     secondary_number_format: Optional[str] = None,
     theme: Optional[str] = None,
+    colors: Optional[List[str]] = None,
     font_family: Optional[str] = None,
     elements: Optional[Dict[str, Any]] = None,
     axes: Optional[Dict[str, Any]] = None,
@@ -3125,7 +3279,7 @@ async def ppt_chart_update(
     options: Optional[Dict[str, Any]] = None,
     strict_design: bool = False,
 ) -> Dict[str, Any]:
-    """Update an existing PowerPoint chart in place without re-entering data: swap chart_type (including classic <-> chartEx), switch_row_column, configure primary/secondary axes, toggle Chart Elements (+), apply Chart Styles/themes, apply non-destructive Chart Filters, or adjust slide alignment/snap-to-grid/z-order."""
+    """Update an existing PowerPoint chart in place without re-entering data: swap chart_type (including classic <-> chartEx), switch_row_column, configure primary/secondary axes, toggle Chart Elements (+), apply Chart Styles/themes/custom colors, apply non-destructive Chart Filters, or adjust slide alignment/snap-to-grid/z-order."""
     try:
         return sanitize_for_json(
             await powerpoint.update_chart(
@@ -3139,6 +3293,7 @@ async def ppt_chart_update(
                 number_format=number_format,
                 secondary_number_format=secondary_number_format,
                 theme=theme,
+                colors=colors,
                 font_family=font_family,
                 elements=elements,
                 axes=axes,

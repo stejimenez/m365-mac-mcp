@@ -68,10 +68,14 @@ def _add_line(sp_pr: etree._Element, hex_color: str, width_pt: float = 0.75) -> 
     _add_solid_fill(ln, hex_color)
 
 
-def build_chart_colors_xml(theme: ChartTheme, chart_type: str = "waterfall") -> bytes:
+def build_chart_colors_xml(
+    theme: ChartTheme,
+    chart_type: str = "waterfall",
+    has_custom_colors: bool = False,
+) -> bytes:
     """Build companion cs:colorStyle XML so Office 365 renders native chartEx in the active executive theme."""
     root = etree.Element(f"{{{CS_NS}}}colorStyle", nsmap={"cs": CS_NS, "a": A_NS}, meth="cycle", id="10")
-    if chart_type in ("waterfall", "revenue_bridge", "ebitda_bridge", "cashflow_waterfall", "capex_breakdown"):
+    if not has_custom_colors and chart_type in ("waterfall", "revenue_bridge", "ebitda_bridge", "cashflow_waterfall", "capex_breakdown"):
         head = [theme.positive, theme.negative, theme.total]
         head_norm = {normalize_hex(c) for c in head}
         palette = head + [c for c in theme.series if normalize_hex(c) not in head_norm]

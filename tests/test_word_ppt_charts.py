@@ -1088,3 +1088,124 @@ async def test_v360_prerelease_audit_regressions(tmp_path, monkeypatch):
     assert not any("saving no" in s and "close presentation (item 1 of argv)" in s for s in scripts_called)
 
 
+@pytest.mark.asyncio
+async def test_word_and_ppt_custom_colors_across_classic_and_chartex(tmp_path):
+    """Verify top-level colors=['#004E89', '#D9EAF7'] flows through Word/PPT classic XML, chartEx colors*.xml, and updates."""
+    import xml.etree.ElementTree as ET
+    import zipfile
+
+    wc = WordController()
+    doc_res = await wc.create_document()
+    did = doc_res["document_id"]
+    word_out = tmp_path / "word_custom_colors.docx"
+    try:
+        # 1. Word classic chart with custom brand colors
+        w_classic = await wc.create_chart(
+            document_id=did,
+            chart_type="column_clustered",
+            categories=["Q1", "Q2"],
+            series=[
+                {"name": "Revenue", "values": [100, 125]},
+                {"name": "EBITDA", "values": [30, 42]},
+            ],
+            title="Classic Custom Palette",
+            colors=["#004E89", "#D9EAF7"],
+            number_format="$#,##0",
+            source_footnote="Source: Internal",
+        )
+        assert w_classic["status"] == "success"
+
+        # 2. Word chartEx waterfall with custom brand colors (must not be shadowed by preset positive/negative)
+        w_wf = await wc.create_chart(
+            document_id=did,
+            chart_type="waterfall",
+            categories=["Start", "Growth", "End"],
+            series=[{"name": "Bridge", "values": [100, 25, 125], "is_total": [False, False, True]}],
+            title="Waterfall Custom Palette",
+            colors=["#004E89", "#D9EAF7", "#C62828"],
+            number_format="$#,##0",
+            source_footnote="Source: Internal",
+        )
+        assert w_wf["status"] == "success"
+
+        # 3. Update classic chart colors in-place
+        w_upd = await wc.update_chart(
+            document_id=did,
+            chart_id=w_classic["chart_id"],
+            colors=["#1B7F5C", "#D96B27"],
+        )
+        assert w_upd["status"] == "success"
+
+        await wc.save_document(document_id=did, file_path=str(word_out))
+    finally:
+        await wc.close_document(did)
+
+    with zipfile.ZipFile(word_out, "r") as zf:
+        names = zf.namelist()
+        classic_xmls = [zf.read(n).decode("utf-8") for n in names if n.startswith("word/charts/chart") and not n.startswith("word/charts/chartEx") and n.endswith(".xml")]
+        colors_xmls = [zf.read(n).decode("utf-8") for n in names if n.startswith("word/charts/colors") and n.endswith(".xml")]
+        assert any('val="1B7F5C"' in x and 'val="D96B27"' in x for x in classic_xmls)
+        assert len(colors_xmls) >= 1
+        cs_root = ET.fromstring(colors_xmls[0])
+        a_ns = {"a": "http://schemas.openxmlformats.org/drawingml/2006/main"}
+        srgb_vals = [el.attrib["val"] for el in cs_root.findall("a:srgbClr", a_ns)]
+        assert srgb_vals[:3] == ["004E89", "D9EAF7", "C62828"]
+
+    # 4. PowerPoint classic + chartEx custom colors
+    pc = PowerPointController()
+    pres = await pc.create_presentation(title="Brand Deck")
+    pid = pres["presentation_id"]
+    sid = (await pc.add_slide(presentation_id=pid, layout="blank"))["slide_id"]
+    ppt_out = tmp_path / "ppt_custom_colors.pptx"
+    try:
+        p_classic = await pc.create_chart(
+            slide_id=sid,
+            chart_type="column_clustered",
+            categories=["A", "B"],
+            series=[{"name": "S1", "values": [10, 20]}, {"name": "S2", "values": [15, 25]}],
+            title="PPT Brand Chart",
+            colors=["#004E89", "#D9EAF7"],
+            number_format="$#,##0",
+            source_footnote="Source: Internal",
+        )
+        assert p_classic["status"] == "success"
+
+        p_wf = await pc.create_chart(
+            slide_id=sid,
+            chart_type="treemap",
+            categories=["North", "South"],
+            series=[{"name": "Share", "values": [60, 40]}],
+            title="PPT Treemap Brand",
+            colors=["#004E89", "#D9EAF7"],
+            number_format="$#,##0",
+            source_footnote="Source: Internal",
+        )
+        assert p_wf["status"] == "success"
+
+        with pytest.raises(ValueError, match="Invalid hex color"):
+            await pc.create_chart(
+                slide_id=sid,
+                chart_type="column_clustered",
+                categories=["A", "B"],
+                series=[{"name": "S1", "values": [10, 20]}],
+                colors=["#ZZZZZZ"],
+            )
+
+        await pc.save_presentation(presentation_id=pid, file_path=str(ppt_out))
+    finally:
+        pc.active_presentations.pop(pid, None)
+
+    with zipfile.ZipFile(ppt_out, "r") as zf:
+        names = zf.namelist()
+        p_classic_xmls = [zf.read(n).decode("utf-8") for n in names if n.startswith("ppt/charts/chart") and not n.startswith("ppt/charts/chartEx") and n.endswith(".xml")]
+        p_colors_xmls = [zf.read(n).decode("utf-8") for n in names if n.startswith("ppt/charts/colors") and n.endswith(".xml")]
+        assert any('val="004E89"' in x and 'val="D9EAF7"' in x for x in p_classic_xmls)
+        assert any('val="004E89"' in x and 'val="D9EAF7"' in x for x in p_colors_xmls)
+
+    from charts.design_system import audit_ooxml_package_charts
+
+    assert audit_ooxml_package_charts(word_out)["status"] == "ok"
+    assert audit_ooxml_package_charts(ppt_out)["status"] == "ok"
+
+
+

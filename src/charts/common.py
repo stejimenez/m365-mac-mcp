@@ -8,7 +8,7 @@ import math
 import uuid
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from charts.design_system import get_theme, validate_chart_spec
+from charts.design_system import get_theme, validate_chart_spec, validate_custom_colors
 from charts.excel_source import assert_no_formula_strings, build_embedded_xlsx, extract_excel_range_data
 from charts.fallback_renderer import render_static_fallback_png
 from charts.ooxml_chartex import build_chart_colors_xml, build_chart_style_xml, build_chartex_xml
@@ -97,6 +97,7 @@ async def compile_chart_artifact(
     number_format: Optional[str] = None,
     secondary_number_format: Optional[str] = None,
     theme_name: Optional[str] = None,
+    colors: Optional[Sequence[str]] = None,
     font_family: Optional[str] = None,
     elements: Optional[Dict[str, Any]] = None,
     axes: Optional[Dict[str, Any]] = None,
@@ -114,7 +115,19 @@ async def compile_chart_artifact(
 ) -> Dict[str, Any]:
     """Resolve data, validate guardrails, and compile XML/xlsx/PNG bytes for a chart."""
     canonical_type, meta = resolve_chart_type(chart_type)
-    theme = get_theme(theme_name, font_family=font_family)
+    st_cfg = dict(style or {})
+    if colors is not None:
+        eff_colors = validate_custom_colors(colors)
+        if eff_colors:
+            st_cfg["colors"] = eff_colors
+        else:
+            st_cfg.pop("colors", None)
+    else:
+        raw_style_colors = st_cfg.get("colors") or st_cfg.get("palette")
+        eff_colors = validate_custom_colors(raw_style_colors) if raw_style_colors else []
+        if eff_colors:
+            st_cfg["colors"] = eff_colors
+    theme = get_theme(theme_name, font_family=font_family, custom_colors=eff_colors or None)
     mode = str(data_mode or "embedded").strip().lower()
     if mode not in ("embedded", "linked_excel"):
         raise ValueError(f"Unsupported data_mode '{data_mode}'. Use 'embedded' or 'linked_excel'.")
@@ -183,7 +196,6 @@ async def compile_chart_artifact(
 
     cid = chart_id or f"chart_{uuid.uuid4().hex[:8]}"
     opt = dict(options or {})
-    st_cfg = dict(style or {})
     el_cfg = dict(elements or {})
     ax_cfg = dict(axes or {})
     fl_cfg = dict(filters or {})
@@ -373,6 +385,10 @@ async def compile_chart_artifact(
             chart_type=canonical_type,
             parent_label_layout=opt.get("parent_label_layout"),
         )
-        result["colors_xml"] = build_chart_colors_xml(theme, chart_type=canonical_type)
+        result["colors_xml"] = build_chart_colors_xml(
+            theme,
+            chart_type=canonical_type,
+            has_custom_colors=bool(eff_colors),
+        )
 
     return result

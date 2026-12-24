@@ -167,15 +167,54 @@ EXECUTIVE_THEMES: Dict[str, ChartTheme] = {
 }
 
 
-def get_theme(name: Optional[str] = None, font_family: Optional[str] = None) -> ChartTheme:
+def validate_custom_colors(colors: Optional[Sequence[str]]) -> List[str]:
+    """Validate and normalize a custom brand hex palette (e.g. ['#004E89', '#D9EAF7'])."""
+    if colors is None:
+        return []
+    if isinstance(colors, str):
+        colors = [c.strip() for c in colors.split(",") if c.strip()]
+    if not isinstance(colors, (list, tuple)):
+        raise ValueError("colors must be a list of 6-digit hex color strings (e.g. ['#004E89', '#D9EAF7']).")
+    normalized: List[str] = []
+    for idx, raw in enumerate(colors):
+        s = str(raw or "").strip().lstrip("#").upper()
+        if len(s) != 6 or any(ch not in "0123456789ABCDEF" for ch in s):
+            raise ValueError(
+                f"Invalid hex color {raw!r} at colors[{idx}]. Expected 6-digit hex like '#004E89' or '004E89'."
+            )
+        normalized.append(s)
+    return normalized
+
+
+def apply_custom_palette(theme: ChartTheme, colors: Optional[Sequence[str]]) -> ChartTheme:
+    """Return a derived ChartTheme whose series palette is overridden by validated custom hex colors."""
+    validated = validate_custom_colors(colors)
+    if not validated:
+        return theme
+    return ChartTheme(
+        **{
+            **theme.__dict__,
+            "series": tuple(validated),
+            "focal_accent": validated[0],
+        }
+    )
+
+
+def get_theme(
+    name: Optional[str] = None,
+    font_family: Optional[str] = None,
+    custom_colors: Optional[Sequence[str]] = None,
+) -> ChartTheme:
     key = str(name or "executive_petrol").strip().lower().replace("-", "_").replace(" ", "_")
     theme = EXECUTIVE_THEMES.get(key)
     if theme is None:
         raise ValueError(f"Unknown theme '{name}'. Valid themes: {', '.join(sorted(EXECUTIVE_THEMES))}.")
     if font_family and str(font_family).strip():
-        return ChartTheme(
+        theme = ChartTheme(
             **{**theme.__dict__, "font_family": str(font_family).strip()}
         )
+    if custom_colors:
+        theme = apply_custom_palette(theme, custom_colors)
     return theme
 
 
@@ -338,3 +377,121 @@ def validate_chart_spec(
         raise ValueError("strict_design=True rejected chart due to design guardrails: " + " | ".join(warnings))
 
     return warnings, auto_fixes
+
+
+def audit_chart_xml_layout(xml_bytes: bytes, chart_name: str = "chart.xml") -> List[str]:
+    """Audit a classic OOXML chart part for text/axis/legend overlay collisions and axis placement bugs.
+
+    Returns a list of human-readable issue strings (empty list == zero collisions detected).
+    """
+    import xml.etree.ElementTree as ET
+
+    issues: List[str] = []
+    c_ns = {"c": "http://schemas.openxmlformats.org/drawingml/2006/chart"}
+    root = ET.fromstring(xml_bytes)
+
+    # 1. Main chart title must set <c:overlay val="0"/> (ECMA-376 defaults omitted overlay to true)
+    chart_el = root.find("c:chart", c_ns)
+    if chart_el is not None:
+        main_title = chart_el.find("c:title", c_ns)
+        if main_title is not None:
+            ov = main_title.find("c:overlay", c_ns)
+            if ov is None or str(ov.attrib.get("val", "1")).lower() not in ("0", "false"):
+                issues.append(f"{chart_name}: main chart <c:title> missing <c:overlay val='0'/> (risk of title colliding with plot area).")
+
+        # 2. Legend must set <c:overlay val="0"/>
+        legend_el = chart_el.find("c:legend", c_ns)
+        if legend_el is not None:
+            ov = legend_el.find("c:overlay", c_ns)
+            if ov is None or str(ov.attrib.get("val", "1")).lower() not in ("0", "false"):
+                issues.append(f"{chart_name}: <c:legend> missing <c:overlay val='0'/> (risk of legend colliding with chart bars/lines).")
+
+    plot_area = root.find(".//c:plotArea", c_ns)
+    if plot_area is None:
+        return issues
+
+    # 3. Every axis title must set <c:overlay val="0"/> so axis titles never overlap tick labels
+    for ax_tag in ("c:catAx", "c:valAx", "c:dateAx"):
+        for idx, ax in enumerate(plot_area.findall(ax_tag, c_ns), start=1):
+            ax_title = ax.find("c:title", c_ns)
+            if ax_title is not None:
+                ov = ax_title.find("c:overlay", c_ns)
+                if ov is None or str(ov.attrib.get("val", "1")).lower() not in ("0", "false"):
+                    t_txt = "".join(ax_title.itertext()).strip()
+                    issues.append(
+                        f"{chart_name}: {ax_tag}[{idx}] title {t_txt!r} missing <c:overlay val='0'/> (collides with axis tick labels)."
+                    )
+
+    # 4. Axis orientation & combo secondary-axis placement consistency
+    bar_el = plot_area.find("c:barChart", c_ns)
+    is_horiz_bar = False
+    if bar_el is not None:
+        bdir = bar_el.find("c:barDir", c_ns)
+        if bdir is not None and bdir.attrib.get("val") == "bar":
+            is_horiz_bar = True
+
+    cat_axes = plot_area.findall("c:catAx", c_ns)
+    val_axes = plot_area.findall("c:valAx", c_ns)
+    has_cartesian = any(
+        plot_area.find(tag, c_ns) is not None
+        for tag in ("c:barChart", "c:lineChart", "c:areaChart")
+    )
+    def _child_val(parent: Any, tag: str) -> Optional[str]:
+        el = parent.find(tag, c_ns)
+        return el.attrib.get("val") if el is not None else None
+
+    if has_cartesian and cat_axes and val_axes:
+        cat_pos = _child_val(cat_axes[0], "c:axPos")
+        expected_cat_pos = "l" if is_horiz_bar else "b"
+        if cat_pos != expected_cat_pos:
+            issues.append(
+                f"{chart_name}: catAx axPos={cat_pos!r} expected {expected_cat_pos!r} for {'horizontal bar' if is_horiz_bar else 'vertical'} chart."
+            )
+
+        prim_val = val_axes[0]
+        prim_pos = _child_val(prim_val, "c:axPos")
+        expected_prim_pos = "b" if is_horiz_bar else "l"
+        if prim_pos != expected_prim_pos:
+            issues.append(
+                f"{chart_name}: primary valAx axPos={prim_pos!r} expected {expected_prim_pos!r}."
+            )
+
+        if len(val_axes) >= 2:
+            cat_ax_id = _child_val(cat_axes[0], "c:axId")
+            prim_crosses = _child_val(prim_val, "c:crosses")
+            if prim_crosses == "max":
+                issues.append(
+                    f"{chart_name}: primary valAx has crosses='max' (swaps primary axis to the right in Excel for Mac)."
+                )
+            sec_val = val_axes[1]
+            sec_pos = _child_val(sec_val, "c:axPos")
+            sec_crosses = _child_val(sec_val, "c:crosses")
+            sec_cross_ax = _child_val(sec_val, "c:crossAx")
+            if sec_pos != "r":
+                issues.append(f"{chart_name}: secondary valAx axPos={sec_pos!r} expected 'r'.")
+            if sec_crosses != "max":
+                issues.append(f"{chart_name}: secondary valAx crosses={sec_crosses!r} expected 'max' for right-hand placement.")
+            if cat_ax_id and sec_cross_ax != cat_ax_id:
+                issues.append(
+                    f"{chart_name}: secondary valAx crossAx={sec_cross_ax!r} does not match catAx axId={cat_ax_id!r}."
+                )
+
+    return issues
+
+
+def audit_ooxml_package_charts(package_path: Any) -> Dict[str, Any]:
+    """Inspect all classic OOXML charts inside an .xlsx, .docx, or .pptx package for layout/text collisions."""
+    import zipfile
+
+    issues: List[str] = []
+    checked = 0
+    with zipfile.ZipFile(package_path, "r") as zf:
+        for name in sorted(zf.namelist()):
+            if "/charts/chart" in name and "/charts/chartEx" not in name and name.endswith(".xml"):
+                checked += 1
+                issues.extend(audit_chart_xml_layout(zf.read(name), chart_name=name))
+    return {
+        "status": "ok" if not issues else "issues_found",
+        "charts_checked": checked,
+        "issues": issues,
+    }

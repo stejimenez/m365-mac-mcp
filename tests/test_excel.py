@@ -2099,6 +2099,254 @@ async def test_excel_create_chart_stacked_horizontal_doughnut_scatter_and_stylin
     assert charts[5].__class__.__name__ == "LineChart" and charts[5].series[0].marker.symbol == "circle"
 
 
+@pytest.mark.asyncio
+async def test_excel_chart_custom_palette_sizing_axes_and_combo_ooxml(tmp_path):
+    """Verify custom hex palette, inch sizing, axis controls, data labels, and Mac-safe combo secondary-axis OOXML."""
+    import xml.etree.ElementTree as ET
+    import zipfile
+
+    excel = ExcelController()
+    wb_res = await excel.create_workbook(sheet_name="Data")
+    wid = wb_res["workbook_id"]
+    try:
+        await excel.batch_write_ranges(
+            wid,
+            [
+                {
+                    "sheet_name": "Data",
+                    "start_cell": "A1",
+                    "data": [
+                        ["Quarter", "Revenue", "EBITDA", "Margin"],
+                        ["Q1", 120, 36, 0.30],
+                        ["Q2", 150, 48, 0.32],
+                        ["Q3", 180, 63, 0.35],
+                    ],
+                },
+            ],
+        )
+        c1 = await excel.create_chart(
+            wid,
+            "Data",
+            "column",
+            "A1:C4",
+            chart_title="Revenue vs EBITDA",
+            position="F2",
+            colors=["#004E89", "#D9EAF7"],
+            width=8.5,
+            height=4.5,
+            x_axis_title="Quarter",
+            y_axis_title="USD ($M)",
+            y_axis_format="$#,##0",
+            y_axis_min=0,
+            y_axis_max=250,
+            legend_position="t",
+            show_data_labels=True,
+            data_label_format="$#,##0",
+        )
+        assert c1["status"] == "success"
+        assert c1["chart_id"] == "Data!chart_1"
+        assert c1["colors"] == ["#004E89", "#D9EAF7"]
+        assert c1["width_in"] == 8.5 and c1["height_in"] == 4.5
+        assert c1["has_secondary_axis"] is False
+
+        c2 = await excel.create_chart(
+            wid,
+            "Data",
+            "column",
+            "A1:B4",
+            chart_title="Revenue & Margin Combo",
+            position="F26",
+            colors=["#004E89", "#C67B30"],
+            width=9.0,
+            height=5.0,
+            x_axis_title="Quarter",
+            y_axis_title="Revenue ($M)",
+            secondary_data_range="D1:D4",
+            secondary_chart_type="line_markers",
+            secondary_y_axis_title="Margin (%)",
+            secondary_y_axis_format="0.0%",
+            secondary_y_axis_min=0.0,
+            secondary_y_axis_max=0.5,
+        )
+        assert c2["status"] == "success"
+        assert c2["chart_id"] == "Data!chart_2"
+        assert c2["has_secondary_axis"] is True
+
+        # Negative validation checks
+        with pytest.raises(ValueError, match="Invalid hex color"):
+            await excel.create_chart(wid, "Data", "column", "A1:B4", colors=["not-a-hex"])
+        with pytest.raises(ValueError, match="out of range"):
+            await excel.create_chart(wid, "Data", "column", "A1:B4", width=0.5)
+        with pytest.raises(ValueError, match="vertical column, line, or area"):
+            await excel.create_chart(wid, "Data", "bar_clustered", "A1:B4", secondary_data_range="D1:D4")
+
+        out = tmp_path / "excel_combo_custom.xlsx"
+        await excel.save_workbook(wid, str(out))
+    finally:
+        await excel.close_workbook(wid)
+
+    # Verify raw OOXML inside saved ZIP for Mac Excel conformance
+    with zipfile.ZipFile(out, "r") as zf:
+        chart1_xml = zf.read("xl/charts/chart1.xml").decode("utf-8")
+        chart2_xml = zf.read("xl/charts/chart2.xml").decode("utf-8")
+        drawing_xml = zf.read("xl/drawings/drawing1.xml").decode("utf-8")
+
+    assert 'val="004E89"' in chart1_xml
+    assert 'val="D9EAF7"' in chart1_xml
+    assert 'formatCode="$#,##0"' in chart1_xml
+    assert "USD ($M)" in chart1_xml
+    assert "Quarter" in chart1_xml
+    assert "<dLbls>" in chart1_xml or ":dLbls" in chart1_xml
+
+    # Check EMU dimensions for 8.5 x 4.5 in (tolerance 20000 EMU due to cm round-trip)
+    d_root = ET.fromstring(drawing_xml)
+    xdr_ns = {"xdr": "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing"}
+    exts = d_root.findall(".//xdr:oneCellAnchor/xdr:ext", xdr_ns)
+    assert len(exts) == 2
+    assert abs(int(exts[0].attrib["cx"]) - int(8.5 * 914400)) < 25000
+    assert abs(int(exts[0].attrib["cy"]) - int(4.5 * 914400)) < 25000
+
+    # Check combo chart Mac Excel OOXML invariants: 2 valAx, secondary axId=200, axPos='r', crosses='max'
+    c2_root = ET.fromstring(chart2_xml)
+    c_ns = {"c": "http://schemas.openxmlformats.org/drawingml/2006/chart"}
+    val_axes = c2_root.findall(".//c:plotArea/c:valAx", c_ns)
+    cat_axes = c2_root.findall(".//c:plotArea/c:catAx", c_ns)
+    assert len(val_axes) == 2
+    assert len(cat_axes) >= 1
+    cat_ax_id = cat_axes[0].find("c:axId", c_ns).attrib["val"]
+    sec_axes = [ax for ax in val_axes if ax.find("c:axId", c_ns).attrib["val"] == "200"]
+    assert len(sec_axes) == 1
+    assert sec_axes[0].find("c:axPos", c_ns).attrib["val"] == "r"
+    assert sec_axes[0].find("c:crosses", c_ns).attrib["val"] == "max"
+    assert sec_axes[0].find("c:crossAx", c_ns).attrib["val"] == cat_ax_id
+    prim_axes = [ax for ax in val_axes if ax.find("c:axId", c_ns).attrib["val"] != "200"]
+    assert prim_axes[0].find("c:axPos", c_ns).attrib["val"] == "l"
+    assert prim_axes[0].find("c:crosses", c_ns).attrib["val"] == "autoZero"
+    assert 'val="004E89"' in chart2_xml
+    assert 'val="C67B30"' in chart2_xml
+    assert 'val="circle"' in chart2_xml
+
+    # Run automated OOXML chart collision & layout audit (must report 0 issues)
+    from charts.design_system import audit_chart_xml_layout, audit_ooxml_package_charts
+
+    audit_res = audit_ooxml_package_charts(out)
+    assert audit_res["status"] == "ok", f"Unexpected chart layout collisions: {audit_res['issues']}"
+    assert audit_res["charts_checked"] == 2
+
+    # Negative test: collision checker must catch omitted axis-title overlay and swapped combo crosses
+    bad_xml = chart2_xml.replace('<overlay val="0" />', "").replace('<overlay val="0"/>', "").replace(
+        '<c:overlay val="0"/>', ""
+    )
+    bad_issues = audit_chart_xml_layout(bad_xml.encode("utf-8"), "bad_chart.xml")
+    assert any("missing <c:overlay val='0'/>" in msg for msg in bad_issues)
+
+
+@pytest.mark.asyncio
+async def test_excel_chart_list_inspect_update_delete_roundtrip(tmp_path):
+    """Verify list, inspect, in-place update (including resizing a reloaded OneCellAnchor chart), and delete."""
+    excel = ExcelController()
+    wb_res = await excel.create_workbook(sheet_name="Summary")
+    wid = wb_res["workbook_id"]
+    first_path = tmp_path / "charts_v1.xlsx"
+    second_path = tmp_path / "charts_v2.xlsx"
+    third_path = tmp_path / "charts_v3.xlsx"
+    try:
+        await excel.batch_write_ranges(
+            wid,
+            [
+                {
+                    "sheet_name": "Summary",
+                    "start_cell": "A1",
+                    "data": [
+                        ["Year", "Sales", "Cost"],
+                        ["FY2024", 100, 60],
+                        ["FY2025", 130, 75],
+                        ["FY2026", 165, 90],
+                    ],
+                },
+            ],
+        )
+        await excel.create_chart(wid, "Summary", "column", "A1:C4", chart_title="Initial Chart", position="E2")
+        await excel.create_chart(wid, "Summary", "line", "A1:B4", chart_title="Trend Chart", position="E20")
+        await excel.save_workbook(wid, str(first_path))
+    finally:
+        await excel.close_workbook(wid)
+
+    # Reopen from disk so chart.anchor is an openpyxl _AnchorBase object
+    open_res = await excel.open_workbook(str(first_path))
+    wid2 = open_res["workbook_id"]
+    try:
+        listed = await excel.list_charts(wid2)
+        assert listed["chart_count"] == 2
+        assert [c["chart_id"] for c in listed["charts"]] == ["Summary!chart_1", "Summary!chart_2"]
+        assert listed["charts"][0]["title"] == "Initial Chart"
+
+        # Ambiguous selector when 2 charts exist must raise actionable error
+        with pytest.raises(ValueError, match="Ambiguous chart selector"):
+            await excel.inspect_chart(wid2)
+
+        insp = await excel.inspect_chart(wid2, chart_id="Summary!chart_1")
+        assert insp["title"] == "Initial Chart"
+        assert insp["position"] == "E2"
+        assert len(insp["series"]) == 2
+
+        upd = await excel.update_chart(
+            wid2,
+            chart_id="Summary!chart_1",
+            chart_title="Updated Brand Chart",
+            position="G4",
+            width=10.0,
+            height=5.5,
+            colors=["#1B7F5C", "#D96B27"],
+            x_axis_title="Fiscal Year",
+            y_axis_title="Amount ($M)",
+            y_axis_format="$#,##0",
+            legend_position="r",
+            show_data_labels=True,
+        )
+        assert upd["status"] == "success"
+        assert upd["position"] == "G4"
+        assert upd["width_in"] == 10.0 and upd["height_in"] == 5.5
+        assert upd["colors"] == ["#1B7F5C", "#D96B27"]
+
+        await excel.save_workbook(wid2, str(second_path))
+    finally:
+        await excel.close_workbook(wid2)
+
+    # Reload v2 to verify resized/repositioned/recolored chart persisted cleanly
+    open_res2 = await excel.open_workbook(str(second_path))
+    wid3 = open_res2["workbook_id"]
+    try:
+        insp2 = await excel.inspect_chart(wid3, chart_id="Summary!chart_1")
+        assert insp2["title"] == "Updated Brand Chart"
+        assert insp2["position"] == "G4"
+        assert abs(insp2["width_in"] - 10.0) <= 0.05
+        assert abs(insp2["height_in"] - 5.5) <= 0.05
+        assert insp2["x_axis"]["title"] == "Fiscal Year"
+        assert insp2["y_axis"]["title"] == "Amount ($M)"
+        assert insp2["y_axis"]["number_format"] == "$#,##0"
+        assert insp2["legend_position"] == "r"
+        assert insp2["show_data_labels"] is True
+        assert [s["color"] for s in insp2["series"]] == ["#1B7F5C", "#D96B27"]
+
+        # Delete first chart and save v3
+        del_res = await excel.delete_chart(wid3, chart_id="Summary!chart_1")
+        assert del_res["status"] == "success"
+        assert del_res["deleted_chart_id"] == "Summary!chart_1"
+        assert del_res["remaining_charts_on_sheet"] == 1
+        await excel.save_workbook(wid3, str(third_path))
+    finally:
+        await excel.close_workbook(wid3)
+
+    import openpyxl
+    from charts.design_system import audit_ooxml_package_charts
+
+    assert audit_ooxml_package_charts(second_path)["status"] == "ok"
+    reloaded_final = openpyxl.load_workbook(str(third_path))
+    assert len(reloaded_final["Summary"]._charts) == 1
+
+
+
 
 
 

@@ -28,9 +28,9 @@ This server combines **fast file-level manipulation** (`openpyxl`, `python-docx`
   - **Sparse A1 formula maps** (`{"D2": "=(C2/B2)-1", ...}`) in `inspect_workbook`, `excel_live_read_range`, and `excel_live_batch_read_ranges` eliminate duplicated 2D matrices while making formula coordinates explicit.
   - **Sparse `ws._cells` scanning & deferred working-copy saves:** Layout analysis, formula auditing, and save linting iterate only populated cells (processing 1,048,576-row corporate "ghost" sheets in ~50 ms and <1 MB RAM), while Excel, Word, and PowerPoint defer disk ZIP serialization until explicit save/export.
   - **Deduplicated Word reads (`read_document`) & 1-call PowerPoint decks (`batch_add_slides`):** Word reads cut tokens by **~40%–50%**, and `batch_add_slides` builds a 6-slide boardroom deck in **3 MCP calls instead of 26 (-88.5% round-trips)**.
-  - **Compacted MCP tool schemas & local-LLM argument coercion:** Strips Pydantic `"title"`, redundant `"default": null`, and verbose nullable `anyOf` wrappers (`0` `$defs`/`$ref`/`anyOf`/`oneOf` across all 108 tools, **-35%** per-turn schema overhead), exposes explicit JSON sub-schemas on `batch_format_workbook` (plus shorthand `fonts`/`fills`/`borders`/`alignment`, nested `cell_is`, and comment `action` normalization), fails fast on unknown `read_range` parameters (such as `start_cell`/`end_cell`), and automatically coerces common local-model tool-call quirks (Qwen, Gemma, LM Studio, Bionic, and CLI harnesses passing JSON-encoded strings for arrays/objects, single dicts for list-of-dict args, single strings for string arrays, or `"true"`/`"false"`/`"50"` for booleans/integers) before validation.
+  - **Compacted MCP tool schemas & local-LLM argument coercion:** Strips Pydantic `"title"`, redundant `"default": null`, and verbose nullable `anyOf` wrappers (`0` `$defs`/`$ref`/`anyOf`/`oneOf` across all 112 tools, **-35%** per-turn schema overhead), exposes explicit JSON sub-schemas on `batch_format_workbook` (plus shorthand `fonts`/`fills`/`borders`/`alignment`, nested `cell_is`, and comment `action` normalization), fails fast on unknown `read_range` parameters (such as `start_cell`/`end_cell`), and automatically coerces common local-model tool-call quirks (Qwen, Gemma, LM Studio, Bionic, and CLI harnesses passing JSON-encoded strings for arrays/objects, single dicts for list-of-dict args, single strings for string arrays, or `"true"`/`"false"`/`"50"` for booleans/integers) before validation.
 - **Live Excel Auto-Sync (`M365_MCP_LIVE_SYNC=auto`) & Dirty-Save Protection:** When `save_workbook` writes to a file already open in Excel with no unsaved edits, it captures window bounds, active sheet, zoom, scroll position, and selection, reloads the saved file, and restores your exact view. If you have unsaved manual edits in Excel, it refuses to overwrite. Likewise, `excel_live_save` and `word_live_save` refuse to clobber unsaved in-memory edits (`UnsavedInMemoryEditsError`).
-- **Composable Tool Profiles (`M365_MCP_PROFILE`) & Isolated Frontier Mode (`M365_MCP_MODE=frontier`):** Trim the exposed toolset (for example, `excel,compact`, `excel`, `word`, `word,powerpoint`, or opt-in `word,powerpoint,charts` / `word,charts` / `powerpoint,charts`) to cut schema token overhead by up to 65%+ on local LLMs, or enable `M365_MCP_MODE=frontier` on cloud/Antigravity agents to add 6 high-throughput 15-to-25-tab graph, incremental diff, search, multi-hop trace, sparse-read, and full-workbook audit tools plus 1-call `excel_live_recalc_and_save` (`108` total endpoints in `full`, `34` in `excel,compact`, `50` in `word,powerpoint,charts`).
+- **Composable Tool Profiles (`M365_MCP_PROFILE`) & Isolated Frontier Mode (`M365_MCP_MODE=frontier`):** Trim the exposed toolset (for example, `excel,compact`, `excel`, `word`, `word,powerpoint`, or opt-in `word,powerpoint,charts` / `word,charts` / `powerpoint,charts`) to cut schema token overhead by up to 65%+ on local LLMs, or enable `M365_MCP_MODE=frontier` on cloud/Antigravity agents to add 6 high-throughput 15-to-25-tab graph, incremental diff, search, multi-hop trace, sparse-read, and full-workbook audit tools plus 1-call `excel_live_recalc_and_save` (`112` total endpoints in `full`, `34` in `excel,compact`, `50` in `word,powerpoint,charts`).
 - **Turnkey Google Antigravity Suite (`antigravity/`):** Ships a 1-command zero-dependency installer (`python3 antigravity/install.py`) packaging **`Sjr Excel 365 Mac MCP (v3.6.1)`**, **`Sjr Word and PPT 365 MCP (v3.6.1)`**, dedicated left-panel Settings MCP Apps (`Excel MCP Settings` and `Word and PPT MCP Settings`), the **`/sjr-agwsofficeinit`** Work Agent Workspace Initializer skill, and a 9-Phase / 92-Endpoint Workspace-scoped stress-test suite.
 - **Hardened & Modular for Modern macOS & Office for Mac:**
   - Verified on macOS (Apple Silicon) with **Microsoft Excel 16.115** and **Microsoft Word 16.115.1**, built on clean modular domain mixins (`src/controllers/excel/*` and `src/integrations/applescript/*`) behind stable facades.
@@ -50,7 +50,7 @@ This server combines **fast file-level manipulation** (`openpyxl`, `python-docx`
   - `batch_format_workbook`, `format_range`, `format_worksheet`, and `set_column_widths` support workbook-wide `auto_color_financial_model=True` (blue inputs, black same-sheet formulas, green cross-sheet links, Smart Magnitude `$#,##0,` / `$#,##0,,` display scaling synced with Row 4 while keeping exact base currency on `Assumptions` and per-share/per-unit rows), `freeze_panes="auto"`, auto-fit column widths, comma-separated multi-ranges (`"B2:F3, B6:F7"`), and 16 built-in named cell style presets via `list_cell_styles` / `apply_cell_style`.
 - **Tables, Charts & Data Validation:**
   - Native Excel Tables (`add_excel_table`, `update_excel_table_style`, `excel_live_update_table_style`) with `TableStyleLight*` / `Medium*` / `Dark*`, banded row/column toggles, and automatic empty-header repair.
-  - Charts (`create_chart`: column/bar clustered/stacked/100%, line/markers/smooth, area/stacked, scatter/scatter_lines, pie, doughnut) with optional executive `theme` (default 12-color `executive_petrol` Deep Ocean Teal & architectural mineral palette), cross-sheet `data_range` support, automatic adjacent header/category detection, solid negative bars (`invertIfNegative=False`), clean white cards with hairline borders, bottom legends, and low X-axis labels.
+  - Charts (`create_chart`, `excel_chart_list`, `excel_chart_inspect`, `excel_chart_update`, `excel_chart_delete`: column/bar clustered/stacked/100%, line/markers/smooth, area/stacked, scatter/scatter_lines, pie, doughnut, plus combo secondary-axis overlays via `secondary_data_range`) with optional executive `theme` (default 12-color `executive_petrol`), custom brand hex palettes (`colors=["#004E89", "#D9EAF7"]`), inch sizing (`width`, `height`), axis titles/bounds/number formats, legend and data-label controls, cross-sheet `data_range` support, automatic adjacent header/category detection, and solid negative bars (`invertIfNegative=False`). Top-level `colors` is also supported across Word and PowerPoint classic, `chartEx`, and static fallback charts.
   - Data validation rules (`add_data_validation`, `list_data_validations`, `clear_data_validations`) with native Excel 365 cross-sheet `x14:dataValidations` + multi-range support, lossless preservation of worksheet `<extLst>` extensions (`x14:dataValidations`, `x14:conditionalFormattings`, `x14:sparklineGroups`, and other relationship-free extensions across open/save/rename), plus live invalid-data circles (`excel_live_circle_invalid`).
 - **Formula Auditing & Live Recalculation:**
   - One-call `audit_workbook_formulas` checks per-table block R1C1 consistency, `#REF!`, `#NAME?`, `#VALUE!`, `#DIV/0!`, `#N/A`, `#CIRCULAR!`, `#SYNTAX!` (1-arg `NPV()` / invalid single-quoted strings), external links, broken sheet references, and hardcoded totals; `save_workbook` also runs fast linters for cash-flow sign inversions and 1,000× magnitude jumps.
@@ -111,7 +111,7 @@ This server was developed, benchmarked, and end-to-end verified on the following
 | --- | --- | --- | --- | --- |
 | **16 GB M4** | `Qwen3.5-9B` *(GGUF `Q4_K_M` / MLX 4–6bit)* or `Qwen3-14B` *(4-bit, tight ctx)* | `EXCEL,COMPACT` *(26 tools, ~2.8K tok)* | `12K–16K` *(Q8 KV)* | ~20–32 tok/s; use 2-phase chunking on big builds |
 | **32 GB M4 / M4 Pro** | `Qwen3.6 35B A3B` *(GGUF `Q4_K_M`)* or `gpt-oss-20b` | `EXCEL,COMPACT` or `EXCEL` | `32K` *(Q8 KV)* | ~20–30+ tok/s; all 9 skills in 1 shot, low risk |
-| **64 GB M4 Pro / Max** | `Qwen3.6 35B A3B — GGUF Q6_K / Q8_0` *(verified reference)* | `EXCEL,COMPACT` or `FULL` *(102 standard / 108 Frontier tools)* | `65K–128K` | ~22–32 tok/s (`Q6_K`) / ~18–26 (`Q8_0`); very low risk |
+| **64 GB M4 Pro / Max** | `Qwen3.6 35B A3B — GGUF Q6_K / Q8_0` *(verified reference)* | `EXCEL,COMPACT` or `FULL` *(106 standard / 112 Frontier tools)* | `65K–128K` | ~22–32 tok/s (`Q6_K`) / ~18–26 (`Q8_0`); very low risk |
 
 > **Full Hardware, Local Model & `M365_MCP_PROFILE` Decision Guide:** See [**`docs/HARDWARE_AND_PROFILE_GUIDE.md`**](docs/HARDWARE_AND_PROFILE_GUIDE.md).
 
@@ -204,7 +204,7 @@ To keep context usage low and tool selection fast on local models (such as LM St
 | `M365_MCP_PROFILE` | Standard Tools | Frontier Tools | Est. Schema Tokens | Best For |
 | --- | :---: | :---: | :---: | --- |
 | `excel,compact` | 26 | 34 | ~2.8K / ~3.4K | **Recommended** for daily Excel modeling, live recalc & all 8 Excel Finance Skills on local models |
-| `excel` | 53 | 59 | ~5.4K / ~5.8K | Full Excel toolset (all single-op + batch tools, `excel_live_recalc_and_save`, `excel_live_test_scenarios`, views, cell styles) |
+| `excel` | 57 | 63 | ~5.8K / ~6.2K | Full Excel toolset (all single-op + batch tools, Excel chart CRUD, `excel_live_recalc_and_save`, `excel_live_test_scenarios`, views, cell styles) |
 | `word` | 30 | 30 | ~2.7K | Word-only document creation, boardroom layout, styling, and live automation |
 | `word,charts` | 36 | 36 | ~3.4K | Full Word + independent 6-tool `word_chart_*` native classic/`chartEx` chart suite |
 | `powerpoint` | 9 | 9 | ~0.7K | PowerPoint slide decks (`batch_add_slides`) and PNG/PDF export |
@@ -213,7 +213,7 @@ To keep context usage low and tool selection fast on local models (such as LM St
 | `word,powerpoint,charts` | 50 | 50 | ~4.5K | Secondary MCP entry for Word + PowerPoint + both native chart suites |
 | `compact` | 46 | 54 | ~4.6K / ~5.0K | Core Excel, Word, and PowerPoint combined (`CHARTS` excluded to keep compact lean) |
 | `excel,word` | 82 | 88 | ~8.0K / ~8.2K | Full Excel + Word without PowerPoint |
-| `full` *(default)* | 102 | 108 | ~9.8K / ~10.4K | All Excel, Word, PowerPoint, and native chart tools |
+| `full` *(default)* | 106 | 112 | ~10.2K / ~10.8K | All Excel, Word, PowerPoint, and native chart tools |
 
 - Values are **case-insensitive** (`EXCEL,COMPACT`, `Excel,Compact`, `excel,compact`, or `XLS,Compact` are equivalent) and accept any comma-separated combination of `excel` (`xls`/`xlsx`), `word` (`doc`/`docx`), `powerpoint` (`ppt`/`pptx`), `charts` (`chart`/`graphs`), and `compact`. `compact` profiles strictly exclude `charts` to stay lean.
 - Unknown values log a warning to `stderr` and fall back safely to `full`.
@@ -359,9 +359,9 @@ M365_MCP_AUTH_TOKEN="<your-random-secret>" \
 
 ---
 
-## Tool Reference (102 Standard Tools + 6 Frontier Analyzer Tools = 108 Total)
+## Tool Reference (106 Standard Tools + 6 Frontier Analyzer Tools = 112 Total)
 
-### Excel File-Level Tools (30)
+### Excel File-Level Tools (34)
 | Category | Tools |
 | --- | --- |
 | **Lifecycle** | `create_workbook`, `open_workbook`, `close_workbook`, `save_workbook`, `list_active_workbooks` |
@@ -369,7 +369,7 @@ M365_MCP_AUTH_TOKEN="<your-random-secret>" \
 | **Worksheets** | `list_worksheets`, `add_worksheet`, `rename_worksheet`, `delete_worksheet`, `set_active_worksheet` |
 | **Read & Write** | `read_cell`, `read_range`, `write_cell`, `write_range`, `add_formula`, `batch_write_ranges` |
 | **Formatting & Styles** | `format_range`, `format_worksheet`, `batch_format_workbook`, `set_column_widths`, `list_cell_styles`, `apply_cell_style` |
-| **Tables & Charts** | `add_excel_table`, `update_excel_table_style`, `create_chart` |
+| **Tables & Charts** | `add_excel_table`, `update_excel_table_style`, `create_chart`, `excel_chart_list`, `excel_chart_inspect`, `excel_chart_update`, `excel_chart_delete` |
 | **Data Validation** | `add_data_validation`, `list_data_validations`, `clear_data_validations` |
 
 ### Excel Live-App Tools (21)
