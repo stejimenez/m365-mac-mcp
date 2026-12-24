@@ -1,9 +1,10 @@
 """Excel Tables (ListObjects), Charts, and Data Validation management."""
 
 import re
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from openpyxl.chart import AreaChart, BarChart, DoughnutChart, LineChart, PieChart, Reference, ScatterChart, Series
+from openpyxl.chart.data_source import AxDataSource, NumRef
 from openpyxl.chart.label import DataLabelList
 from openpyxl.chart.legend import Legend
 from openpyxl.chart.series import DataPoint
@@ -12,7 +13,7 @@ from openpyxl.drawing.line import LineProperties
 from openpyxl.drawing.spreadsheet_drawing import OneCellAnchor, TwoCellAnchor
 
 from charts.design_system import get_theme, validate_custom_colors
-from openpyxl.utils import get_column_letter, range_boundaries
+from openpyxl.utils import column_index_from_string, get_column_letter, range_boundaries
 from openpyxl.worksheet.datavalidation import DataValidation
 from openpyxl.worksheet.table import Table, TableStyleInfo
 
@@ -29,6 +30,9 @@ from utils.validators import sanitize_for_json, validate_cell_ref, validate_rang
 logger = setup_logger(__name__)
 
 _SHEET_REF_FORMULA_RE = re.compile(r"^(?:'(?:''|[^'])+'|[^,'\"]+)![A-Za-z_$]")
+_DIRECT_CELL_REF_RE = re.compile(
+    r"^=\s*(?:(?:'((?:''|[^'])+)'|([A-Za-z_][A-Za-z0-9_ .]*))!)?\$?([A-Za-z]{1,3})\$?([1-9]\d*)\s*$"
+)
 
 _CM_PER_INCH = 2.54
 _EMU_PER_INCH = 914400.0
@@ -200,6 +204,7 @@ def _apply_chart_palette(
     data_row_count: int = 1,
     offset: int = 0,
     secondary_chart_key: Optional[str] = None,
+    smooth: Optional[bool] = None,
 ) -> None:
     """Apply validated 6-char uppercase hex palette to primary (and any combo) chart series."""
     if not palette:
@@ -224,11 +229,14 @@ def _apply_chart_palette(
             ser.graphicalProperties.line.solidFill = hex_c
             ser.graphicalProperties.line.width = 25400
             if chart_key == "line_smooth":
-                ser.smooth = True
+                ser.smooth = True if smooth is None else bool(smooth)
             elif chart_key == "line_markers":
+                ser.smooth = True if smooth is None else bool(smooth)
                 ser.marker.symbol = "circle"
                 ser.marker.size = 5
                 ser.marker.graphicalProperties.solidFill = hex_c
+            elif smooth is not None:
+                ser.smooth = bool(smooth)
         elif isinstance(chart, AreaChart):
             ser.graphicalProperties.solidFill = hex_c
         elif isinstance(chart, (PieChart, DoughnutChart)):
@@ -247,7 +255,14 @@ def _apply_chart_palette(
     next_offset = offset + len(getattr(chart, "series", []) or [])
     for sub in _secondary_charts(chart):
         sub_key = secondary_chart_key or _infer_chart_type_name(sub)
-        _apply_chart_palette(sub, palette, chart_key=sub_key, data_row_count=data_row_count, offset=next_offset)
+        _apply_chart_palette(
+            sub,
+            palette,
+            chart_key=sub_key,
+            data_row_count=data_row_count,
+            offset=next_offset,
+            smooth=smooth,
+        )
         next_offset += len(getattr(sub, "series", []) or [])
 
 
@@ -615,9 +630,72 @@ class ExcelChartsTablesMixin:
             raw_range = cell_part.strip()
         return data_ws, validate_range_ref(raw_range)
 
+    def _parse_categories_ref(
+        self, entry: Dict[str, Any], default_ws: Any, categories_range: str
+    ) -> Tuple[Any, str, Reference]:
+        """Parse and validate a 1D categories_range into (ws, clean_ref, openpyxl Reference)."""
+        cat_ws, clean_cat_ref = self._parse_chart_range(entry, default_ws, categories_range)
+        c_min_col, c_min_row, c_max_col, c_max_row = range_boundaries(clean_cat_ref)
+        if c_min_col != c_max_col and c_min_row != c_max_row:
+            raise ValueError(
+                f"categories_range '{categories_range}' must be a single column or single row (1D range)."
+            )
+        cat_ref = Reference(
+            cat_ws, min_col=c_min_col, min_row=c_min_row, max_col=c_max_col, max_row=c_max_row
+        )
+        return cat_ws, clean_cat_ref, cat_ref
+
+    def _make_chart_value_resolver(
+        self, entry: Dict[str, Any], data_ws: Any
+    ) -> Callable[[int, int], Any]:
+        """Return a (row, col) -> effective_value resolver using cached data_only values and direct =CellRef hops."""
+        wb = entry["workbook_object"]
+        eval_map = self._get_cached_evaluated_sheet_map(entry, data_ws.title)
+
+        def _resolve(row: int, col: int) -> Any:
+            cur_ws = data_ws
+            cur_row, cur_col = row, col
+            seen = {(cur_ws.title, cur_row, cur_col)}
+            for hop in range(5):
+                cell_obj = cur_ws._cells.get((cur_row, cur_col))
+                raw = cell_obj.value if cell_obj is not None else None
+                if not (isinstance(raw, str) and raw.strip().startswith("=")):
+                    return raw
+                if hop == 0 and isinstance(eval_map, dict):
+                    cached = eval_map.get((cur_row, cur_col))
+                    if cached is not None:
+                        return cached
+                match = _DIRECT_CELL_REF_RE.match(raw.strip())
+                if not match:
+                    return None
+                quoted_sh, bare_sh, col_letters, row_str = match.groups()
+                target_sh = quoted_sh.replace("''", "'") if quoted_sh else (bare_sh.strip() if bare_sh else None)
+                if target_sh:
+                    if target_sh not in wb.sheetnames:
+                        return None
+                    cur_ws = wb[target_sh]
+                cur_col = column_index_from_string(col_letters.upper())
+                cur_row = int(row_str)
+                if not (1 <= cur_col <= 16384 and 1 <= cur_row <= 1048576):
+                    return None
+                key = (cur_ws.title, cur_row, cur_col)
+                if key in seen:
+                    return None
+                seen.add(key)
+            return None
+
+        return _resolve
+
     @staticmethod
-    def _attach_range_to_chart(chart: Any, data_ws: Any, clean_ref: str) -> int:
-        """Bind worksheet range to an openpyxl chart with smart header/category detection. Returns data_row_count."""
+    def _attach_range_to_chart(
+        chart: Any,
+        data_ws: Any,
+        clean_ref: str,
+        *,
+        categories_ref: Optional[Reference] = None,
+        value_resolver: Optional[Callable[[int, int], Any]] = None,
+    ) -> int:
+        """Bind worksheet range to an openpyxl chart with smart header/category detection or explicit categories_ref. Returns data_row_count."""
         min_col, min_row, max_col, max_row = range_boundaries(clean_ref)
 
         def _is_formula(v: Any) -> bool:
@@ -629,7 +707,57 @@ class ExcelChartsTablesMixin:
         def _is_text(v: Any) -> bool:
             return isinstance(v, str) and bool(v.strip()) and not v.strip().startswith("=")
 
+        def _effective_val(r: int, c: int) -> Any:
+            if value_resolver is not None:
+                return value_resolver(r, c)
+            return data_ws.cell(row=r, column=c).value
+
         data_row_count = max(1, max_row - min_row)
+        if categories_ref is not None:
+            if isinstance(chart, ScatterChart):
+                if max_row <= min_row:
+                    raise ValueError(
+                        "scatter chart requires at least 2 rows (header + data) when categories_range is provided."
+                    )
+                for col_i in range(min_col, max_col + 1):
+                    yvals = Reference(data_ws, min_col=col_i, min_row=min_row, max_row=max_row)
+                    chart.series.append(Series(yvals, categories_ref, title_from_data=True))
+                return data_row_count
+
+            first_row_vals = [
+                data_ws.cell(row=min_row, column=c).value
+                for c in range(min_col, max_col + 1)
+            ]
+            first_row_all_formulas = all(_is_formula(v) for v in first_row_vals if v is not None) and any(
+                v is not None for v in first_row_vals
+            )
+            if first_row_all_formulas:
+                adj_header_ok = (
+                    min_row > 1
+                    and any(
+                        data_ws.cell(row=min_row - 1, column=c).value is not None
+                        for c in range(min_col, max_col + 1)
+                    )
+                    and not all(
+                        _is_formula(data_ws.cell(row=min_row - 1, column=c).value)
+                        for c in range(min_col, max_col + 1)
+                        if data_ws.cell(row=min_row - 1, column=c).value is not None
+                    )
+                )
+                data_min_row = min_row - 1 if adj_header_ok else min_row
+                data_row_count = max(1, max_row - min_row + 1)
+                data = Reference(
+                    data_ws, min_col=min_col, min_row=data_min_row, max_col=max_col, max_row=max_row
+                )
+                chart.add_data(data, titles_from_data=adj_header_ok)
+            else:
+                data = Reference(
+                    data_ws, min_col=min_col, min_row=min_row, max_col=max_col, max_row=max_row
+                )
+                chart.add_data(data, titles_from_data=True)
+            chart.set_categories(categories_ref)
+            return data_row_count
+
         if isinstance(chart, ScatterChart):
             if max_col <= min_col or max_row <= min_row:
                 raise ValueError("scatter chart requires at least 2 columns (X, Y) and 2 rows.")
@@ -660,13 +788,17 @@ class ExcelChartsTablesMixin:
                         if data_ws.cell(row=min_row - 1, column=c).value is not None
                     )
                 )
-                adj_cat_ok = (
-                    min_col > 1
-                    and all(
-                        data_ws.cell(row=r, column=min_col - 1).value is not None
-                        and not _is_formula(data_ws.cell(row=r, column=min_col - 1).value)
-                        for r in range(min_row, max_row + 1)
-                    )
+
+                def _is_adj_cat_cell(r: int, c: int) -> bool:
+                    raw_c = data_ws.cell(row=r, column=c).value
+                    if raw_c is not None and not _is_formula(raw_c):
+                        return True
+                    if _is_formula(raw_c):
+                        return _is_text(_effective_val(r, c))
+                    return False
+
+                adj_cat_ok = min_col > 1 and all(
+                    _is_adj_cat_cell(r, min_col - 1) for r in range(min_row, max_row + 1)
                 )
                 data_min_row = min_row - 1 if adj_header_ok else min_row
                 data_row_count = max(1, max_row - min_row + 1)
@@ -680,8 +812,12 @@ class ExcelChartsTablesMixin:
                     )
                     chart.set_categories(cats)
             else:
-                first_col_vals = [
+                first_col_raw = [
                     data_ws.cell(row=r, column=min_col).value
+                    for r in range(min_row + 1, max_row + 1)
+                ]
+                first_col_eff = [
+                    _effective_val(r, min_col)
                     for r in range(min_row + 1, max_row + 1)
                 ]
                 body_vals = [
@@ -689,11 +825,11 @@ class ExcelChartsTablesMixin:
                     for r in range(min_row + 1, max_row + 1)
                     for c in range(min_col + 1, max_col + 1)
                 ]
-                has_text_labels = any(_is_text(v) for v in first_col_vals)
-                has_numeric_vals = any(_is_num(v) for v in first_col_vals)
+                has_text_labels = any(_is_text(v) for v in first_col_eff)
+                has_numeric_vals = any(_is_num(v) for v in first_col_eff)
                 first_col_is_cat = (has_text_labels and not has_numeric_vals) or (
                     has_numeric_vals
-                    and not any(_is_formula(v) for v in first_col_vals)
+                    and not any(_is_formula(v) for v in first_col_raw)
                     and any(_is_formula(v) for v in body_vals)
                 )
                 if first_col_is_cat:
@@ -724,6 +860,8 @@ class ExcelChartsTablesMixin:
         *,
         chart_type: str,
         data_range: str,
+        categories_range: Optional[str] = None,
+        smooth: Optional[bool] = None,
         chart_title: str = "",
         theme: Optional[str] = None,
         colors: Optional[List[str]] = None,
@@ -743,8 +881,8 @@ class ExcelChartsTablesMixin:
         secondary_y_axis_format: Optional[str] = None,
         secondary_y_axis_min: Optional[float] = None,
         secondary_y_axis_max: Optional[float] = None,
-    ) -> Tuple[Any, str, Any, str, Any, List[str], float, float]:
-        """Build a Mac-Excel-safe openpyxl chart (including optional combo secondary axis)."""
+    ) -> Tuple[Any, str, Any, str, Any, List[str], float, float, Optional[str]]:
+        """Build a Mac-Excel-safe openpyxl chart (including optional combo secondary axis and explicit categories_range)."""
         custom_hexes = validate_custom_colors(colors)
         chart_theme = get_theme(theme, custom_colors=custom_hexes or None)
         w_in_opt, h_in_opt = _validate_chart_dimensions(width, height)
@@ -752,6 +890,14 @@ class ExcelChartsTablesMixin:
         h_in = h_in_opt if h_in_opt is not None else _DEFAULT_CHART_HEIGHT_IN
 
         data_ws, clean_ref = self._parse_chart_range(entry, ws, data_range)
+        cat_ref: Optional[Reference] = None
+        clean_cat_ref: Optional[str] = None
+        if categories_range:
+            cat_ws, clean_cat_only, cat_ref = self._parse_categories_ref(entry, data_ws, categories_range)
+            clean_cat_ref = (
+                f"'{cat_ws.title}'!{clean_cat_only}" if cat_ws.title != ws.title else clean_cat_only
+            )
+
         chart, chart_key = _instantiate_openpyxl_chart(chart_type)
 
         chart.width = round(w_in * _CM_PER_INCH, 3)
@@ -783,7 +929,10 @@ class ExcelChartsTablesMixin:
                     ln=LineProperties(solidFill=chart_theme.gridline, w=6350)
                 )
 
-        data_row_count = self._attach_range_to_chart(chart, data_ws, clean_ref)
+        val_resolver = None if cat_ref is not None else self._make_chart_value_resolver(entry, data_ws)
+        data_row_count = self._attach_range_to_chart(
+            chart, data_ws, clean_ref, categories_ref=cat_ref, value_resolver=val_resolver
+        )
 
         sec_key_applied: Optional[str] = None
         # Optional combo secondary-axis overlay (strictly Mac Excel OOXML-safe axId/crossAx/axPos)
@@ -803,7 +952,10 @@ class ExcelChartsTablesMixin:
                 raise ValueError(
                     f"secondary_chart_type '{secondary_chart_type}' must be a vertical column, line, or area chart (e.g. 'line_markers', 'line', 'column', 'area')."
                 )
-            self._attach_range_to_chart(sec_chart, sec_ws, sec_ref)
+            sec_resolver = None if cat_ref is not None else self._make_chart_value_resolver(entry, sec_ws)
+            self._attach_range_to_chart(
+                sec_chart, sec_ws, sec_ref, categories_ref=cat_ref, value_resolver=sec_resolver
+            )
             # Mac Excel OOXML invariant: primary y_axis stays left (axPos="l", crosses="autoZero");
             # secondary y_axis sits right (axId=200, crossAx=primary x_axis.axId, axPos="r", crosses="max").
             chart.y_axis.axPos = "l"
@@ -824,6 +976,7 @@ class ExcelChartsTablesMixin:
             data_row_count=data_row_count,
             offset=0,
             secondary_chart_key=sec_key_applied,
+            smooth=smooth,
         )
 
         # Preserve legend if combo or multi-series unless caller explicitly sets legend_position
@@ -850,7 +1003,7 @@ class ExcelChartsTablesMixin:
             data_label_format=data_label_format,
         )
 
-        return chart, chart_key, data_ws, clean_ref, chart_theme, palette, round(w_in, 2), round(h_in, 2)
+        return chart, chart_key, data_ws, clean_ref, chart_theme, palette, round(w_in, 2), round(h_in, 2), clean_cat_ref
 
     def _resolve_excel_chart(
         self,
@@ -936,19 +1089,23 @@ class ExcelChartsTablesMixin:
         secondary_y_axis_format: Optional[str] = None,
         secondary_y_axis_min: Optional[float] = None,
         secondary_y_axis_max: Optional[float] = None,
+        categories_range: Optional[str] = None,
+        smooth: Optional[bool] = None,
     ) -> Dict[str, Any]:
-        """Create an executive-styled Excel chart with optional custom hex palette, inch sizing, axis labels/bounds/formats, data labels, and combo secondary axis."""
+        """Create an executive-styled Excel chart with optional explicit categories_range, line smoothing control, custom hex palette, inch sizing, axis labels/bounds/formats, data labels, and combo secondary axis."""
         entry = self._get_entry(workbook_id)
         workbook_id = entry["metadata"]["workbook_id"]
         clean_pos = validate_cell_ref(position)
 
         async with self._get_wb_lock(workbook_id):
             ws = self._get_sheet(entry, sheet_name)
-            chart, chart_key, data_ws, clean_ref, chart_theme, palette, w_in, h_in = self._build_excel_chart_object(
+            chart, chart_key, data_ws, clean_ref, chart_theme, palette, w_in, h_in, clean_cat_ref = self._build_excel_chart_object(
                 entry,
                 ws,
                 chart_type=chart_type,
                 data_range=data_range,
+                categories_range=categories_range,
+                smooth=smooth,
                 chart_title=chart_title,
                 theme=theme,
                 colors=colors,
@@ -979,7 +1136,7 @@ class ExcelChartsTablesMixin:
             src_title = data_ws.title
             has_secondary = bool(_secondary_charts(chart))
 
-        return sanitize_for_json({
+        out = {
             "status": "success",
             "workbook_id": workbook_id,
             "chart_id": chart_id,
@@ -993,7 +1150,10 @@ class ExcelChartsTablesMixin:
             "height_in": h_in,
             "data_range": clean_ref,
             "has_secondary_axis": has_secondary,
-        })
+        }
+        if clean_cat_ref:
+            out["categories_range"] = clean_cat_ref
+        return sanitize_for_json(out)
 
     async def list_charts(
         self,
@@ -1124,8 +1284,10 @@ class ExcelChartsTablesMixin:
         secondary_y_axis_format: Optional[str] = None,
         secondary_y_axis_min: Optional[float] = None,
         secondary_y_axis_max: Optional[float] = None,
+        categories_range: Optional[str] = None,
+        smooth: Optional[bool] = None,
     ) -> Dict[str, Any]:
-        """Update an existing Excel chart in place (title, palette/theme, size, position, axes, legend, data labels, or rebuild with new type/range)."""
+        """Update an existing Excel chart in place (title, categories_range, smooth, palette/theme, size, position, axes, legend, data labels, or rebuild with new type/range)."""
         entry = self._get_entry(workbook_id)
         workbook_id = entry["metadata"]["workbook_id"]
         w_in_opt, h_in_opt = _validate_chart_dimensions(width, height)
@@ -1139,6 +1301,7 @@ class ExcelChartsTablesMixin:
             eff_pos = clean_pos_opt or cur_pos
             eff_w_in = w_in_opt if w_in_opt is not None else cur_w_in
             eff_h_in = h_in_opt if h_in_opt is not None else cur_h_in
+            clean_cat_ref: Optional[str] = None
 
             # Rebuild chart in the same slot if caller changes chart_type, data_range, or secondary_data_range
             if chart_type is not None or data_range is not None or secondary_data_range is not None:
@@ -1148,11 +1311,13 @@ class ExcelChartsTablesMixin:
                     )
                 eff_type = chart_type or _infer_chart_type_name(ch).removeprefix("combo_")
                 eff_title = chart_title if chart_title is not None else _extract_chart_title(ch)
-                new_ch, _, _, _, _, applied_palette, eff_w_in, eff_h_in = self._build_excel_chart_object(
+                new_ch, _, _, _, _, applied_palette, eff_w_in, eff_h_in, clean_cat_ref = self._build_excel_chart_object(
                     entry,
                     ws,
                     chart_type=eff_type,
                     data_range=data_range,
+                    categories_range=categories_range,
+                    smooth=smooth,
                     chart_title=eff_title,
                     theme=theme,
                     colors=colors,
@@ -1178,6 +1343,19 @@ class ExcelChartsTablesMixin:
                 ch = new_ch
             else:
                 # In-place mutation preserving existing series references and anchor when untouched
+                if categories_range is not None:
+                    cat_ws, clean_cat_only, cat_ref = self._parse_categories_ref(entry, ws, categories_range)
+                    clean_cat_ref = (
+                        f"'{cat_ws.title}'!{clean_cat_only}" if cat_ws.title != ws.title else clean_cat_only
+                    )
+                    if isinstance(ch, ScatterChart):
+                        for ser in getattr(ch, "series", None) or []:
+                            ser.xVal = AxDataSource(numRef=NumRef(f=str(cat_ref)))
+                    else:
+                        ch.set_categories(cat_ref)
+                        for sub in _secondary_charts(ch):
+                            sub.set_categories(cat_ref)
+
                 if chart_title is not None:
                     ch.title = chart_title if chart_title else None
                     if ch.title is not None and hasattr(ch.title, "overlay"):
@@ -1203,7 +1381,12 @@ class ExcelChartsTablesMixin:
                         ch.y_axis.majorGridlines.spPr = GraphicalProperties(
                             ln=LineProperties(solidFill=chart_theme.gridline, w=6350)
                         )
-                    _apply_chart_palette(ch, applied_palette, chart_key=_infer_chart_type_name(ch))
+                    _apply_chart_palette(ch, applied_palette, chart_key=_infer_chart_type_name(ch), smooth=smooth)
+                elif smooth is not None:
+                    for tgt in [ch] + _secondary_charts(ch):
+                        if isinstance(tgt, LineChart):
+                            for ser in getattr(tgt, "series", None) or []:
+                                ser.smooth = bool(smooth)
 
                 _apply_chart_axes(
                     ch,
@@ -1240,6 +1423,8 @@ class ExcelChartsTablesMixin:
             }
             if applied_palette:
                 out["colors"] = [f"#{c}" for c in applied_palette]
+            if clean_cat_ref:
+                out["categories_range"] = clean_cat_ref
         return sanitize_for_json(out)
 
     async def delete_chart(

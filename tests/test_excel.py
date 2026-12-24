@@ -2346,6 +2346,246 @@ async def test_excel_chart_list_inspect_update_delete_roundtrip(tmp_path):
     assert len(reloaded_final["Summary"]._charts) == 1
 
 
+@pytest.mark.asyncio
+async def test_excel_chart_formula_categories_autodetect_cached_and_direct_refs(tmp_path):
+    """Formula-linked string categories (=A31..=A38 and cached data_only formulas) must bind as categories, not Series 1."""
+    import xml.etree.ElementTree as ET
+    import zipfile
+
+    excel = ExcelController()
+    wb_res = await excel.create_workbook(sheet_name="Sensitivity Analysis")
+    wid = wb_res["workbook_id"]
+    uncached_out = tmp_path / "tornado_direct_ref.xlsx"
+    cached_seed = tmp_path / "tornado_cached_seed.xlsx"
+    cached_out = tmp_path / "tornado_cached_out.xlsx"
+    try:
+        scenarios = [
+            ["CapEx -10%", -12.5],
+            ["CapEx +10%", 11.8],
+            ["Price -5%", -18.2],
+            ["Price +5%", 18.4],
+            ["Volume -5%", -9.1],
+            ["Volume +5%", 9.3],
+            ["WACC -1%", 14.0],
+            ["WACC +1%", -13.2],
+        ]
+        # Source table in A31:B38
+        await excel.batch_write_ranges(
+            wid,
+            [
+                {
+                    "sheet_name": "Sensitivity Analysis",
+                    "start_cell": "A31",
+                    "data": scenarios,
+                },
+                {
+                    "sheet_name": "Sensitivity Analysis",
+                    "start_cell": "I7",
+                    "data": [["Scenario", "NPV Impact"]]
+                    + [[f"=A{31 + i}", f"=B{31 + i}*1"] for i in range(len(scenarios))],
+                },
+            ],
+        )
+        # 1. Direct =A31..=A38 formula refs on an uncached workbook
+        res = await excel.create_chart(
+            wid,
+            "Sensitivity Analysis",
+            "bar_clustered",
+            "I7:J15",
+            chart_title="NPV Tornado",
+            position="I17",
+        )
+        assert res["status"] == "success"
+        insp = await excel.inspect_chart(wid, chart_id=res["chart_id"])
+        assert len(insp["series"]) == 1
+        assert "$J$8:$J$15" in (insp["series"][0]["values_ref"] or "")
+        assert "$I$8:$I$15" in (insp["series"][0]["categories_ref"] or "")
+        await excel.save_workbook(wid, str(uncached_out))
+
+        # 2. Seed a clean workbook with non-simple formulas (=INDEX(...)) for cached data_only test
+        await excel.batch_write_ranges(
+            wid,
+            [
+                {
+                    "sheet_name": "Sensitivity Analysis",
+                    "start_cell": "L7",
+                    "data": [["Scenario", "Delta"]]
+                    + [[f"=INDEX($A$31:$A$38,{i + 1})", f"=B{31 + i}*2"] for i in range(len(scenarios))],
+                },
+            ],
+        )
+        await excel.save_workbook(wid, str(cached_seed))
+    finally:
+        await excel.close_workbook(wid)
+
+    # Inject cached string values (<v>...) into L8:L15 inside cached_seed XML to simulate Excel recalc
+    ns_main = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    ET.register_namespace("", ns_main)
+    cached_recalc = tmp_path / "tornado_cached_recalc.xlsx"
+    with zipfile.ZipFile(cached_seed, "r") as zin, zipfile.ZipFile(cached_recalc, "w", zipfile.ZIP_DEFLATED) as zout:
+        for item in zin.infolist():
+            raw = zin.read(item.filename)
+            if item.filename == "xl/worksheets/sheet1.xml":
+                root = ET.fromstring(raw)
+                for i, (label, _) in enumerate(scenarios):
+                    coord = f"L{8 + i}"
+                    for c_el in root.findall(f".//{{{ns_main}}}c[@r='{coord}']"):
+                        c_el.set("t", "str")
+                        v_el = c_el.find(f"{{{ns_main}}}v")
+                        if v_el is None:
+                            v_el = ET.SubElement(c_el, f"{{{ns_main}}}v")
+                        v_el.text = label
+                raw = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+            zout.writestr(item, raw)
+
+    open_res = await excel.open_workbook(str(cached_recalc))
+    wid2 = open_res["workbook_id"]
+    try:
+        res_cached = await excel.create_chart(
+            wid2,
+            "Sensitivity Analysis",
+            "bar_clustered",
+            "L7:M15",
+            chart_title="Cached Formula Categories",
+            position="N17",
+        )
+        assert res_cached["status"] == "success"
+        insp_cached = await excel.inspect_chart(wid2, chart_id=res_cached["chart_id"])
+        assert len(insp_cached["series"]) == 1
+        assert "$M$8:$M$15" in (insp_cached["series"][0]["values_ref"] or "")
+        assert "$L$8:$L$15" in (insp_cached["series"][0]["categories_ref"] or "")
+        await excel.save_workbook(wid2, str(cached_out))
+    finally:
+        await excel.close_workbook(wid2)
+
+    from charts.design_system import audit_ooxml_package_charts
+
+    assert audit_ooxml_package_charts(uncached_out)["status"] == "ok"
+    assert audit_ooxml_package_charts(cached_out)["status"] == "ok"
+
+
+@pytest.mark.asyncio
+async def test_excel_chart_explicit_categories_range_non_adjacent_and_smooth_override(tmp_path):
+    """Verify explicit categories_range on non-adjacent ranges (create, rebuild, in-place) and line_markers smooth default + override."""
+    import xml.etree.ElementTree as ET
+    import zipfile
+
+    excel = ExcelController()
+    wb_res = await excel.create_workbook(sheet_name="S-Curves")
+    wid = wb_res["workbook_id"]
+    out_path = tmp_path / "scurves_non_adjacent.xlsx"
+    try:
+        rows = [["Month", "IgnoreB", "IgnoreC", "Plant Cum %"]]
+        for m in range(1, 18):
+            rows.append([f"M{m}", m * 10, m * 100, round(m / 17.0, 4)])
+        await excel.batch_write_ranges(
+            wid,
+            [{"sheet_name": "S-Curves", "start_cell": "A15", "data": rows}],
+        )
+
+        # 1. Create non-adjacent line_markers (smooth by default)
+        c1 = await excel.create_chart(
+            wid,
+            "S-Curves",
+            "line_markers",
+            "D15:D32",
+            categories_range="A16:A32",
+            chart_title="Plant S-Curve",
+            position="F2",
+        )
+        assert c1["status"] == "success"
+        assert c1["categories_range"] == "A16:A32"
+        insp1 = await excel.inspect_chart(wid, chart_id=c1["chart_id"])
+        assert len(insp1["series"]) == 1
+        assert "$D$16:$D$32" in (insp1["series"][0]["values_ref"] or "")
+        assert "$A$16:$A$32" in (insp1["series"][0]["categories_ref"] or "")
+
+        # 2. Create non-adjacent line_markers with smooth=False override
+        c2 = await excel.create_chart(
+            wid,
+            "S-Curves",
+            "line_markers",
+            "D15:D32",
+            categories_range="A16:A32",
+            smooth=False,
+            chart_title="Plant S-Curve Straight",
+            position="F22",
+        )
+        assert c2["status"] == "success"
+
+        # 3. Create plain line chart on D15:D32, then update categories_range in-place, then rebuild to line_markers
+        c3 = await excel.create_chart(
+            wid,
+            "S-Curves",
+            "line",
+            "D15:D32",
+            chart_title="Satellite S-Curve",
+            position="O2",
+        )
+        upd_inplace = await excel.update_chart(
+            wid,
+            chart_id=c3["chart_id"],
+            categories_range="A16:A32",
+            smooth=True,
+        )
+        assert upd_inplace["status"] == "success"
+        assert upd_inplace["categories_range"] == "A16:A32"
+        insp3_ip = await excel.inspect_chart(wid, chart_id=c3["chart_id"])
+        assert "$A$16:$A$32" in (insp3_ip["series"][0]["categories_ref"] or "")
+
+        upd_rebuild = await excel.update_chart(
+            wid,
+            chart_id=c3["chart_id"],
+            chart_type="line_markers",
+            data_range="D15:D32",
+            categories_range="A16:A32",
+        )
+        assert upd_rebuild["status"] == "success"
+        assert upd_rebuild["categories_range"] == "A16:A32"
+        insp3_rb = await excel.inspect_chart(wid, chart_id=c3["chart_id"])
+        assert len(insp3_rb["series"]) == 1
+        assert "$D$16:$D$32" in (insp3_rb["series"][0]["values_ref"] or "")
+        assert "$A$16:$A$32" in (insp3_rb["series"][0]["categories_ref"] or "")
+
+        # 4. Negative validation: 2D categories_range must fail cleanly
+        with pytest.raises(ValueError, match="1D range"):
+            await excel.create_chart(
+                wid,
+                "S-Curves",
+                "line_markers",
+                "D15:D32",
+                categories_range="A16:B32",
+            )
+
+        await excel.save_workbook(wid, str(out_path))
+    finally:
+        await excel.close_workbook(wid)
+
+    c_ns = {"c": "http://schemas.openxmlformats.org/drawingml/2006/chart"}
+    with zipfile.ZipFile(out_path, "r") as zf:
+        ch1 = ET.fromstring(zf.read("xl/charts/chart1.xml"))
+        ch2 = ET.fromstring(zf.read("xl/charts/chart2.xml"))
+        ch3 = ET.fromstring(zf.read("xl/charts/chart3.xml"))
+
+    # chart1 & chart3: line_markers default smooth=True + circle marker
+    for ch_root in (ch1, ch3):
+        smooth_el = ch_root.find(".//c:ser/c:smooth", c_ns)
+        assert smooth_el is not None and smooth_el.attrib.get("val") in ("1", "true")
+        marker_el = ch_root.find(".//c:ser/c:marker/c:symbol", c_ns)
+        assert marker_el is not None and marker_el.attrib.get("val") == "circle"
+
+    # chart2: line_markers with smooth=False + circle marker
+    smooth2_el = ch2.find(".//c:ser/c:smooth", c_ns)
+    assert smooth2_el is None or smooth2_el.attrib.get("val") in ("0", "false")
+    marker2_el = ch2.find(".//c:ser/c:marker/c:symbol", c_ns)
+    assert marker2_el is not None and marker2_el.attrib.get("val") == "circle"
+
+    from charts.design_system import audit_ooxml_package_charts
+
+    assert audit_ooxml_package_charts(out_path)["status"] == "ok"
+
+
+
 
 
 

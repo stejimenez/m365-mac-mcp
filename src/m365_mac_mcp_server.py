@@ -2430,8 +2430,10 @@ async def create_chart(
     secondary_y_axis_format: Optional[str] = None,
     secondary_y_axis_min: Optional[float] = None,
     secondary_y_axis_max: Optional[float] = None,
+    categories_range: Optional[str] = None,
+    smooth: Optional[bool] = None,
 ) -> Dict[str, Any]:
-    """Create an executive-styled Excel chart (column, bar_clustered, column_stacked, line, line_markers, line_smooth, area, area_stacked, scatter, scatter_lines, pie, doughnut, or combo with secondary_data_range) from a worksheet range. Default theme='executive_petrol'; pass colors=['#004E89', '#D9EAF7'] for custom brand palettes and width/height in inches. workbook_id auto-resolves if 1 workbook is active."""
+    """Create an executive-styled Excel chart (column, bar_clustered, column_stacked, line, line_markers, line_smooth, area, area_stacked, scatter, scatter_lines, pie, doughnut, or combo with secondary_data_range) from a worksheet range. Pass optional categories_range (e.g. 'A16:A32' with data_range='D15:D32') for non-adjacent or formula-linked categories, and optional smooth=True/False to override line smoothing (line_markers defaults to smooth). Default theme='executive_petrol'; pass colors=['#004E89', '#D9EAF7'] for custom brand palettes and width/height in inches. workbook_id auto-resolves if 1 workbook is active."""
     try:
         return await excel.create_chart(
             workbook_id=excel._resolve_workbook_id(workbook_id),
@@ -2458,6 +2460,8 @@ async def create_chart(
             secondary_y_axis_format=secondary_y_axis_format,
             secondary_y_axis_min=secondary_y_axis_min,
             secondary_y_axis_max=secondary_y_axis_max,
+            categories_range=categories_range,
+            smooth=smooth,
         )
     except Exception as exc:
         return _error_response("create_chart", exc)
@@ -2522,8 +2526,10 @@ async def excel_chart_update(
     secondary_y_axis_format: Optional[str] = None,
     secondary_y_axis_min: Optional[float] = None,
     secondary_y_axis_max: Optional[float] = None,
+    categories_range: Optional[str] = None,
+    smooth: Optional[bool] = None,
 ) -> Dict[str, Any]:
-    """Update an existing Excel chart in place: change title, custom hex colors/theme, width/height (inches), position, axis titles/formats/bounds, legend, data labels, or rebuild with a new chart_type/data_range/secondary_data_range."""
+    """Update an existing Excel chart in place (title, categories_range, smooth=True/False, custom hex colors/theme, width/height in inches, position, axis titles/formats/bounds, legend, data labels) or rebuild with a new chart_type/data_range/categories_range/secondary_data_range."""
     try:
         return await excel.update_chart(
             workbook_id=excel._resolve_workbook_id(workbook_id),
@@ -2551,6 +2557,8 @@ async def excel_chart_update(
             secondary_y_axis_format=secondary_y_axis_format,
             secondary_y_axis_min=secondary_y_axis_min,
             secondary_y_axis_max=secondary_y_axis_max,
+            categories_range=categories_range,
+            smooth=smooth,
         )
     except Exception as exc:
         return _error_response("excel_chart_update", exc)
