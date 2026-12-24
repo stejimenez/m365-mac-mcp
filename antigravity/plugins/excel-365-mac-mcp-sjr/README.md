@@ -22,4 +22,4 @@ Installed and rendered automatically by `python3 antigravity/install.py` into `~
 
 ### 2. `settings` (`excel-365-mac-mcp-sjr_settings` / **Excel MCP Settings**)
 - **Lifecycle:** Appears in Antigravity's left sidebar (`global`) and `+` side-pane menu (`aux_pane`) only when **Sjr Excel 365 Mac MCP** is enabled, and disappears automatically when this plugin is disabled.
-- **Scope:** Configures all stdio `M365_MCP_*` environment variables and timeouts for **Sjr Excel 365 Mac MCP** via native `<select>` pulldowns, writing atomically at mode `0600` (with `.bak` backups) without affecting Bionic, CLI harnesses, or the `m365-mac-mcp` repository.
+- **Scope:** Configures all 23 stdio-applicable `M365_MCP_*` environment variables (including `M365_MCP_EXCEL_TEMPLATE`, curated + validated custom `M365_MCP_PROFILE` options with `CHARTS` excluded from `COMPACT`, Multi-Workspace Template Profiles, dynamic cross-suite Word/PPT controls, and timeouts) for **Sjr Excel 365 Mac MCP** via native `<select>` pulldowns, writing atomically at mode `0600` (with `.bak` backups) without affecting Bionic, CLI harnesses, or the `m365-mac-mcp` repository.

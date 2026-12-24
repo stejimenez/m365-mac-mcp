@@ -31,7 +31,7 @@ This guide provides realistic, benchmark-grounded recommendations for pairing **
 - **Best Setup:** **`Qwen3.5-9B`** (MLX 4/6-bit or `Q4_K_M`, ~5.5–7.2 GB) + `M365_MCP_PROFILE=EXCEL,COMPACT` + `Context = 16384` + `Flash Attention = ON` + `K/V = Q8_0` + `Reasoning Budget = 1024` + `Preserve Thinking = OFF`.
 - **Power-User Option:** **`Qwen3-14B` (MLX 4-bit / `Q4_K_M`, ~8.8 GB)** offers stronger financial reasoning, but leaves ~1–1.5 GB for KV cache—cap context at `12288–16384` and keep heavy apps closed.
 - **What to Expect:** Smooth and fast (~20–30 tok/s) on `wall-street-formatter`, `model-auditor`, `live-what-if-runner`, `capex-project-analyzer`, and `boardroom-brief-generator`. Run `three-statement-projector` and `dcf-investment-template-builder` in **2 chunked phases** (Phase 1: Build + Audit → Save; Phase 2: Format + Live Recalc Check).
-- **Hallucination / Loop Profile (Moderate):** Smaller 8B–9B models occasionally slip on denominators or sign conventions; `M365_MCP_FORMULA_GUARD=LITERALS_ONLY`, `audit_workbook_formulas`, and the 25-tool `excel,compact` profile prevent silent damage and tool-name guessing.
+- **Hallucination / Loop Profile (Moderate):** Smaller 8B-9B models occasionally slip on denominators or sign conventions; `M365_MCP_FORMULA_GUARD=LITERALS_ONLY`, `audit_workbook_formulas`, and the 26-tool `excel,compact` profile prevent silent damage and tool-name guessing.
 
 ### Tier 2 — 32 GB Unified Memory (M4 / M4 Pro or Better)
 - **Memory Reality:** **~24–26 GB** available for weights + KV cache (~273 GB/s bandwidth on M4 Pro).
@@ -87,7 +87,7 @@ Every `M365_MCP_PROFILE` value is **case-insensitive** and composable (comma-sep
 ### Which Profile Should You Choose?
 
 1. **Best Setup for Almost Everyone (16 GB, 32 GB, and 64 GB) (Dual-Server Bionic Pattern):**
-   - **Primary MCP Server (Always ON):** `M365_MCP_PROFILE=EXCEL,COMPACT` (**26 tools, ~2.7K tokens**). Covers 100% of Excel modeling, Wall Street and native-style formatting, charts, tables, data validation, auditing, live recalculation, live tab reordering (`excel_live_reorder_sheets`), and open-workbook discovery (`excel_live_list_workbooks`).
+   - **Primary MCP Server (Always ON):** `M365_MCP_PROFILE=EXCEL,COMPACT` (**26 tools, ~2.8K tokens**). Covers 100% of Excel modeling, Wall Street and native-style formatting, charts, tables, data validation, auditing, live recalculation, live tab reordering (`excel_live_reorder_sheets`), and open-workbook discovery (`excel_live_list_workbooks`).
    - **Secondary MCP Server (Set to *Hide from agent unless mentioned*):** `M365_MCP_PROFILE=WORD,POWERPOINT,CHARTS` (**50 tools**, or `WORD,POWERPOINT` **38 tools** without chart suites; **0 tokens** until you `@`-mention it for `boardroom-brief-generator`!).
    - **Disable Shell Commands in Bionic:** Set **Command approvals -> `Off` (*Don't allow shell commands*)** in the Bionic chat bar so local models cannot bypass `m365-mac-mcp` with ad-hoc Python/bash scripts.
 2. **When to Use `M365_MCP_PROFILE=EXCEL` (53 tools, ~5.4K tokens):**

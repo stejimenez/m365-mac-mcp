@@ -247,6 +247,7 @@
         <div class="field">
           <label for="f-profile"><span>Tool Profile</span><span class="env-code">M365_MCP_PROFILE</span></label>
           <select id="f-profile"></select>
+          <input id="f-profile-custom" class="custom-input" type="text" placeholder="e.g. EXCEL,WORD,CHARTS" hidden/>
         </div>
 
         <div class="field">
@@ -284,6 +285,15 @@
       <details class="adv-details">
         <summary>Advanced Guardrails, Limits, Paths &amp; Templates</summary>
         <div class="grid">
+          <div class="field" data-suite="excel" hidden>
+            <label for="f-live-sync"><span>Live Excel Reload Sync</span><span class="env-code">M365_MCP_LIVE_SYNC</span></label>
+            <select id="f-live-sync"></select>
+          </div>
+          <div class="field" data-suite="excel" hidden>
+            <label for="f-formula-guard"><span>Formula Overwrite Guard</span><span class="env-code">M365_MCP_FORMULA_GUARD</span></label>
+            <select id="f-formula-guard"></select>
+          </div>
+
           <div class="field">
             <label for="f-enable-as"><span>Live AppleScript Bridge</span><span class="env-code">M365_MCP_ENABLE_APPLESCRIPT</span></label>
             <select id="f-enable-as"></select>
@@ -302,6 +312,11 @@
             <label for="f-max-ppts"><span>Max In-Memory Decks</span><span class="env-code">M365_MCP_MAX_PRESENTATIONS</span></label>
             <select id="f-max-ppts"></select>
             <input id="f-max-ppts-custom" class="custom-input" type="text" placeholder="1 to 200" hidden/>
+          </div>
+          <div class="field" data-suite="excel" hidden>
+            <label for="f-max-wb"><span>Max In-Memory Workbooks</span><span class="env-code">M365_MCP_MAX_WORKBOOKS</span></label>
+            <select id="f-max-wb"></select>
+            <input id="f-max-wb-custom" class="custom-input" type="text" placeholder="1 to 200" hidden/>
           </div>
 
           <div class="field">
@@ -329,6 +344,11 @@
             <label for="f-ppt-tpl"><span>Default PowerPoint Template</span><span class="env-code">M365_MCP_PPT_TEMPLATE</span></label>
             <select id="f-ppt-tpl"></select>
             <input id="f-ppt-tpl-custom" class="custom-input" type="text" placeholder="Deck.potx or /full/path.potx" hidden/>
+          </div>
+          <div class="field full" data-suite="excel" hidden>
+            <label for="f-excel-tpl"><span>Default Excel Template</span><span class="env-code">M365_MCP_EXCEL_TEMPLATE</span></label>
+            <select id="f-excel-tpl"></select>
+            <input id="f-excel-tpl-custom" class="custom-input" type="text" placeholder="Workbook.xltx or /full/path.xltx" hidden/>
           </div>
 
           <div class="field full">
@@ -442,6 +462,14 @@
   const CUSTOM_SENTINEL = "__custom__";
 
   const TOOL_COUNTS = {
+    "EXCEL,COMPACT|frontier|true": 34,
+    "EXCEL,COMPACT|frontier|false": 23,
+    "EXCEL,COMPACT|standard|true": 26,
+    "EXCEL,COMPACT|standard|false": 17,
+    "EXCEL|frontier|true": 59,
+    "EXCEL|frontier|false": 39,
+    "EXCEL|standard|true": 53,
+    "EXCEL|standard|false": 33,
     "WORD,POWERPOINT|frontier|true": 38,
     "WORD,POWERPOINT|frontier|false": 29,
     "WORD,POWERPOINT|standard|true": 38,
@@ -470,6 +498,26 @@
     "COMPACT|frontier|false": 37,
     "COMPACT|standard|true": 46,
     "COMPACT|standard|false": 31,
+    "EXCEL,WORD|frontier|true": 88,
+    "EXCEL,WORD|frontier|false": 59,
+    "EXCEL,WORD|standard|true": 82,
+    "EXCEL,WORD|standard|false": 53,
+    "EXCEL,WORD,CHARTS|frontier|true": 94,
+    "EXCEL,WORD,CHARTS|frontier|false": 65,
+    "EXCEL,WORD,CHARTS|standard|true": 88,
+    "EXCEL,WORD,CHARTS|standard|false": 59,
+    "EXCEL,POWERPOINT|frontier|true": 67,
+    "EXCEL,POWERPOINT|frontier|false": 47,
+    "EXCEL,POWERPOINT|standard|true": 61,
+    "EXCEL,POWERPOINT|standard|false": 41,
+    "EXCEL,POWERPOINT,CHARTS|frontier|true": 73,
+    "EXCEL,POWERPOINT,CHARTS|frontier|false": 53,
+    "EXCEL,POWERPOINT,CHARTS|standard|true": 67,
+    "EXCEL,POWERPOINT,CHARTS|standard|false": 47,
+    "EXCEL,WORD,POWERPOINT|frontier|true": 96,
+    "EXCEL,WORD,POWERPOINT|frontier|false": 67,
+    "EXCEL,WORD,POWERPOINT|standard|true": 90,
+    "EXCEL,WORD,POWERPOINT|standard|false": 61,
     "FULL|frontier|true": 108,
     "FULL|frontier|false": 79,
     "FULL|standard|true": 102,
@@ -583,11 +631,14 @@
       ["standard", "standard (Local / Bionic Parity)"]
     ],
     profile: [
-      ["WORD,POWERPOINT", "WORD,POWERPOINT (Recommended: 34 Tools)"],
-      ["WORD", "WORD (Word Only: 26 Tools)"],
+      ["WORD,POWERPOINT", "WORD,POWERPOINT (Recommended: 38 Tools)"],
+      ["WORD,POWERPOINT,CHARTS", "WORD,POWERPOINT,CHARTS (Word + PPT + Native Charts: 50 Tools)"],
+      ["WORD", "WORD (Word Only: 30 Tools)"],
+      ["WORD,CHARTS", "WORD,CHARTS (Word + Native Charts: 36 Tools)"],
       ["POWERPOINT", "POWERPOINT (PowerPoint Only: 9 Tools)"],
-      ["COMPACT", "COMPACT (Core Excel + Word + PPT: 42 / 48)"],
-      ["FULL", "FULL (All Excel, Word & PPT: 84 / 90)"]
+      ["POWERPOINT,CHARTS", "POWERPOINT,CHARTS (PowerPoint + Native Charts: 15 Tools)"],
+      ["COMPACT", "COMPACT (Core Excel + Word + PPT, No Charts: 46 / 54)"],
+      ["FULL", "FULL (All Excel, Word, PPT & Charts: 102 / 108)"]
     ],
     reqTimeout: [
       ["30", "30 seconds"],
@@ -624,7 +675,17 @@
       ["WARNING", "WARNING (Recommended for Word & PPT)"],
       ["INFO", "INFO"],
       ["DEBUG", "DEBUG"],
-      ["ERROR", "ERROR"]
+      ["ERROR", "ERROR"],
+      ["CRITICAL", "CRITICAL"]
+    ],
+    liveSync: [
+      ["AUTO", "AUTO (Default: Reload Open Excel + Restore View)"],
+      ["OFF", "OFF (Do Not Auto-Reload Live Excel on Save)"]
+    ],
+    formulaGuard: [
+      ["literals_only", "literals_only (Default: Block Hardcoded Overwrites)"],
+      ["strict", "strict (Block All Formula Overwrites)"],
+      ["off", "off (Disable Formula Guard)"]
     ],
     enableAs: [
       ["true", "true (Default: Live Word & PDF Export Enabled)"],
@@ -704,29 +765,72 @@
     sel.value = fb;
   }
 
+  function canonicalizeProfile(raw) {
+    const cleaned = String(raw || "").trim().toUpperCase();
+    if (!cleaned) return "";
+    const aliases = {
+      XLS: "EXCEL", XLSX: "EXCEL", DOC: "WORD", DOCX: "WORD",
+      PPT: "POWERPOINT", PPTX: "POWERPOINT", CHART: "CHARTS", GRAPHS: "CHARTS"
+    };
+    const tokens = cleaned.replace(/;/g, ",").split(",").map((t) => aliases[t.trim()] || t.trim()).filter(Boolean);
+    if (tokens.includes("FULL")) return "FULL";
+    const apps = new Set();
+    let compact = false, charts = false;
+    for (const tok of tokens) {
+      if (tok === "EXCEL" || tok === "WORD" || tok === "POWERPOINT") apps.add(tok);
+      else if (tok === "COMPACT") compact = true;
+      else if (tok === "CHARTS") charts = true;
+      else return "";
+    }
+    if (compact && charts) return "";
+    if (charts && !apps.size) { apps.add("WORD"); apps.add("POWERPOINT"); }
+    if (apps.size === 3 && charts && !compact) return "FULL";
+    const ordered = ["EXCEL", "WORD", "POWERPOINT"].filter((a) => apps.has(a));
+    if (charts) ordered.push("CHARTS");
+    if (compact) ordered.push("COMPACT");
+    return ordered.join(",");
+  }
+
+  function updateSuiteVisibility() {
+    const canon = canonicalizeProfile(readSmart("f-profile", "f-profile-custom"));
+    const toks = new Set(canon ? canon.split(",") : []);
+    const showExcel = canon === "FULL" || canon === "COMPACT" || toks.has("EXCEL") ||
+      $("f-live-sync").value !== "AUTO" ||
+      $("f-formula-guard").value !== "literals_only" ||
+      Boolean(readSmart("f-max-wb", "f-max-wb-custom")) ||
+      Boolean(readSmart("f-excel-tpl", "f-excel-tpl-custom"));
+    for (const el of document.querySelectorAll('[data-suite="excel"]')) el.hidden = !showExcel;
+  }
+
   function updateToolBadge() {
-    const k = `${$("f-profile").value}|${$("f-mode").value}|${$("f-enable-as").value}`;
-    $("tools-badge").textContent = `${TOOL_COUNTS[k] !== undefined ? TOOL_COUNTS[k] : 38} tools`;
+    const canon = canonicalizeProfile(readSmart("f-profile", "f-profile-custom"));
+    const k = `${canon}|${$("f-mode").value}|${$("f-enable-as").value}`;
+    $("tools-badge").textContent = TOOL_COUNTS[k] !== undefined ? `${TOOL_COUNTS[k]} tools` : "custom tools";
+    updateSuiteVisibility();
   }
 
   function initControls() {
     populateFixed("f-mode", OPTIONS.mode);
-    populateFixed("f-profile", OPTIONS.profile);
     populateFixed("f-bg-mode", OPTIONS.bgMode);
     populateFixed("f-log-level", OPTIONS.logLevel);
+    populateFixed("f-live-sync", OPTIONS.liveSync);
+    populateFixed("f-formula-guard", OPTIONS.formulaGuard);
     populateFixed("f-enable-as", OPTIONS.enableAs);
     populateFixed("f-restrict-write", OPTIONS.restrictWrite);
     populateFixed("f-unbuffered", OPTIONS.unbuffered);
 
     for (const [s, i] of [
+      ["f-profile", "f-profile-custom"],
       ["f-req-timeout", "f-req-timeout-custom"],
       ["f-as-timeout", "f-as-timeout-custom"],
       ["f-grant-timeout", "f-grant-timeout-custom"],
       ["f-debug-log", "f-debug-log-custom"],
+      ["f-max-wb", "f-max-wb-custom"],
       ["f-max-docs", "f-max-docs-custom"],
       ["f-max-ppts", "f-max-ppts-custom"],
       ["f-max-mb", "f-max-mb-custom"],
       ["f-tpl-dir", "f-tpl-dir-custom"],
+      ["f-excel-tpl", "f-excel-tpl-custom"],
       ["f-word-tpl", "f-word-tpl-custom"],
       ["f-ppt-tpl", "f-ppt-tpl-custom"],
       ["f-output-dir", "f-output-dir-custom"],
@@ -741,6 +845,7 @@
     ]) bindCustom(s, i);
 
     for (const id of ["f-mode", "f-profile", "f-enable-as"]) $(id).addEventListener("change", updateToolBadge);
+    $("f-profile-custom").addEventListener("input", updateToolBadge);
     $("btn-prof-add").addEventListener("click", () => openProfileEditor(-1));
     $("btn-pe-cancel").addEventListener("click", closeProfileEditor);
     $("btn-pe-save").addEventListener("click", saveProfileFromEditor);
@@ -1042,6 +1147,9 @@
     const pptTplOpts = [["", "Unset (Blank 16:9 Widescreen Deck)"]];
     for (const fn of (d.pptTemplates || [])) pptTplOpts.push([fn, fn]);
 
+    const excelTplOpts = [["", "Unset (Blank Excel Workbook)"]];
+    for (const fn of (d.excelTemplates || [])) excelTplOpts.push([fn, fn]);
+
     const blockedOpts = [
       ["", "None (Unset)"],
       ["~/Documents", "Block ~/Documents"],
@@ -1058,20 +1166,24 @@
     installed = Boolean(srv.installed);
     $("cfg-path").textContent = installed ? srv.configPath : "Plugin mcp_config.json not found";
     setFixedVal("f-mode", srv.M365_MCP_MODE, "frontier");
-    setFixedVal("f-profile", srv.M365_MCP_PROFILE, "WORD,POWERPOINT");
+    populateSmart("f-profile", "f-profile-custom", OPTIONS.profile, srv.M365_MCP_PROFILE || "WORD,POWERPOINT", "Custom profile...");
     populateSmart("f-req-timeout", "f-req-timeout-custom", OPTIONS.reqTimeout, srv.timeoutSeconds !== undefined ? srv.timeoutSeconds : 60, "Custom seconds...");
     populateSmart("f-as-timeout", "f-as-timeout-custom", OPTIONS.asTimeout, srv.M365_MCP_APPLESCRIPT_TIMEOUT || "30", "Custom seconds...");
     populateSmart("f-grant-timeout", "f-grant-timeout-custom", OPTIONS.grantTimeout, srv.M365_MCP_GRANT_ACCESS_TIMEOUT || "", "Custom seconds (15-55)...");
     setFixedVal("f-bg-mode", srv.M365_MCP_BACKGROUND_MODE, "no_focus");
     setFixedVal("f-log-level", srv.M365_MCP_LOG_LEVEL, "WARNING");
     populateSmart("f-debug-log", "f-debug-log-custom", debugOpts, srv.M365_MCP_DEBUG_LOG || "", "Custom .jsonl path...");
+    setFixedVal("f-live-sync", srv.M365_MCP_LIVE_SYNC, "AUTO");
+    setFixedVal("f-formula-guard", srv.M365_MCP_FORMULA_GUARD, "literals_only");
     setFixedVal("f-enable-as", srv.M365_MCP_ENABLE_APPLESCRIPT, "true");
     setFixedVal("f-restrict-write", srv.M365_MCP_RESTRICT_WRITE_TO_PROJECT_DIR, "false");
+    populateSmart("f-max-wb", "f-max-wb-custom", OPTIONS.maxHandles, srv.M365_MCP_MAX_WORKBOOKS || "", "Custom limit (1-200)...");
     populateSmart("f-max-docs", "f-max-docs-custom", OPTIONS.maxHandles, srv.M365_MCP_MAX_DOCUMENTS || "", "Custom limit (1-200)...");
     populateSmart("f-max-ppts", "f-max-ppts-custom", OPTIONS.maxHandles, srv.M365_MCP_MAX_PRESENTATIONS || "", "Custom limit (1-200)...");
     populateSmart("f-max-mb", "f-max-mb-custom", OPTIONS.maxMb, srv.M365_MCP_MAX_UNCOMPRESSED_MB || "", "Custom MB (10-5000)...");
     setFixedVal("f-unbuffered", srv.PYTHONUNBUFFERED, "1");
     populateSmart("f-tpl-dir", "f-tpl-dir-custom", tplDirOpts, srv.M365_MCP_TEMPLATES_DIR || "", "Custom templates directory...");
+    populateSmart("f-excel-tpl", "f-excel-tpl-custom", excelTplOpts, srv.M365_MCP_EXCEL_TEMPLATE || "", "Custom .xltx/.xlsx filename or path...");
     populateSmart("f-word-tpl", "f-word-tpl-custom", wordTplOpts, srv.M365_MCP_WORD_TEMPLATE || "", "Custom .dotx/.docx filename or path...");
     populateSmart("f-ppt-tpl", "f-ppt-tpl-custom", pptTplOpts, srv.M365_MCP_PPT_TEMPLATE || "", "Custom .potx/.pptx filename or path...");
     populateSmart("f-output-dir", "f-output-dir-custom", outOpts, srv.M365_MCP_OUTPUT_DIR || "", "Custom directory...");
@@ -1120,20 +1232,24 @@
     try {
       const settings = {
         M365_MCP_MODE: $("f-mode").value,
-        M365_MCP_PROFILE: $("f-profile").value,
+        M365_MCP_PROFILE: readSmart("f-profile", "f-profile-custom"),
         timeoutSeconds: readSmart("f-req-timeout", "f-req-timeout-custom"),
         M365_MCP_APPLESCRIPT_TIMEOUT: readSmart("f-as-timeout", "f-as-timeout-custom"),
         M365_MCP_GRANT_ACCESS_TIMEOUT: readSmart("f-grant-timeout", "f-grant-timeout-custom"),
         M365_MCP_BACKGROUND_MODE: $("f-bg-mode").value,
         M365_MCP_LOG_LEVEL: $("f-log-level").value,
         M365_MCP_DEBUG_LOG: readSmart("f-debug-log", "f-debug-log-custom"),
+        M365_MCP_LIVE_SYNC: $("f-live-sync").value,
+        M365_MCP_FORMULA_GUARD: $("f-formula-guard").value,
         M365_MCP_ENABLE_APPLESCRIPT: $("f-enable-as").value,
         M365_MCP_RESTRICT_WRITE_TO_PROJECT_DIR: $("f-restrict-write").value,
+        M365_MCP_MAX_WORKBOOKS: readSmart("f-max-wb", "f-max-wb-custom"),
         M365_MCP_MAX_DOCUMENTS: readSmart("f-max-docs", "f-max-docs-custom"),
         M365_MCP_MAX_PRESENTATIONS: readSmart("f-max-ppts", "f-max-ppts-custom"),
         M365_MCP_MAX_UNCOMPRESSED_MB: readSmart("f-max-mb", "f-max-mb-custom"),
         PYTHONUNBUFFERED: $("f-unbuffered").value,
         M365_MCP_TEMPLATES_DIR: readSmart("f-tpl-dir", "f-tpl-dir-custom"),
+        M365_MCP_EXCEL_TEMPLATE: readSmart("f-excel-tpl", "f-excel-tpl-custom"),
         M365_MCP_WORD_TEMPLATE: readSmart("f-word-tpl", "f-word-tpl-custom"),
         M365_MCP_PPT_TEMPLATE: readSmart("f-ppt-tpl", "f-ppt-tpl-custom"),
         M365_MCP_TEMPLATE_PROFILES_FILE: readSmart("f-profiles-file", "f-profiles-file-custom"),

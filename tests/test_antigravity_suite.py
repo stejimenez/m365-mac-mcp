@@ -514,3 +514,120 @@ def test_audit_v342_plugin_parity_validation_symlinks_and_installer(tmp_path, ca
     assert outside_gi.read_text(encoding="utf-8") == "orig\n"
 
 
+def test_settings_apps_env_and_profile_drift_guard(tmp_path):
+    """Ensure every stdio M365_MCP_* env var and profile in src/ stays synchronized across both settings apps."""
+    import re
+    import pytest
+
+    http_only_env_vars = {
+        "M365_MCP_TRANSPORT",
+        "M365_MCP_HOST",
+        "M365_MCP_PORT",
+        "M365_MCP_HTTP_PATH",
+        "M365_MCP_HTTP_STATELESS",
+        "M365_MCP_AUTH_TOKEN",
+        "M365_MCP_ALLOWED_HOSTS",
+        "M365_MCP_ALLOWED_ORIGINS",
+        "M365_MCP_ALLOW_UNAUTHENTICATED_REMOTE",
+    }
+
+    src_env_vars: set[str] = set()
+    for py_file in (REPO_ROOT / "src").rglob("*.py"):
+        if "__pycache__" in py_file.parts:
+            continue
+        src_env_vars.update(re.findall(r"M365_MCP_[A-Z0-9_]+", py_file.read_text(encoding="utf-8")))
+    expected_stdio_vars = src_env_vars - http_only_env_vars
+    assert "M365_MCP_EXCEL_TEMPLATE" in expected_stdio_vars
+    assert "M365_MCP_PROFILE" in expected_stdio_vars
+
+    server_src = (REPO_ROOT / "src" / "m365_mac_mcp_server.py").read_text(encoding="utf-8")
+    m_profiles = re.search(r"_AVAILABLE_PROFILES\s*=\s*\[([^\]]+)\]", server_src, re.DOTALL)
+    assert m_profiles is not None
+    server_profiles = {p.upper() for p in re.findall(r'"([^"]+)"', m_profiles.group(1))}
+    assert {"WORD,CHARTS", "POWERPOINT,CHARTS", "WORD,POWERPOINT,CHARTS"}.issubset(server_profiles)
+
+    plugin_specs = [
+        (
+            "excel-365-mac-mcp-sjr",
+            "excel",
+            {"EXCEL,COMPACT", "EXCEL", "COMPACT", "EXCEL,WORD", "EXCEL,WORD,CHARTS", "FULL"},
+        ),
+        (
+            "word-ppt-365-mcp-sjr",
+            "word-ppt",
+            {"WORD,POWERPOINT", "WORD,POWERPOINT,CHARTS", "WORD", "WORD,CHARTS", "POWERPOINT", "POWERPOINT,CHARTS", "COMPACT", "FULL"},
+        ),
+    ]
+
+    for slug, srv_key, required_ui_profiles in plugin_specs:
+        app_dir = ANTIGRAVITY_DIR / "plugins" / slug / "app"
+        core = _load_module(f"settings_core_drift_{slug.replace('-', '_')}", app_dir / "settings_core.py")
+        html_text = (app_dir / "app.html").read_text(encoding="utf-8")
+
+        # 1. Every stdio M365_MCP_* env var in src/ is managed in settings_core.py AND rendered in app.html
+        missing_managed = expected_stdio_vars - set(core.MANAGED_ENV_KEYS)
+        assert not missing_managed, f"{slug} settings_core.py missing env vars: {sorted(missing_managed)}"
+        for env_key in sorted(expected_stdio_vars):
+            assert env_key in html_text, f"{slug} app.html missing UI control for {env_key}"
+
+        # 2. Every official server profile is covered by TOOL_COUNT_MAP and required UI dropdown profiles exist
+        for prof in server_profiles:
+            assert (prof, "frontier", "true") in core.TOOL_COUNT_MAP, f"{slug} TOOL_COUNT_MAP missing {prof}"
+            assert f'"{prof}|frontier|true"' in html_text, f"{slug} app.html TOOL_COUNTS missing {prof}"
+        for ui_prof in required_ui_profiles:
+            assert f'["{ui_prof}",' in html_text, f"{slug} app.html dropdown missing profile {ui_prof}"
+        assert 'id="f-profile-custom"' in html_text
+
+        # 3. Server-matched profile validation: accepts CHARTS combos & custom profiles, rejects COMPACT+CHARTS
+        cfg_file = tmp_path / f"drift_{slug}.json"
+        cfg_file.write_text(
+            json.dumps({"mcpServers": {srv_key: {"command": "python3", "args": [], "env": {}, "timeoutSeconds": 60}}}),
+            encoding="utf-8",
+        )
+        saved = core.save_settings(
+            {
+                "timeoutSeconds": 90,
+                "M365_MCP_MODE": "frontier",
+                "M365_MCP_PROFILE": "word,powerpoint,charts",
+                "M365_MCP_LOG_LEVEL": "CRITICAL",
+                "M365_MCP_EXCEL_TEMPLATE": "Model.xltx",
+                "M365_MCP_WORD_TEMPLATE": "Memo.dotx",
+                "M365_MCP_PPT_TEMPLATE": "Deck.potx",
+                "M365_MCP_LIVE_SYNC": "OFF",
+                "M365_MCP_FORMULA_GUARD": "strict",
+                "M365_MCP_MAX_WORKBOOKS": "15",
+                "M365_MCP_MAX_DOCUMENTS": "12",
+                "M365_MCP_MAX_PRESENTATIONS": "10",
+            },
+            home_dir=tmp_path,
+            config_path=cfg_file,
+            projects_dir=tmp_path,
+        )
+        assert saved["server"]["M365_MCP_PROFILE"] == "WORD,POWERPOINT,CHARTS"
+        assert saved["server"]["M365_MCP_EXCEL_TEMPLATE"] == "Model.xltx"
+        assert saved["server"]["M365_MCP_WORD_TEMPLATE"] == "Memo.dotx"
+        assert saved["server"]["M365_MCP_PPT_TEMPLATE"] == "Deck.potx"
+        assert saved["server"]["M365_MCP_LIVE_SYNC"] == "OFF"
+        assert saved["server"]["M365_MCP_FORMULA_GUARD"] == "strict"
+        assert saved["server"]["M365_MCP_LOG_LEVEL"] == "CRITICAL"
+
+        # Standalone 'charts' expands to WORD,POWERPOINT,CHARTS; COMPACT+CHARTS is rejected
+        saved_charts = core.save_settings(
+            {"M365_MCP_MODE": "frontier", "M365_MCP_PROFILE": "chart"},
+            home_dir=tmp_path,
+            config_path=cfg_file,
+            projects_dir=tmp_path,
+        )
+        assert saved_charts["server"]["M365_MCP_PROFILE"] == "WORD,POWERPOINT,CHARTS"
+
+        for bad_compact in ("COMPACT,CHARTS", "EXCEL,COMPACT,CHARTS", "WORD,COMPACT,CHARTS"):
+            with pytest.raises(ValueError, match="COMPACT profiles cannot include CHARTS"):
+                core.save_settings(
+                    {"M365_MCP_MODE": "frontier", "M365_MCP_PROFILE": bad_compact},
+                    home_dir=tmp_path,
+                    config_path=cfg_file,
+                    projects_dir=tmp_path,
+                )
+
+
+

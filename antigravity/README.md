@@ -10,7 +10,7 @@ antigravity/
 ├── install.py                                 # Zero-dependency installer/updater for plugins, Settings Apps, and skill
 ├── ANTIGRAVITY_STRESS_TEST_SUITE.md           # Canonical 9-Phase / 13-Chat / 92-Endpoint Workspace-scoped stress test
 ├── plugins/
-│   ├── excel-365-mac-mcp-sjr/                 # Sjr Excel 365 Mac MCP (33 Frontier+Compact tools + Excel MCP Settings UI)
+│   ├── excel-365-mac-mcp-sjr/                 # Sjr Excel 365 Mac MCP (34 Frontier+Compact tools + Excel MCP Settings UI)
 │   │   ├── plugin.json
 │   │   ├── README.md
 │   │   ├── mcp_config.example.json
@@ -19,7 +19,7 @@ antigravity/
 │   │       ├── server.py
 │   │       ├── settings_core.py
 │   │       └── app.html
-│   └── word-ppt-365-mcp-sjr/                  # Sjr Word and PPT 365 MCP (34 Frontier tools + Word and PPT MCP Settings UI)
+│   └── word-ppt-365-mcp-sjr/                  # Sjr Word and PPT 365 MCP (38 Frontier tools, 50 with CHARTS + Word and PPT MCP Settings UI)
 │       ├── plugin.json
 │       ├── README.md
 │       ├── mcp_config.example.json
@@ -71,8 +71,8 @@ python3 antigravity/install.py --uninstall      # Remove both plugins and /sjr-a
 
 ### Step 3: Enable Both Plugins in Antigravity
 Open **Customizations -> Plugins** in Antigravity (or ask the agent for clickable `customization://excel-365-mac-mcp-sjr` and `customization://word-ppt-365-mcp-sjr` links) and ensure both plugins are **Enabled**:
-1. **Sjr Excel 365 Mac MCP** (`M365_MCP_MODE=frontier`, `M365_MCP_PROFILE=EXCEL,COMPACT`, 33 Excel tools + 1 Settings UI tool)
-2. **Sjr Word and PPT 365 MCP** (`M365_MCP_MODE=frontier`, `M365_MCP_PROFILE=WORD,POWERPOINT`, 34 Word/PPT tools + 1 Settings UI tool)
+1. **Sjr Excel 365 Mac MCP** (`M365_MCP_MODE=frontier`, `M365_MCP_PROFILE=EXCEL,COMPACT`, 34 Excel tools + 1 Settings UI tool)
+2. **Sjr Word and PPT 365 MCP** (`M365_MCP_MODE=frontier`, `M365_MCP_PROFILE=WORD,POWERPOINT`, 38 Word/PPT tools or 50 with `CHARTS` + 1 Settings UI tool)
 
 Because Antigravity lazy-loads MCP tool schemas on demand, keeping both plugins enabled simultaneously adds zero schema bloat to general conversations.
 
@@ -105,9 +105,9 @@ Whenever you open a new project folder in Antigravity where you want an autonomo
 
 ## 3. Left-Panel Settings Apps (`Excel MCP Settings` & `Word and PPT MCP Settings`)
 
-While enabled, each plugin registers a dedicated interactive configuration panel in Antigravity's left sidebar and `+` side-pane menu:
-- **Excel MCP Settings** (`open_excel_mcp_settings`): Configure `M365_MCP_MODE` (`frontier` / `standard`), `M365_MCP_PROFILE` (`EXCEL,COMPACT` 34 tools / `EXCEL` 59 tools), `M365_MCP_BACKGROUND_MODE` (`no_focus` / `strict` / `off`), `M365_MCP_LIVE_SYNC`, `M365_MCP_FORMULA_GUARD`, timeouts, write fences, and optional `M365_MCP_DEBUG_LOG`.
-- **Word and PPT MCP Settings** (`open_word_ppt_mcp_settings`): Configure `M365_MCP_MODE`, `M365_MCP_PROFILE`, `M365_MCP_BACKGROUND_MODE`, corporate `.dotx`/`.potx` template directories, timeouts, and debug logging.
+While enabled, each plugin registers a dedicated interactive configuration panel in Antigravity's left sidebar and `+` side-pane menu. Both panels expose all 23 stdio-applicable `M365_MCP_*` environment variables (with `M365_MCP_TRANSPORT=stdio` locked), curated + validated custom `M365_MCP_PROFILE` inputs (strictly keeping `COMPACT` free of charting tools), Multi-Workspace Template Profiles (`m365_template_profiles.json`), and dynamic cross-suite Advanced controls:
+- **Excel MCP Settings** (`open_excel_mcp_settings`): Configure `M365_MCP_MODE` (`frontier` / `standard`), `M365_MCP_PROFILE` (`EXCEL,COMPACT` 34 tools, `EXCEL` 59 tools, `EXCEL,WORD`, `EXCEL,WORD,CHARTS`, `EXCEL,POWERPOINT`, `EXCEL,POWERPOINT,CHARTS`, `EXCEL,WORD,POWERPOINT`, `COMPACT`, `FULL`, or custom), `M365_MCP_BACKGROUND_MODE` (`no_focus` / `strict` / `off`), `M365_MCP_LIVE_SYNC`, `M365_MCP_FORMULA_GUARD`, `M365_MCP_EXCEL_TEMPLATE`, timeouts, write fences, cross-suite Word/PPT controls, and optional `M365_MCP_DEBUG_LOG`.
+- **Word and PPT MCP Settings** (`open_word_ppt_mcp_settings`): Configure `M365_MCP_MODE`, `M365_MCP_PROFILE` (`WORD,POWERPOINT` 38 tools, `WORD,POWERPOINT,CHARTS` 50 tools, `WORD` 30 tools, `WORD,CHARTS` 36 tools, `POWERPOINT` 9 tools, `POWERPOINT,CHARTS` 15 tools, `COMPACT`, `FULL`, or custom), `M365_MCP_BACKGROUND_MODE`, corporate `.dotx`/`.potx` template directories, timeouts, cross-suite Excel controls, and debug logging.
 
 After clicking **Save** in either Settings panel, click **Restart** (or toggle Off -> On) on that plugin under **MCP Servers** so the updated environment variables take effect.
 

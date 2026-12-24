@@ -23,7 +23,17 @@ PLUGIN_DISPLAY_NAME = "Sjr Excel 365 Mac MCP"
 SERVER_KEY = "excel"
 
 VALID_MODES = ("frontier", "standard")
-ALLOWED_PROFILES = ("EXCEL,COMPACT", "EXCEL", "COMPACT", "EXCEL,WORD", "FULL")
+ALLOWED_PROFILES = (
+    "EXCEL,COMPACT",
+    "EXCEL",
+    "COMPACT",
+    "EXCEL,WORD",
+    "EXCEL,WORD,CHARTS",
+    "EXCEL,POWERPOINT",
+    "EXCEL,POWERPOINT,CHARTS",
+    "EXCEL,WORD,POWERPOINT",
+    "FULL",
+)
 ALL_VALID_PROFILES = (
     "EXCEL,COMPACT",
     "EXCEL",
@@ -35,13 +45,17 @@ ALL_VALID_PROFILES = (
     "POWERPOINT,CHARTS",
     "COMPACT",
     "EXCEL,WORD",
+    "EXCEL,WORD,CHARTS",
+    "EXCEL,POWERPOINT",
+    "EXCEL,POWERPOINT,CHARTS",
+    "EXCEL,WORD,POWERPOINT",
     "FULL",
 )
 VALID_BACKGROUND_MODES = ("no_focus", "strict", "off")
 VALID_LIVE_SYNC = ("AUTO", "OFF")
 VALID_FORMULA_GUARD = ("literals_only", "strict", "off")
 VALID_BOOL_STRS = ("true", "false")
-VALID_LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR")
+VALID_LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
 VALID_UNBUFFERED = ("1", "0")
 
 MANAGED_ENV_KEYS = frozenset(
@@ -60,7 +74,12 @@ MANAGED_ENV_KEYS = frozenset(
         "M365_MCP_RESTRICT_WRITE_TO_PROJECT_DIR",
         "M365_MCP_MAX_UNCOMPRESSED_MB",
         "M365_MCP_MAX_WORKBOOKS",
+        "M365_MCP_MAX_DOCUMENTS",
+        "M365_MCP_MAX_PRESENTATIONS",
         "M365_MCP_TEMPLATES_DIR",
+        "M365_MCP_EXCEL_TEMPLATE",
+        "M365_MCP_WORD_TEMPLATE",
+        "M365_MCP_PPT_TEMPLATE",
         "M365_MCP_TEMPLATE_PROFILES_FILE",
         "M365_MCP_OUTPUT_DIR",
         "M365_MCP_TEMP_DIR",
@@ -78,6 +97,30 @@ TOOL_COUNT_MAP: dict[tuple[str, str, str], int] = {
     ("EXCEL", "frontier", "false"): 39,
     ("EXCEL", "standard", "true"): 53,
     ("EXCEL", "standard", "false"): 33,
+    ("WORD,POWERPOINT", "frontier", "true"): 38,
+    ("WORD,POWERPOINT", "frontier", "false"): 29,
+    ("WORD,POWERPOINT", "standard", "true"): 38,
+    ("WORD,POWERPOINT", "standard", "false"): 29,
+    ("WORD,POWERPOINT,CHARTS", "frontier", "true"): 50,
+    ("WORD,POWERPOINT,CHARTS", "frontier", "false"): 41,
+    ("WORD,POWERPOINT,CHARTS", "standard", "true"): 50,
+    ("WORD,POWERPOINT,CHARTS", "standard", "false"): 41,
+    ("WORD", "frontier", "true"): 30,
+    ("WORD", "frontier", "false"): 21,
+    ("WORD", "standard", "true"): 30,
+    ("WORD", "standard", "false"): 21,
+    ("WORD,CHARTS", "frontier", "true"): 36,
+    ("WORD,CHARTS", "frontier", "false"): 27,
+    ("WORD,CHARTS", "standard", "true"): 36,
+    ("WORD,CHARTS", "standard", "false"): 27,
+    ("POWERPOINT", "frontier", "true"): 9,
+    ("POWERPOINT", "frontier", "false"): 9,
+    ("POWERPOINT", "standard", "true"): 9,
+    ("POWERPOINT", "standard", "false"): 9,
+    ("POWERPOINT,CHARTS", "frontier", "true"): 15,
+    ("POWERPOINT,CHARTS", "frontier", "false"): 15,
+    ("POWERPOINT,CHARTS", "standard", "true"): 15,
+    ("POWERPOINT,CHARTS", "standard", "false"): 15,
     ("COMPACT", "frontier", "true"): 54,
     ("COMPACT", "frontier", "false"): 37,
     ("COMPACT", "standard", "true"): 46,
@@ -86,6 +129,22 @@ TOOL_COUNT_MAP: dict[tuple[str, str, str], int] = {
     ("EXCEL,WORD", "frontier", "false"): 59,
     ("EXCEL,WORD", "standard", "true"): 82,
     ("EXCEL,WORD", "standard", "false"): 53,
+    ("EXCEL,WORD,CHARTS", "frontier", "true"): 94,
+    ("EXCEL,WORD,CHARTS", "frontier", "false"): 65,
+    ("EXCEL,WORD,CHARTS", "standard", "true"): 88,
+    ("EXCEL,WORD,CHARTS", "standard", "false"): 59,
+    ("EXCEL,POWERPOINT", "frontier", "true"): 67,
+    ("EXCEL,POWERPOINT", "frontier", "false"): 47,
+    ("EXCEL,POWERPOINT", "standard", "true"): 61,
+    ("EXCEL,POWERPOINT", "standard", "false"): 41,
+    ("EXCEL,POWERPOINT,CHARTS", "frontier", "true"): 73,
+    ("EXCEL,POWERPOINT,CHARTS", "frontier", "false"): 53,
+    ("EXCEL,POWERPOINT,CHARTS", "standard", "true"): 67,
+    ("EXCEL,POWERPOINT,CHARTS", "standard", "false"): 47,
+    ("EXCEL,WORD,POWERPOINT", "frontier", "true"): 96,
+    ("EXCEL,WORD,POWERPOINT", "frontier", "false"): 67,
+    ("EXCEL,WORD,POWERPOINT", "standard", "true"): 90,
+    ("EXCEL,WORD,POWERPOINT", "standard", "false"): 61,
     ("FULL", "frontier", "true"): 108,
     ("FULL", "frontier", "false"): 79,
     ("FULL", "standard", "true"): 102,
@@ -111,10 +170,14 @@ def _resolve_roots(
     return home, cfg_file, projs
 
 
-def _canonical_profile(raw: str | None, default: str = "EXCEL,COMPACT") -> str:
+def _canonical_profile(raw: str | None, default: str = "EXCEL,COMPACT", *, strict: bool = False) -> str:
     cleaned = str(raw or "").strip().upper()
     if not cleaned:
+        if strict:
+            raise ValueError("M365_MCP_PROFILE is required.")
         return default
+    if "\x00" in cleaned or "\n" in cleaned or "\r" in cleaned:
+        raise ValueError("M365_MCP_PROFILE contains invalid control characters.")
     alias_map = {
         "XLS": "EXCEL",
         "XLSX": "EXCEL",
@@ -122,16 +185,49 @@ def _canonical_profile(raw: str | None, default: str = "EXCEL,COMPACT") -> str:
         "DOCX": "WORD",
         "PPT": "POWERPOINT",
         "PPTX": "POWERPOINT",
+        "CHART": "CHARTS",
+        "GRAPHS": "CHARTS",
     }
-    tokens = [alias_map.get(t.strip(), t.strip()) for t in cleaned.replace(";", ",").split(",") if t.strip()]
-    if "FULL" in tokens:
+    valid_apps = {"EXCEL", "WORD", "POWERPOINT"}
+    tokens = [t.strip() for t in cleaned.replace(";", ",").split(",") if t.strip()]
+    apps: set[str] = set()
+    compact_only = False
+    charts_enabled = False
+    unknown: list[str] = []
+    for tok in tokens:
+        mapped = alias_map.get(tok, tok)
+        if mapped in valid_apps:
+            apps.add(mapped)
+        elif mapped == "COMPACT":
+            compact_only = True
+        elif mapped == "CHARTS":
+            charts_enabled = True
+        elif mapped == "FULL":
+            return "FULL"
+        else:
+            unknown.append(tok)
+    if unknown or (not apps and not compact_only and not charts_enabled):
+        if strict:
+            raise ValueError(
+                f"Invalid M365_MCP_PROFILE='{raw}'. Valid tokens: EXCEL, WORD, POWERPOINT, CHARTS, COMPACT, FULL."
+            )
+        return default
+    if compact_only and charts_enabled:
+        if strict:
+            raise ValueError(
+                "Invalid M365_MCP_PROFILE: COMPACT profiles cannot include CHARTS (compact stays strictly lean)."
+            )
+        charts_enabled = False
+    if charts_enabled and not apps:
+        apps = {"WORD", "POWERPOINT"}
+    if apps == valid_apps and charts_enabled and not compact_only:
         return "FULL"
-    ordered: list[str] = []
-    for candidate in ("EXCEL", "WORD", "POWERPOINT", "COMPACT"):
-        if candidate in tokens and candidate not in ordered:
-            ordered.append(candidate)
-    joined = ",".join(ordered)
-    return joined if joined in ALL_VALID_PROFILES else default
+    ordered = [a for a in ("EXCEL", "WORD", "POWERPOINT") if a in apps]
+    if charts_enabled:
+        ordered.append("CHARTS")
+    if compact_only:
+        ordered.append("COMPACT")
+    return ",".join(ordered)
 
 
 def _normalize_bool_str(raw: Any, default: str = "true") -> str:
@@ -195,6 +291,39 @@ def _discover_antigravity_workspaces(projects_dir: Path) -> list[dict[str, str]]
             discovered.append({"path": fs_path, "label": label})
     discovered.sort(key=lambda item: (0 if "Stress Test" in item["label"] else 1, item["label"].lower()))
     return discovered
+
+
+def _discover_templates(templates_dir_raw: str, home: Path) -> dict[str, list[str]]:
+    word_files: list[str] = []
+    ppt_files: list[str] = []
+    excel_files: list[str] = []
+    seen_w: set[str] = set()
+    seen_p: set[str] = set()
+    seen_e: set[str] = set()
+
+    candidates: list[str] = []
+    if templates_dir_raw:
+        candidates.append(templates_dir_raw)
+    default_tpl = home / "Documents" / "Templates"
+    if default_tpl.is_dir():
+        candidates.append(str(default_tpl))
+
+    for raw_dir in candidates:
+        found = discover_templates_in_dir(raw_dir)
+        for name in found["word"]:
+            if name not in seen_w:
+                seen_w.add(name)
+                word_files.append(name)
+        for name in found["ppt"]:
+            if name not in seen_p:
+                seen_p.add(name)
+                ppt_files.append(name)
+        for name in found["excel"]:
+            if name not in seen_e:
+                seen_e.add(name)
+                excel_files.append(name)
+
+    return {"word": word_files, "ppt": ppt_files, "excel": excel_files}
 
 
 DEFAULT_TEMPLATE_PROFILES_FILENAME = "m365_template_profiles.json"
@@ -457,11 +586,18 @@ def read_settings(
         "runtimeTempDir": str(runtime_dir / "tmp"),
         "agyDebugLog": str(runtime_dir / "mcp_debug_agy_private.jsonl"),
         "sharedDebugLog": str(runtime_dir / "mcp_debug_private.jsonl"),
+        "wordTemplates": [],
+        "pptTemplates": [],
+        "excelTemplates": [],
     }
 
     if cfg_file.is_symlink():
         raise PermissionError(f"Refusing to read symlinked config file: '{cfg_file}'.")
     if not cfg_file.is_file():
+        tpls = _discover_templates("", home)
+        discovery["wordTemplates"] = tpls["word"]
+        discovery["pptTemplates"] = tpls["ppt"]
+        discovery["excelTemplates"] = tpls["excel"]
         return {
             "version": VERSION,
             "pluginDisplayName": PLUGIN_DISPLAY_NAME,
@@ -474,6 +610,10 @@ def read_settings(
     servers = raw_doc.get("mcpServers") if isinstance(raw_doc, dict) else None
     srv = servers.get(SERVER_KEY) if isinstance(servers, dict) else None
     if not isinstance(srv, dict):
+        tpls = _discover_templates("", home)
+        discovery["wordTemplates"] = tpls["word"]
+        discovery["pptTemplates"] = tpls["ppt"]
+        discovery["excelTemplates"] = tpls["excel"]
         return {
             "version": VERSION,
             "pluginDisplayName": PLUGIN_DISPLAY_NAME,
@@ -507,7 +647,12 @@ def read_settings(
     enable_as = _normalize_bool_str(env.get("M365_MCP_ENABLE_APPLESCRIPT"), "true")
     restrict_write = _normalize_bool_str(env.get("M365_MCP_RESTRICT_WRITE_TO_PROJECT_DIR"), "false")
     unbuffered = "0" if str(env.get("PYTHONUNBUFFERED", "1")).strip() == "0" else "1"
+    tpl_dir = str(env.get("M365_MCP_TEMPLATES_DIR") or "").strip()
     tpl_profiles_file = str(env.get("M365_MCP_TEMPLATE_PROFILES_FILE") or "").strip()
+    tpls = _discover_templates(tpl_dir, home)
+    discovery["wordTemplates"] = tpls["word"]
+    discovery["pptTemplates"] = tpls["ppt"]
+    discovery["excelTemplates"] = tpls["excel"]
     tpl_profiles_state = _safe_read_template_profiles(home_dir=home, profiles_file=tpl_profiles_file)
 
     server_state = {
@@ -529,8 +674,13 @@ def read_settings(
         "M365_MCP_ENABLE_APPLESCRIPT": enable_as,
         "M365_MCP_RESTRICT_WRITE_TO_PROJECT_DIR": restrict_write,
         "M365_MCP_MAX_WORKBOOKS": _clean_num_str(env.get("M365_MCP_MAX_WORKBOOKS"), ""),
+        "M365_MCP_MAX_DOCUMENTS": _clean_num_str(env.get("M365_MCP_MAX_DOCUMENTS"), ""),
+        "M365_MCP_MAX_PRESENTATIONS": _clean_num_str(env.get("M365_MCP_MAX_PRESENTATIONS"), ""),
         "M365_MCP_MAX_UNCOMPRESSED_MB": _clean_num_str(env.get("M365_MCP_MAX_UNCOMPRESSED_MB"), ""),
-        "M365_MCP_TEMPLATES_DIR": str(env.get("M365_MCP_TEMPLATES_DIR") or "").strip(),
+        "M365_MCP_TEMPLATES_DIR": tpl_dir,
+        "M365_MCP_EXCEL_TEMPLATE": str(env.get("M365_MCP_EXCEL_TEMPLATE") or "").strip(),
+        "M365_MCP_WORD_TEMPLATE": str(env.get("M365_MCP_WORD_TEMPLATE") or "").strip(),
+        "M365_MCP_PPT_TEMPLATE": str(env.get("M365_MCP_PPT_TEMPLATE") or "").strip(),
         "M365_MCP_TEMPLATE_PROFILES_FILE": tpl_profiles_file,
         "M365_MCP_OUTPUT_DIR": str(env.get("M365_MCP_OUTPUT_DIR") or "").strip(),
         "M365_MCP_TEMP_DIR": str(env.get("M365_MCP_TEMP_DIR") or "").strip(),
@@ -664,11 +814,7 @@ def save_settings(
     req_timeout = int(_validate_int_range("timeoutSeconds", updates.get("timeoutSeconds", 90), 15, 600))
     unbuffered = _validate_choice("PYTHONUNBUFFERED", updates.get("PYTHONUNBUFFERED", "1"), VALID_UNBUFFERED)
     mode = _validate_choice("M365_MCP_MODE", updates.get("M365_MCP_MODE", "frontier"), VALID_MODES, case="lower")
-    profile = _canonical_profile(updates.get("M365_MCP_PROFILE"), "")
-    if profile not in ALLOWED_PROFILES:
-        raise ValueError(
-            f"Invalid Excel M365_MCP_PROFILE='{updates.get('M365_MCP_PROFILE')}'. Allowed: {', '.join(ALLOWED_PROFILES)}."
-        )
+    profile = _canonical_profile(updates.get("M365_MCP_PROFILE"), "", strict=True)
     as_timeout = _validate_int_range("M365_MCP_APPLESCRIPT_TIMEOUT", updates.get("M365_MCP_APPLESCRIPT_TIMEOUT", "30"), 5, 300)
     grant_timeout = _validate_int_range("M365_MCP_GRANT_ACCESS_TIMEOUT", updates.get("M365_MCP_GRANT_ACCESS_TIMEOUT", ""), 15, 55, allow_empty=True)
     bg_mode = _validate_choice("M365_MCP_BACKGROUND_MODE", updates.get("M365_MCP_BACKGROUND_MODE", "no_focus"), VALID_BACKGROUND_MODES, case="lower")
@@ -679,8 +825,13 @@ def save_settings(
     enable_as = _validate_bool_str("M365_MCP_ENABLE_APPLESCRIPT", updates.get("M365_MCP_ENABLE_APPLESCRIPT", "true"), "true")
     restrict_write = _validate_bool_str("M365_MCP_RESTRICT_WRITE_TO_PROJECT_DIR", updates.get("M365_MCP_RESTRICT_WRITE_TO_PROJECT_DIR", "false"), "false")
     max_wb = _validate_int_range("M365_MCP_MAX_WORKBOOKS", updates.get("M365_MCP_MAX_WORKBOOKS", ""), 1, 200, allow_empty=True)
+    max_docs = _validate_int_range("M365_MCP_MAX_DOCUMENTS", updates.get("M365_MCP_MAX_DOCUMENTS", ""), 1, 200, allow_empty=True)
+    max_ppts = _validate_int_range("M365_MCP_MAX_PRESENTATIONS", updates.get("M365_MCP_MAX_PRESENTATIONS", ""), 1, 200, allow_empty=True)
     max_mb = _validate_int_range("M365_MCP_MAX_UNCOMPRESSED_MB", updates.get("M365_MCP_MAX_UNCOMPRESSED_MB", ""), 10, 5000, allow_empty=True)
     tpl_dir = _validate_path_str("M365_MCP_TEMPLATES_DIR", updates.get("M365_MCP_TEMPLATES_DIR", ""))
+    excel_tpl = _validate_path_str("M365_MCP_EXCEL_TEMPLATE", updates.get("M365_MCP_EXCEL_TEMPLATE", ""))
+    word_tpl = _validate_path_str("M365_MCP_WORD_TEMPLATE", updates.get("M365_MCP_WORD_TEMPLATE", ""))
+    ppt_tpl = _validate_path_str("M365_MCP_PPT_TEMPLATE", updates.get("M365_MCP_PPT_TEMPLATE", ""))
     tpl_profiles_file = _validate_path_str("M365_MCP_TEMPLATE_PROFILES_FILE", updates.get("M365_MCP_TEMPLATE_PROFILES_FILE", ""))
     if tpl_profiles_file:
         _resolve_profiles_file(home, tpl_profiles_file)
@@ -705,10 +856,20 @@ def save_settings(
         managed_env["M365_MCP_RESTRICT_WRITE_TO_PROJECT_DIR"] = "true"
     if max_wb:
         managed_env["M365_MCP_MAX_WORKBOOKS"] = max_wb
+    if max_docs:
+        managed_env["M365_MCP_MAX_DOCUMENTS"] = max_docs
+    if max_ppts:
+        managed_env["M365_MCP_MAX_PRESENTATIONS"] = max_ppts
     if max_mb:
         managed_env["M365_MCP_MAX_UNCOMPRESSED_MB"] = max_mb
     if tpl_dir:
         managed_env["M365_MCP_TEMPLATES_DIR"] = tpl_dir
+    if excel_tpl:
+        managed_env["M365_MCP_EXCEL_TEMPLATE"] = excel_tpl
+    if word_tpl:
+        managed_env["M365_MCP_WORD_TEMPLATE"] = word_tpl
+    if ppt_tpl:
+        managed_env["M365_MCP_PPT_TEMPLATE"] = ppt_tpl
     if tpl_profiles_file:
         managed_env["M365_MCP_TEMPLATE_PROFILES_FILE"] = tpl_profiles_file
     if output_dir:
