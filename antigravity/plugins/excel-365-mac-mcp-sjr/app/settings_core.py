@@ -17,7 +17,7 @@ from typing import Any
 from urllib.parse import unquote, urlparse
 import uuid
 
-VERSION = "3.6.3"
+VERSION = "3.6.4"
 PLUGIN_DIRNAME = "excel-365-mac-mcp-sjr"
 PLUGIN_DISPLAY_NAME = "Sjr Excel 365 Mac MCP"
 SERVER_KEY = "excel"
@@ -26,6 +26,7 @@ VALID_MODES = ("frontier", "standard")
 ALLOWED_PROFILES = (
     "EXCEL,COMPACT",
     "EXCEL",
+    "REPORT_BUILDER",
     "COMPACT",
     "EXCEL,WORD",
     "EXCEL,WORD,CHARTS",
@@ -37,6 +38,7 @@ ALLOWED_PROFILES = (
 ALL_VALID_PROFILES = (
     "EXCEL,COMPACT",
     "EXCEL",
+    "REPORT_BUILDER",
     "WORD,POWERPOINT",
     "WORD,POWERPOINT,CHARTS",
     "WORD",
@@ -97,22 +99,26 @@ TOOL_COUNT_MAP: dict[tuple[str, str, str], int] = {
     ("EXCEL", "frontier", "false"): 43,
     ("EXCEL", "standard", "true"): 57,
     ("EXCEL", "standard", "false"): 37,
-    ("WORD,POWERPOINT", "frontier", "true"): 39,
-    ("WORD,POWERPOINT", "frontier", "false"): 30,
-    ("WORD,POWERPOINT", "standard", "true"): 39,
-    ("WORD,POWERPOINT", "standard", "false"): 30,
-    ("WORD,POWERPOINT,CHARTS", "frontier", "true"): 51,
-    ("WORD,POWERPOINT,CHARTS", "frontier", "false"): 42,
-    ("WORD,POWERPOINT,CHARTS", "standard", "true"): 51,
-    ("WORD,POWERPOINT,CHARTS", "standard", "false"): 42,
-    ("WORD", "frontier", "true"): 31,
-    ("WORD", "frontier", "false"): 22,
-    ("WORD", "standard", "true"): 31,
-    ("WORD", "standard", "false"): 22,
-    ("WORD,CHARTS", "frontier", "true"): 37,
-    ("WORD,CHARTS", "frontier", "false"): 28,
-    ("WORD,CHARTS", "standard", "true"): 37,
-    ("WORD,CHARTS", "standard", "false"): 28,
+    ("REPORT_BUILDER", "frontier", "true"): 19,
+    ("REPORT_BUILDER", "frontier", "false"): 18,
+    ("REPORT_BUILDER", "standard", "true"): 19,
+    ("REPORT_BUILDER", "standard", "false"): 18,
+    ("WORD,POWERPOINT", "frontier", "true"): 41,
+    ("WORD,POWERPOINT", "frontier", "false"): 32,
+    ("WORD,POWERPOINT", "standard", "true"): 41,
+    ("WORD,POWERPOINT", "standard", "false"): 32,
+    ("WORD,POWERPOINT,CHARTS", "frontier", "true"): 53,
+    ("WORD,POWERPOINT,CHARTS", "frontier", "false"): 44,
+    ("WORD,POWERPOINT,CHARTS", "standard", "true"): 53,
+    ("WORD,POWERPOINT,CHARTS", "standard", "false"): 44,
+    ("WORD", "frontier", "true"): 33,
+    ("WORD", "frontier", "false"): 24,
+    ("WORD", "standard", "true"): 33,
+    ("WORD", "standard", "false"): 24,
+    ("WORD,CHARTS", "frontier", "true"): 39,
+    ("WORD,CHARTS", "frontier", "false"): 30,
+    ("WORD,CHARTS", "standard", "true"): 39,
+    ("WORD,CHARTS", "standard", "false"): 30,
     ("POWERPOINT", "frontier", "true"): 9,
     ("POWERPOINT", "frontier", "false"): 9,
     ("POWERPOINT", "standard", "true"): 9,
@@ -121,18 +127,18 @@ TOOL_COUNT_MAP: dict[tuple[str, str, str], int] = {
     ("POWERPOINT,CHARTS", "frontier", "false"): 15,
     ("POWERPOINT,CHARTS", "standard", "true"): 15,
     ("POWERPOINT,CHARTS", "standard", "false"): 15,
-    ("COMPACT", "frontier", "true"): 55,
-    ("COMPACT", "frontier", "false"): 38,
-    ("COMPACT", "standard", "true"): 47,
-    ("COMPACT", "standard", "false"): 32,
-    ("EXCEL,WORD", "frontier", "true"): 93,
-    ("EXCEL,WORD", "frontier", "false"): 64,
-    ("EXCEL,WORD", "standard", "true"): 87,
-    ("EXCEL,WORD", "standard", "false"): 58,
-    ("EXCEL,WORD,CHARTS", "frontier", "true"): 99,
-    ("EXCEL,WORD,CHARTS", "frontier", "false"): 70,
-    ("EXCEL,WORD,CHARTS", "standard", "true"): 93,
-    ("EXCEL,WORD,CHARTS", "standard", "false"): 64,
+    ("COMPACT", "frontier", "true"): 57,
+    ("COMPACT", "frontier", "false"): 40,
+    ("COMPACT", "standard", "true"): 49,
+    ("COMPACT", "standard", "false"): 34,
+    ("EXCEL,WORD", "frontier", "true"): 95,
+    ("EXCEL,WORD", "frontier", "false"): 66,
+    ("EXCEL,WORD", "standard", "true"): 89,
+    ("EXCEL,WORD", "standard", "false"): 60,
+    ("EXCEL,WORD,CHARTS", "frontier", "true"): 101,
+    ("EXCEL,WORD,CHARTS", "frontier", "false"): 72,
+    ("EXCEL,WORD,CHARTS", "standard", "true"): 95,
+    ("EXCEL,WORD,CHARTS", "standard", "false"): 66,
     ("EXCEL,POWERPOINT", "frontier", "true"): 71,
     ("EXCEL,POWERPOINT", "frontier", "false"): 51,
     ("EXCEL,POWERPOINT", "standard", "true"): 65,
@@ -141,14 +147,14 @@ TOOL_COUNT_MAP: dict[tuple[str, str, str], int] = {
     ("EXCEL,POWERPOINT,CHARTS", "frontier", "false"): 57,
     ("EXCEL,POWERPOINT,CHARTS", "standard", "true"): 71,
     ("EXCEL,POWERPOINT,CHARTS", "standard", "false"): 51,
-    ("EXCEL,WORD,POWERPOINT", "frontier", "true"): 101,
-    ("EXCEL,WORD,POWERPOINT", "frontier", "false"): 72,
-    ("EXCEL,WORD,POWERPOINT", "standard", "true"): 95,
-    ("EXCEL,WORD,POWERPOINT", "standard", "false"): 66,
-    ("FULL", "frontier", "true"): 113,
-    ("FULL", "frontier", "false"): 84,
-    ("FULL", "standard", "true"): 107,
-    ("FULL", "standard", "false"): 78,
+    ("EXCEL,WORD,POWERPOINT", "frontier", "true"): 103,
+    ("EXCEL,WORD,POWERPOINT", "frontier", "false"): 74,
+    ("EXCEL,WORD,POWERPOINT", "standard", "true"): 97,
+    ("EXCEL,WORD,POWERPOINT", "standard", "false"): 68,
+    ("FULL", "frontier", "true"): 115,
+    ("FULL", "frontier", "false"): 86,
+    ("FULL", "standard", "true"): 109,
+    ("FULL", "standard", "false"): 80,
 }
 
 
@@ -178,6 +184,8 @@ def _canonical_profile(raw: str | None, default: str = "EXCEL,COMPACT", *, stric
         return default
     if "\x00" in cleaned or "\n" in cleaned or "\r" in cleaned:
         raise ValueError("M365_MCP_PROFILE contains invalid control characters.")
+    if cleaned in ("REPORT_BUILDER", "REPORT-BUILDER", "REPORTBUILDER"):
+        return "REPORT_BUILDER"
     alias_map = {
         "XLS": "EXCEL",
         "XLSX": "EXCEL",
@@ -209,7 +217,7 @@ def _canonical_profile(raw: str | None, default: str = "EXCEL,COMPACT", *, stric
     if unknown or (not apps and not compact_only and not charts_enabled):
         if strict:
             raise ValueError(
-                f"Invalid M365_MCP_PROFILE='{raw}'. Valid tokens: EXCEL, WORD, POWERPOINT, CHARTS, COMPACT, FULL."
+                f"Invalid M365_MCP_PROFILE='{raw}'. Valid tokens: EXCEL, WORD, POWERPOINT, CHARTS, COMPACT, REPORT_BUILDER, FULL."
             )
         return default
     if compact_only and charts_enabled:

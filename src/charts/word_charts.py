@@ -844,6 +844,7 @@ class WordChartManager:
         typo = typography_scale("word")
         if caption:
             cap_p = self.wc._append_caption_paragraph(doc, label=caption_label, text=caption, keep_with_next=bool(meta.get("source_footnote")))
+            compiled["caption_bookmark"] = getattr(cap_p, "_m365_bookmark_name", None)
             cap_el = cap_p._p
             _tag_companion_paragraph(doc, cap_el, compiled["chart_id"], "cap")
             if cap_el.getparent() is not None:
@@ -868,7 +869,6 @@ class WordChartManager:
                 src_el.getparent().remove(src_el)
             target_after.addnext(src_el)
             inserted.append(src_el)
-
         return inserted
 
     async def _recompile_from_meta(
@@ -1089,7 +1089,7 @@ class WordChartManager:
             )
             await self.wc._save_working_copy(entry)
 
-        return {
+        out: Dict[str, Any] = {
             "status": "success",
             "document_id": doc_id,
             "chart_id": compiled["chart_id"],
@@ -1100,6 +1100,9 @@ class WordChartManager:
             "link": compiled["link"],
             "design_warnings": compiled["design_warnings"],
         }
+        if compiled.get("caption_bookmark"):
+            out["bookmark_name"] = compiled["caption_bookmark"]
+        return out
 
     async def update_chart(
         self,

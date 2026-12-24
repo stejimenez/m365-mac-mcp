@@ -12,7 +12,7 @@
 | **Safe Context Length** | `16,384` *(9B)* / `12,288` *(14B)* | `32,768` | `65,536` – `131,072` |
 | **KV Cache Quantization** | **Required:** `K=Q8_0, V=Q8_0` | **Recommended:** `K=Q8_0, V=Q8_0` | Optional (`FP16` or `Q8_0` both fit easily) |
 | **Reasoning Budget** | `1024` (`Preserve Thinking = OFF`) | `1536–2048` (`Preserve Thinking = OFF`) | `2048` (`Preserve Thinking = OFF`, `Presence Penalty = 0.2`) |
-| **System Prompt** | **v3.6.3 Lite** *(~450t + 2-phase chunking)* | **v3.6.3 Full** *(~1.0K t)* | **v3.6.3 Full** *(~1.0K t)* |
+| **System Prompt** | **v3.6.4 Lite** *(~450t + 2-phase chunking)* | **v3.6.4 Full** *(~1.0K t)* | **v3.6.4 Full** *(~1.0K t)* |
 | **Expected Decode Speed** | **~20–32 tok/s** *(9B)* / ~12–16 *(14B)* | **~20–30 tok/s** *(35B MoE)* / **35–50** *(gpt-oss-20b)* | **~22–32 tok/s** *(`Q6_K`)* / **~18–26** *(`Q8_0`)* |
 | **Hallucination / Loop Risk** | **Moderate** *(mitigated by chunking + Formula Guard)* | **Low–Moderate** | **Very Low** *(`Q6_K`/`Q8_0` + MCP `cell_map` & live skill loader)* |
 

@@ -488,20 +488,40 @@ def build_classic_chart_xml(
         primary_line_list: List[Tuple[int, int, Dict[str, Any]]] = []
         secondary_list: List[Tuple[int, int, Dict[str, Any]]] = []
         if chart_type == "combo":
+            force_single_axis = ax_cfg.get("secondary_y") is False
+            any_explicit_secondary = any(
+                str(s.get("axis") or "").strip().lower() == "secondary"
+                for _, s in vis_series_pairs
+            )
+            any_explicit_primary = any(
+                str(s.get("axis") or "").strip().lower() == "primary"
+                for _, s in vis_series_pairs
+            )
+            has_secondary_hints = bool(secondary_number_format or ax_cfg.get("secondary_y_title"))
             for v_i, (orig_i, s) in enumerate(vis_series_pairs):
                 ax_raw = str(s.get("axis") or "").strip().lower()
                 st_raw = str(s.get("chart_type", s.get("type", "")) or "").strip().lower()
-                if ax_raw == "secondary":
+                is_line_type = st_raw in ("line", "line_markers", "line_smooth", "line_stacked")
+                if ax_raw == "secondary" and not force_single_axis:
                     secondary_list.append((v_i, orig_i, s))
-                elif st_raw == "line" and ax_raw == "primary":
+                elif is_line_type and (
+                    ax_raw == "primary"
+                    or force_single_axis
+                    or (not ax_raw and any_explicit_primary and not any_explicit_secondary and not has_secondary_hints)
+                ):
                     primary_line_list.append((v_i, orig_i, s))
-                elif st_raw == "line":
+                elif is_line_type:
                     # Backwards-compatible default: line series without explicit axis plots on secondary Y
                     secondary_list.append((v_i, orig_i, s))
                 else:
                     primary_list.append((v_i, orig_i, s))
             if not secondary_list and not primary_line_list and len(primary_list) >= 2:
-                secondary_list.append(primary_list.pop())
+                last_item = primary_list.pop()
+                last_ax = str(last_item[2].get("axis") or "").strip().lower()
+                if last_ax == "primary" or force_single_axis:
+                    primary_line_list.append(last_item)
+                else:
+                    secondary_list.append(last_item)
             if not primary_list or (not secondary_list and not primary_line_list):
                 raise ValueError("combo chart requires at least 1 primary series and 1 line/secondary series.")
             need_secondary_val_ax = bool(secondary_list)

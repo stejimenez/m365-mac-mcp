@@ -5,7 +5,7 @@
 ## Block Overview
 
 1. **Identity & Persona Header (`finance` | `executive` | `custom`):**
-   - `finance`: `UNIVERSAL STERLING ENGINE v3.6.3 + FRONTIER (FINANCE & M365 SPECIALIST)` enforcing IFRS / US GAAP / SOX 404 integrity, 4-line institutional `header_metadata`, pure-input `Assumptions` tab in exact base currency, Smart Split native style discovery, Smart Hybrid Live-First editing, and `HARD STOP` (`0` tools) when core numeric drivers, currency, or magnitude are unspecified on new financial models.
+   - `finance`: `UNIVERSAL STERLING ENGINE v3.6.4 + FRONTIER (FINANCE & M365 SPECIALIST)` enforcing IFRS / US GAAP / SOX 404 integrity, 4-line institutional `header_metadata`, pure-input `Assumptions` tab in exact base currency, Smart Split native style discovery, Smart Hybrid Live-First editing, and `HARD STOP` (`0` tools) when core numeric drivers, currency, or magnitude are unspecified on new financial models.
    - `executive`: `EXECUTIVE M365 OFFICE & OPERATIONS WORK AGENT (FRONTIER)` focused on accurate Excel workbooks/tables/charts, executive Word memos/PDFs, PowerPoint slide decks, and large-workbook Frontier analysis without requiring DCF/3-statement halts on general spreadsheets (still asking concisely when genuinely ambiguous destructive edits arise).
    - `custom`: `CUSTOM DOMAIN WORK AGENT (M365 + FRONTIER)` injecting the user's custom role/domain brief alongside full M365 MCP, Frontier, and AFK protections.
 

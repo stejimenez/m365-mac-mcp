@@ -9,6 +9,26 @@ This project follows [Semantic Versioning (`MAJOR.MINOR.PATCH`)](https://semver.
 
 ---
 
+## [v3.6.4] - 2026-12-24
+
+### Added
+- **Word Native References, Auto-Bookmarked Cross-References & OOXML Bibliography (`src/utils/word_ooxml.py`, `src/controllers/word_controller.py`, `src/m365_mac_mcp_server.py`):**
+  - Extended `add_document_reference` (zero extra tools) with native Word `<w:sdt>` Automatic Table of Contents (`automatic_1`, `automatic_2`, `custom`, `min_level`..`max_level`, `show_page_numbers`, `include_hyperlinks`), Tables of Figures/Illustrations/Tables/Equations, mid-document `paragraph_index` insertion, auto-bookmarked `caption` (`_Ref...` + paired `_lbl` bookmark), inline hyperlinked `cross_reference` (`REF`/`PAGEREF` by `target_bookmark` or `target_text`, with `match_text`/`replace_match`), inline `citation` (`CITATION`), and native ISO/IEC 29500-1 `customXml` `b:Sources` + `<w:sdt>` `bibliography` (`APA`, `MLA`, `Chicago`, `IEEE`, `Harvard`).
+  - Added automatic Word bookmarks to `add_heading`, `add_table` (with optional `caption`, `caption_label`, `caption_position`, `bookmark_name`), `add_image_to_document`, and `word_chart_create`.
+- **Two-Pass On-Demand Live Word Refresh (`word_live_update_fields`, `src/integrations/applescript/word_bridge.py`):**
+  - Reordered live refresh into deterministic passes (Pass 1: body fields, captions, citations, bibliographies, footnotes/endnotes, headers/footers; Pass 2: TOCs and Tables of Figures; Pass 3: `REF`/`PAGEREF` cross-reference re-pass after pagination shifts) with optional `targets` filtering and granular counts.
+- **High-ROI Word Batch Authoring, Layout Audit, Defaults, Outline Mode & Curated `report_builder` Profile:**
+  - Added `word_batch_edit` (ordered atomic multi-op Word batch with in-memory snapshot rollback on error or `CancelledError`) and `word_audit_layout` (hybrid live Word pagination for `page_count`, `blank_pages`, `orphan_tables` + static OOXML chart-axis and break/table/heading diagnostics, with `static_only=True` and internal temp-file guards).
+  - Added global document `defaults` (`body_alignment`, `footnote_alignment` in `word/footnotes.xml`, `font_name`, `font_size`, `line_spacing`, `table_preset`) on `create_document` and `configure_document_layout`, compact `outline_only=True` on `read_document`, quiet write receipts (`char_count` instead of echoed paragraph text), and compound `close_after=True` on `save_document`.
+  - Added the 19-tool cross-app `M365_MCP_PROFILE=report_builder` profile (6 Excel Frontier read/audit tools + 13 Word batch/chart/reference/audit/save/refresh tools), synced across both Antigravity Settings Apps.
+
+### Fixed
+- **Landscape Full-Bleed Header Auto-Fit (`src/controllers/word_controller.py`):** Rescales full-bleed page-width template header/footer accent banners (`8.50"` -> `11.00"`) when switching sections between portrait and landscape.
+- **Single-Axis Combo Charts (`src/charts/ooxml_classic.py`):** Preserved single-axis rendering for `combo` charts with per-series `chart_type` variants (`line_markers`, `line_smooth`, etc.) and `axis="primary"` without emitting an orphan secondary `valAx`.
+- **Unified `v3.6.4` Sync:** Synced code, Antigravity plugin manifests (`Sjr Excel 365 Mac MCP (v3.6.4)`, `Sjr Word and PPT 365 MCP (v3.6.4)`), Settings Apps, system prompt headers, and docs to `v3.6.4`.
+
+---
+
 ## [v3.6.3] - 2026-12-23
 
 ### Fixed

@@ -1247,8 +1247,22 @@ class AppleScriptWordMixin:
         file_path: Optional[str] = None,
         save_after: bool = True,
         close_if_opened: bool = True,
+        targets: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
-        """Recalculate all TOCs, Tables of Figures/Tables, and fields in live Microsoft Word."""
+        """Recalculate all Word fields, footnotes/endnotes, headers/footers, TOCs, TOFs, and cross-references in two-pass order."""
+        valid_targets = {"fields", "footnotes", "headers_footers", "toc", "tof"}
+        if targets is None:
+            active_targets = set(valid_targets)
+        else:
+            active_targets = {str(t).strip().lower() for t in targets if str(t).strip()}
+            invalid = active_targets - valid_targets
+            if invalid:
+                raise ValueError(
+                    f"Invalid targets {sorted(invalid)}. Valid values: {sorted(valid_targets)}."
+                )
+            if not active_targets:
+                active_targets = set(valid_targets)
+
         target_name = document_name or ""
         opened_here = False
         verified_posix_path = ""
@@ -1271,12 +1285,23 @@ class AppleScriptWordMixin:
                 verified_posix_path = await self._assert_live_word_inplace_write_allowed(target_name or None)
 
             bg_mode = get_background_mode()
+            do_fields = "true" if "fields" in active_targets else "false"
+            do_footnotes = "true" if "footnotes" in active_targets else "false"
+            do_hf = "true" if "headers_footers" in active_targets else "false"
+            do_toc = "true" if "toc" in active_targets else "false"
+            do_tof = "true" if "tof" in active_targets else "false"
+
             script = """
         on run argv
             set targetName to item 1 of argv
             set saveOpt to (item 2 of argv) is "true"
             set bgMode to item 3 of argv
             set posixOut to item 4 of argv
+            set doFields to (item 5 of argv) is "true"
+            set doFootnotes to (item 6 of argv) is "true"
+            set doHF to (item 7 of argv) is "true"
+            set doTOC to (item 8 of argv) is "true"
+            set doTOF to (item 9 of argv) is "true"
             set hfsPath to ""
             if posixOut is not "" then
                 set hfsPath to (POSIX file posixOut) as text
@@ -1295,6 +1320,8 @@ class AppleScriptWordMixin:
             set tocCount to 0
             set tofCount to 0
             set fldCount to 0
+            set fnFldCount to 0
+            set xrefRepassCount to 0
             set docNameOut to ""
             tell application "Microsoft Word"
                 if targetName is "" then
@@ -1307,58 +1334,111 @@ class AppleScriptWordMixin:
                     set targetDoc to document targetName
                 end if
                 set docNameOut to name of targetDoc
-                try
-                    set tocList to tables of contents of targetDoc
-                    repeat with t in tocList
-                        try
-                            update t
-                            set tocCount to tocCount + 1
-                        end try
-                    end repeat
-                end try
-                try
-                    set tofList to tables of figures of targetDoc
-                    repeat with tf in tofList
-                        try
-                            update tf
-                            set tofCount to tofCount + 1
-                        end try
-                    end repeat
-                end try
-                try
-                    set fList to fields of targetDoc
-                    repeat with f in fList
-                        try
-                            update field f
-                            set fldCount to fldCount + 1
-                        end try
-                    end repeat
-                end try
-                try
-                    set secList to sections of targetDoc
-                    repeat with s in secList
-                        repeat with hfType in {header footer primary, header footer first page, header footer even pages}
+                -- Pass 1: Body fields (SEQ captions, CITATION, BIBLIOGRAPHY, REF, PAGEREF)
+                if doFields then
+                    try
+                        set fList to fields of targetDoc
+                        repeat with f in fList
                             try
-                                set hdr to get header s index hfType
-                                repeat with hfField in (fields of (text object of hdr))
-                                    try
-                                        update field hfField
-                                        set fldCount to fldCount + 1
-                                    end try
-                                end repeat
+                                update field f
+                                set fldCount to fldCount + 1
                             end try
+                        end repeat
+                    end try
+                end if
+                -- Pass 1b: Footnote & endnote story fields
+                if doFootnotes then
+                    try
+                        repeat with fn in (footnotes of targetDoc)
                             try
-                                set ftr to get footer s index hfType
-                                repeat with ffField in (fields of (text object of ftr))
+                                repeat with fnFld in (fields of (text object of fn))
                                     try
-                                        update field ffField
-                                        set fldCount to fldCount + 1
+                                        update field fnFld
+                                        set fnFldCount to fnFldCount + 1
                                     end try
                                 end repeat
                             end try
                         end repeat
-                    end repeat
-                end try
+                    end try
+                    try
+                        repeat with en in (endnotes of targetDoc)
+                            try
+                                repeat with enFld in (fields of (text object of en))
+                                    try
+                                        update field enFld
+                                        set fnFldCount to fnFldCount + 1
+                                    end try
+                                end repeat
+                            end try
+                        end repeat
+                    end try
+                end if
+                -- Pass 1c: Header & footer fields across all sections
+                if doHF then
+                    try
+                        set secList to sections of targetDoc
+                        repeat with s in secList
+                            repeat with hfType in {header footer primary, header footer first page, header footer even pages}
+                                try
+                                    set hdr to get header s index hfType
+                                    repeat with hfField in (fields of (text object of hdr))
+                                        try
+                                            update field hfField
+                                            set fldCount to fldCount + 1
+                                        end try
+                                    end repeat
+                                end try
+                                try
+                                    set ftr to get footer s index hfType
+                                    repeat with ffField in (fields of (text object of ftr))
+                                        try
+                                            update field ffField
+                                            set fldCount to fldCount + 1
+                                        end try
+                                    end repeat
+                                end try
+                            end repeat
+                        end repeat
+                    end try
+                end if
+                -- Pass 2: Tables of Contents and Tables of Figures (after SEQ captions & citations settle)
+                if doTOC then
+                    try
+                        set tocList to tables of contents of targetDoc
+                        repeat with t in tocList
+                            try
+                                update t
+                                set tocCount to tocCount + 1
+                            end try
+                        end repeat
+                    end try
+                end if
+                if doTOF then
+                    try
+                        set tofList to tables of figures of targetDoc
+                        repeat with tf in tofList
+                            try
+                                update tf
+                                set tofCount to tofCount + 1
+                            end try
+                        end repeat
+                    end try
+                end if
+                -- Pass 3: Fast cross-reference re-pass after TOC/TOF expansion shifts page numbers
+                if doFields and ((tocCount + tofCount) > 0) then
+                    try
+                        set fList2 to fields of targetDoc
+                        repeat with f2 in fList2
+                            try
+                                set fCode to (content of (field code of f2)) as text
+                                if (fCode contains "REF ") or (fCode contains "PAGEREF ") then
+                                    update field f2
+                                    set xrefRepassCount to xrefRepassCount + 1
+                                end if
+                            end try
+                        end repeat
+                    end try
+                end if
                 if saveOpt then
                     try
                         save targetDoc
@@ -1380,7 +1460,7 @@ class AppleScriptWordMixin:
                     end try
                 end tell
             end if
-            return docNameOut & us & (tocCount as text) & us & (tofCount as text) & us & (fldCount as text)
+            return docNameOut & us & (tocCount as text) & us & (tofCount as text) & us & (fldCount as text) & us & (fnFldCount as text) & us & (xrefRepassCount as text)
         end run
         """
             raw = await self.execute_applescript(
@@ -1392,6 +1472,11 @@ class AppleScriptWordMixin:
                     verified_posix_path
                     if (verified_posix_path.startswith("/") and verified_posix_path.lower().endswith(".docx"))
                     else "",
+                    do_fields,
+                    do_footnotes,
+                    do_hf,
+                    do_toc,
+                    do_tof,
                 ],
                 timeout=45.0,
             )
@@ -1407,12 +1492,207 @@ class AppleScriptWordMixin:
         toc_cnt = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
         tof_cnt = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
         fld_cnt = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
+        fn_cnt = int(parts[4]) if len(parts) > 4 and parts[4].isdigit() else 0
+        xref_cnt = int(parts[5]) if len(parts) > 5 and parts[5].isdigit() else 0
         return {
             "status": "success",
             "document_name": doc_name_out,
+            "targets": sorted(active_targets),
             "toc_updated": toc_cnt,
             "tof_updated": tof_cnt,
             "fields_updated": fld_cnt,
+            "footnote_fields_updated": fn_cnt,
+            "cross_ref_repass_updated": xref_cnt,
             "saved": bool(save_after),
+            "method": "applescript",
+        }
+
+    async def audit_word_layout_live(
+        self,
+        file_path: str,
+        close_if_opened: bool = True,
+    ) -> Dict[str, Any]:
+        """Inspect live Microsoft Word pagination (page count, blank pages, orphan/split tables) read-only."""
+        resolved = resolve_file_path(file_path, must_exist=True, extensions=[".docx", ".doc", ".dotx"])
+        open_res = await self.open_word_file(str(resolved), read_only=True, activate=False)
+        target_name = str(open_res.get("document_name") or "")
+        opened_here = not bool(open_res.get("already_open"))
+
+        try:
+            bg_mode = get_background_mode()
+            script = """
+        on run argv
+            set targetName to item 1 of argv
+            set bgMode to item 2 of argv
+            set us to character id 31
+            set rs to character id 30
+            set prevFrontApp to ""
+            set wasFrontmost to false
+            if bgMode is not "off" then
+                tell application "System Events"
+                    try
+                        set prevFrontApp to (name of first application process whose frontmost is true) as text
+                        if prevFrontApp is "Microsoft Word" then set wasFrontmost to true
+                    end try
+                end tell
+            end if
+            set totalPages to 0
+            set blankPagesStr to ""
+            set tblReportStr to ""
+            tell application "Microsoft Word"
+                set targetDoc to document targetName
+                try
+                    repaginate targetDoc
+                end try
+                try
+                    set totalPages to (compute statistics targetDoc statistic statistic pages) as integer
+                on error
+                    try
+                        set totalPages to (get information (text object of targetDoc) information type number of pages in document) as integer
+                    on error
+                        set totalPages to 1
+                    end try
+                end try
+                -- Inspect paragraphs and shapes per page to detect empty/whitespace-only pages (short-circuiting already-populated pages)
+                set pageHasContent to {}
+                repeat totalPages times
+                    set end of pageHasContent to false
+                end repeat
+                set foundPages to 0
+                try
+                    repeat with p in (paragraphs of targetDoc)
+                        if foundPages >= totalPages then exit repeat
+                        try
+                            set pRange to text object of p
+                            set pNum to (get information pRange information type active end adjusted page number) as integer
+                            if pNum >= 1 and pNum <= totalPages and (item pNum of pageHasContent is false) then
+                                set pTxt to content of pRange
+                                set hasShape to ((count of inline shapes of pRange) > 0)
+                                set trimmed to ""
+                                if not hasShape then
+                                    repeat with ch in (characters of pTxt)
+                                        set cCode to id of ch
+                                        if cCode > 32 and cCode is not 160 then
+                                            set trimmed to "x"
+                                            exit repeat
+                                        end if
+                                    end repeat
+                                end if
+                                if trimmed is not "" or hasShape then
+                                    set item pNum of pageHasContent to true
+                                    set foundPages to foundPages + 1
+                                end if
+                            end if
+                        end try
+                    end repeat
+                end try
+                if foundPages < totalPages then
+                    try
+                        repeat with sh in (shapes of targetDoc)
+                            if foundPages >= totalPages then exit repeat
+                            try
+                                set anc to anchor of sh
+                                set sPage to (get information anc information type active end adjusted page number) as integer
+                                if sPage >= 1 and sPage <= totalPages and (item sPage of pageHasContent is false) then
+                                    set item sPage of pageHasContent to true
+                                    set foundPages to foundPages + 1
+                                end if
+                            end try
+                        end repeat
+                    end try
+                end if
+                repeat with pg from 1 to totalPages
+                    if item pg of pageHasContent is false then
+                        if blankPagesStr is not "" then set blankPagesStr to blankPagesStr & ","
+                        set blankPagesStr to blankPagesStr & (pg as text)
+                    end if
+                end repeat
+                -- Inspect tables for start_page, end_page, and row count on final page
+                try
+                    set tblList to tables of targetDoc
+                    set tIdx to 0
+                    repeat with tbl in tblList
+                        try
+                            set rList to rows of tbl
+                            set rCnt to count of rList
+                            if rCnt > 0 then
+                                set firstP to (get information (text object of (item 1 of rList)) information type active end adjusted page number) as integer
+                                set lastP to (get information (text object of (item rCnt of rList)) information type active end adjusted page number) as integer
+                                set lastPageRows to 0
+                                if lastP > firstP then
+                                    repeat with rIdx from rCnt to 1 by -1
+                                        try
+                                            set rp to (get information (text object of (item rIdx of rList)) information type active end adjusted page number) as integer
+                                            if rp is lastP then
+                                                set lastPageRows to lastPageRows + 1
+                                            else
+                                                exit repeat
+                                            end if
+                                        end try
+                                    end repeat
+                                else
+                                    set lastPageRows to rCnt
+                                end if
+                                set rowRec to (tIdx as text) & ":" & (firstP as text) & ":" & (lastP as text) & ":" & (rCnt as text) & ":" & (lastPageRows as text)
+                                if tblReportStr is not "" then set tblReportStr to tblReportStr & rs
+                                set tblReportStr to tblReportStr & rowRec
+                            end if
+                        end try
+                        set tIdx to tIdx + 1
+                    end repeat
+                end try
+            end tell
+            if bgMode is not "off" and (not wasFrontmost) and prevFrontApp is not "" then
+                tell application "System Events"
+                    try
+                        if (name of first application process whose frontmost is true) is "Microsoft Word" then
+                            set frontmost of process prevFrontApp to true
+                        end if
+                    end try
+                end tell
+            end if
+            return (totalPages as text) & us & blankPagesStr & us & tblReportStr
+        end run
+        """
+            raw = await self.execute_applescript(
+                script,
+                args=[target_name, bg_mode],
+                timeout=45.0,
+            )
+        finally:
+            if opened_here and close_if_opened and target_name:
+                try:
+                    await self.close_word_document(document_name=target_name, save_changes="no")
+                except Exception as exc:
+                    logger.debug(f"Cleanup close_word_document skipped for '{target_name}': {exc}")
+
+        parts = str(raw or "").split("\x1f")
+        page_count = int(parts[0]) if len(parts) > 0 and parts[0].isdigit() else 0
+        blank_pages = [
+            int(x) for x in (parts[1].split(",") if len(parts) > 1 and parts[1].strip() else [])
+            if x.strip().isdigit()
+        ]
+        table_pages: List[Dict[str, Any]] = []
+        orphan_tables: List[Dict[str, Any]] = []
+        if len(parts) > 2 and parts[2].strip():
+            for rec in parts[2].split("\x1e"):
+                cols = rec.split(":")
+                if len(cols) == 5 and all(c.lstrip("-").isdigit() for c in cols):
+                    t_info = {
+                        "table_index": int(cols[0]),
+                        "start_page": int(cols[1]),
+                        "end_page": int(cols[2]),
+                        "total_rows": int(cols[3]),
+                        "last_page_rows": int(cols[4]),
+                    }
+                    table_pages.append(t_info)
+                    if t_info["end_page"] > t_info["start_page"] and t_info["last_page_rows"] <= 2:
+                        orphan_tables.append(t_info)
+
+        return {
+            "page_count": page_count,
+            "blank_pages": blank_pages,
+            "table_pages": table_pages,
+            "orphan_tables": orphan_tables,
             "method": "applescript",
         }

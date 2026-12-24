@@ -82,7 +82,32 @@ _AVAILABLE_PROFILES = [
     "powerpoint,charts",
     "word,powerpoint,charts",
     "excel,compact",
+    "report_builder",
 ]
+
+_REPORT_BUILDER_TOOLS = frozenset({
+    # Excel Frontier read/audit (6)
+    "check_office_status",
+    "excel_frontier_map",
+    "excel_frontier_read_sheets",
+    "excel_frontier_search",
+    "excel_frontier_trace",
+    "excel_frontier_audit",
+    # Word Report Builder (13)
+    "create_document",
+    "open_document",
+    "read_document",
+    "word_batch_edit",
+    "configure_document_layout",
+    "add_document_reference",
+    "word_chart_create",
+    "word_chart_update",
+    "word_chart_list",
+    "word_audit_layout",
+    "save_document",
+    "close_document",
+    "word_live_update_fields",
+})
 
 
 def _parse_mcp_profile(raw: str):
@@ -92,6 +117,8 @@ def _parse_mcp_profile(raw: str):
         return "full", None, False
     if cleaned == "compact":
         return "compact", None, True
+    if cleaned in ("report_builder", "report-builder", "reportbuilder"):
+        return "report_builder", {"excel", "word"}, False
 
     tokens = [t.strip() for t in cleaned.replace(";", ",").split(",") if t.strip()]
     apps: set[str] = set()
@@ -161,8 +188,11 @@ def _resolve_profile_env() -> str:
 _ACTIVE_PROFILE_LABEL, _PROFILE_APPS, _PROFILE_COMPACT = _parse_mcp_profile(
     _resolve_profile_env()
 )
+_PROFILE_REPORT_BUILDER = _ACTIVE_PROFILE_LABEL == "report_builder"
 _PROFILE_CHARTS = (not _PROFILE_COMPACT) and (
-    _ACTIVE_PROFILE_LABEL == "full" or "charts" in _ACTIVE_PROFILE_LABEL.split(",")
+    _ACTIVE_PROFILE_LABEL == "full"
+    or _PROFILE_REPORT_BUILDER
+    or "charts" in _ACTIVE_PROFILE_LABEL.split(",")
 )
 _RAW_MCP_MODE = os.environ.get("M365_MCP_MODE", "standard").strip().lower()
 if not _RAW_MCP_MODE or _RAW_MCP_MODE in ("standard", "local", "default"):
@@ -684,6 +714,7 @@ def _wrap_compact_json(fn):
 _READ_ONLY_TOOLS = set({
     "check_office_status",
     "read_document",
+    "word_audit_layout",
     "word_live_list_documents",
     "word_live_read",
     "list_worksheets",
@@ -710,6 +741,7 @@ _READ_ONLY_TOOLS = set({
 
 _DESTRUCTIVE_TOOLS = frozenset({
     "delete_paragraph",
+    "word_batch_edit",
     "delete_worksheet",
     "excel_chart_delete",
     "word_chart_delete",
@@ -770,13 +802,17 @@ def _build_tool_annotations(tool_name: str) -> Any:
 
 
 def _tool(app: str = "core", compact: bool = True, charts: bool = False):
-    """Register an MCP tool respecting M365_MCP_PROFILE (including opt-in CHARTS role) and M365_MCP_ENABLE_APPLESCRIPT."""
+    """Register an MCP tool respecting M365_MCP_PROFILE (including CHARTS & REPORT_BUILDER) and M365_MCP_ENABLE_APPLESCRIPT."""
     def decorator(fn):
-        app_allowed = (_PROFILE_APPS is None) or (app == "core") or (app in _PROFILE_APPS)
-        compact_allowed = (not _PROFILE_COMPACT) or compact
-        charts_allowed = (not charts) or (_PROFILE_CHARTS and not _PROFILE_COMPACT)
         live_allowed = config.get("enable_applescript", True) or ("_live_" not in fn.__name__)
-        if app_allowed and compact_allowed and charts_allowed and live_allowed:
+        if _PROFILE_REPORT_BUILDER:
+            should_register = (fn.__name__ in _REPORT_BUILDER_TOOLS) and live_allowed
+        else:
+            app_allowed = (_PROFILE_APPS is None) or (app == "core") or (app in _PROFILE_APPS)
+            compact_allowed = (not _PROFILE_COMPACT) or compact
+            charts_allowed = (not charts) or (_PROFILE_CHARTS and not _PROFILE_COMPACT)
+            should_register = app_allowed and compact_allowed and charts_allowed and live_allowed
+        if should_register:
             _REGISTERED_TOOL_NAMES.append(fn.__name__)
             wrapped = _wrap_compact_json(fn)
             annotations = _build_tool_annotations(fn.__name__)
@@ -968,8 +1004,9 @@ async def create_document(
     template_profile: Optional[str] = None,
     working_dir: Optional[str] = None,
     language: Optional[str] = None,
+    defaults: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Create a new Word document (.docx) for file-level editing. Optional BCP-47 language (e.g. 'es-DO', 'en-US', 'fr-FR') sets OOXML proofing language. Parent directories are auto-created on save_document."""
+    """Create a new Word document (.docx). Optional BCP-47 language sets OOXML proofing language; optional defaults={body_alignment, footnote_alignment, font_name, font_size, line_spacing, table_preset} sets document-wide styling."""
     try:
         return await word.create_document(
             title=title,
@@ -979,6 +1016,7 @@ async def create_document(
             template_profile=template_profile,
             working_dir=working_dir,
             language=language,
+            defaults=defaults,
         )
     except Exception as exc:
         return _error_response("create_document", exc)
@@ -1002,8 +1040,9 @@ async def read_document(
     include_full_text: bool = False,
     max_paragraphs: int = 200,
     start_paragraph: int = 0,
+    outline_only: bool = False,
 ) -> Dict[str, Any]:
-    """Read indexed paragraphs (with non-Normal styles), tables, and metadata from a Word document (paginated via max_paragraphs/start_paragraph). document_id auto-resolves if 1 document is active."""
+    """Read indexed paragraphs, tables, and metadata (paginated), or pass outline_only=True for a compact structural outline (headings, captions/bookmarks, tables, charts, section/page breaks)."""
     try:
         return await word.read_document(
             document_id=document_id,
@@ -1013,6 +1052,7 @@ async def read_document(
             include_full_text=include_full_text,
             max_paragraphs=max_paragraphs,
             start_paragraph=start_paragraph,
+            outline_only=outline_only,
         )
     except Exception as exc:
         return _error_response("read_document", exc)
@@ -1025,8 +1065,9 @@ async def add_heading(
     level: int = 1,
     style: Optional[str] = None,
     formatting: Optional[Dict[str, Any]] = None,
+    bookmark_name: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Append a heading (level 0-9) to a Word document with optional explicit formatting. document_id auto-resolves if 1 document is active."""
+    """Append a heading (level 0-9) with auto-bookmark (returns bookmark_name for cross-references). document_id auto-resolves if 1 document is active."""
     try:
         return await word.add_heading(
             document_id=document_id,
@@ -1034,6 +1075,7 @@ async def add_heading(
             level=level,
             style=style,
             formatting=formatting,
+            bookmark_name=bookmark_name,
         )
     except Exception as exc:
         return _error_response("add_heading", exc)
@@ -1178,8 +1220,12 @@ async def add_table(
     total_rows: Optional[List[int]] = None,
     accounting_style: Optional[Dict[str, Any]] = None,
     cant_split_rows: bool = True,
+    caption: Optional[str] = None,
+    caption_label: str = "Table",
+    caption_position: str = "above",
+    bookmark_name: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """WORD DOCUMENTS ONLY (not PowerPoint). Add and style a Word table in one call with optional accounting subtotal_rows/total_rows (supports -1 for last row) and non-splitting rows. cell_padding values are in points (pt, 1 pt = 20 dxa); omit cell_padding or pass {} to inherit <w:tblCellMar> from the named style. document_id auto-resolves if 1 Word document is active."""
+    """WORD DOCUMENTS ONLY (not PowerPoint). Add and style a Word table in one call with optional sequenced caption (default above, auto-bookmarked), accounting subtotal_rows/total_rows, and non-splitting rows. Inherits document table_preset defaults when set."""
     try:
         if document_id and (
             document_id in powerpoint.active_presentations
@@ -1208,6 +1254,10 @@ async def add_table(
             total_rows=total_rows,
             accounting_style=accounting_style,
             cant_split_rows=cant_split_rows,
+            caption=caption,
+            caption_label=caption_label,
+            caption_position=caption_position,
+            bookmark_name=bookmark_name,
         )
     except Exception as exc:
         return _error_response("add_table", exc)
@@ -1314,8 +1364,9 @@ async def add_image_to_document(
     caption: Optional[str] = None,
     caption_label: str = "Figure",
     caption_position: str = "below",
+    bookmark_name: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Insert a PNG/JPG/GIF/BMP/TIFF logo or chart figure into a Word body, cover page, or running header/footer with optional sequenced caption and keep_with_next lock."""
+    """Insert a PNG/JPG/GIF/BMP/TIFF logo or chart figure into a Word body, cover page, or running header/footer with optional auto-bookmarked sequenced caption."""
     try:
         return await word.add_image(
             document_id=document_id,
@@ -1328,6 +1379,7 @@ async def add_image_to_document(
             caption=caption,
             caption_label=caption_label,
             caption_position=caption_position,
+            bookmark_name=bookmark_name,
         )
     except Exception as exc:
         return _error_response("add_image_to_document", exc)
@@ -1348,8 +1400,9 @@ async def configure_document_layout(
     first_page_footer: Optional[Any] = None,
     add_page_break: bool = False,
     add_section_break: Optional[str] = None,
+    defaults: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Configure Word page setup (margins, Portrait/Landscape sections), explicit page/section breaks, cover-page suppression, and running headers/footers with logos and Page X of Y dynamic fields."""
+    """Configure Word page setup (margins, Portrait/Landscape with full-bleed header auto-fit), page/section breaks, headers/footers with Page X of Y, and global defaults={body_alignment, footnote_alignment, font_name, font_size, table_preset}."""
     try:
         return await word.configure_layout(
             document_id=document_id,
@@ -1365,6 +1418,7 @@ async def configure_document_layout(
             first_page_footer=first_page_footer,
             add_page_break=add_page_break,
             add_section_break=add_section_break,
+            defaults=defaults,
         )
     except Exception as exc:
         return _error_response("configure_document_layout", exc)
@@ -1375,26 +1429,95 @@ async def add_document_reference(
     document_id: Optional[str] = None,
     kind: str = "toc",
     title: Optional[str] = None,
+    min_level: int = 1,
     max_level: int = 3,
+    toc_style: str = "automatic_2",
+    include_hyperlinks: bool = True,
+    show_page_numbers: bool = True,
     label: Optional[str] = None,
     caption_text: Optional[str] = None,
     keep_with_next: bool = True,
     formatting: Optional[Dict[str, Any]] = None,
+    paragraph_index: Optional[int] = None,
+    match_text: Optional[str] = None,
+    replace_match: bool = False,
+    bookmark_name: Optional[str] = None,
+    target_bookmark: Optional[str] = None,
+    target_text: Optional[str] = None,
+    ref_format: str = "label_and_number",
+    citation_tag: Optional[str] = None,
+    citation_pages: Optional[str] = None,
+    suppress_author: bool = False,
+    suppress_year: bool = False,
+    suppress_title: bool = False,
+    source: Optional[Dict[str, Any]] = None,
+    sources: Optional[List[Dict[str, Any]]] = None,
+    bibliography_style: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Insert a hyperlinked Word Table of Contents ('toc'), 'table_of_figures', 'table_of_tables', or sequenced 'caption' and mark updateFields=true. Omit label to default to 'Table' (for table_of_tables) or 'Figure', or pass any custom/localized label (e.g. 'Tabla', 'Figura')."""
+    """Insert native Word reference lists & fields: 'toc' (<w:sdt> Automatic Table 1/2), 'table_of_figures'/'table_of_illustrations'/'table_of_tables'/'table_of_equations' (customizable label & paragraph_index insert), auto-bookmarked 'caption', inline 'cross_reference' (REF/PAGEREF by target_bookmark or target_text), inline 'citation' (CITATION + customXml b:Sources), or 'bibliography' (<w:sdt> APA/MLA/Chicago/IEEE/Harvard). Marks updateFields=true."""
     try:
         return await word.add_reference(
             document_id=document_id,
             kind=kind,
             title=title,
+            min_level=min_level,
             max_level=max_level,
+            toc_style=toc_style,
+            include_hyperlinks=include_hyperlinks,
+            show_page_numbers=show_page_numbers,
             label=label,
             caption_text=caption_text,
             keep_with_next=keep_with_next,
             formatting=formatting,
+            paragraph_index=paragraph_index,
+            match_text=match_text,
+            replace_match=replace_match,
+            bookmark_name=bookmark_name,
+            target_bookmark=target_bookmark,
+            target_text=target_text,
+            ref_format=ref_format,
+            citation_tag=citation_tag,
+            citation_pages=citation_pages,
+            suppress_author=suppress_author,
+            suppress_year=suppress_year,
+            suppress_title=suppress_title,
+            source=source,
+            sources=sources,
+            bibliography_style=bibliography_style,
         )
     except Exception as exc:
         return _error_response("add_document_reference", exc)
+
+
+@_tool(app="word")
+async def word_batch_edit(
+    operations: List[Dict[str, Any]],
+    document_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Execute an ordered list of Word authoring/layout/reference/footnote ops in 1 atomic call (add_heading, add_paragraph, insert_paragraph, delete_paragraph, format_paragraph, add_list, add_table, format_table, add_image, configure_layout, add_reference, add_footnote, replace_text). Rolls back cleanly if any op fails and returns compact receipts."""
+    try:
+        return await word.batch_edit(operations=operations, document_id=document_id)
+    except Exception as exc:
+        return _error_response("word_batch_edit", exc)
+
+
+@_tool(app="word")
+async def word_audit_layout(
+    file_path: Optional[str] = None,
+    document_id: Optional[str] = None,
+    static_only: bool = False,
+) -> Dict[str, Any]:
+    """Run deterministic Word layout & pagination QA returning page_count, blank_pages, orphan_tables (start_page/end_page/last_page_rows via live Word), chart_axes (primary vs secondary valAx), and break/table/heading OOXML warnings. Pass static_only=True for instant offline checks."""
+    try:
+        if not static_only and file_path and str(file_path).strip():
+            _reject_internal_temp_live_open(file_path, "Microsoft Word", "save_document")
+        return await word.audit_layout(
+            file_path=file_path,
+            document_id=document_id,
+            static_only=static_only,
+        )
+    except Exception as exc:
+        return _error_response("word_audit_layout", exc)
 
 
 @_tool(app="word")
@@ -1628,14 +1751,16 @@ async def save_document(
     file_path: Optional[str] = None,
     format: str = "docx",
     refresh_fields: Optional[bool] = None,
+    close_after: bool = False,
 ) -> Dict[str, Any]:
-    """Save a Word document (.docx, .pdf, .rtf, .txt, .doc) losslessly. Pass refresh_fields=True to trigger live Word TOC/caption/page-number recalculation (auto-enabled on PDF export when fields exist)."""
+    """Save a Word document (.docx, .pdf, .rtf, .txt, .doc) losslessly. Pass refresh_fields=True for live Word TOC/TOF/cross-reference/bibliography recalculation and close_after=True to close the handle in 1 call."""
     try:
         return await word.save_document(
             document_id=document_id,
             file_path=file_path,
             format=format,
             refresh_fields=refresh_fields,
+            close_after=close_after,
         )
     except Exception as exc:
         return _error_response("save_document", exc)
@@ -1917,8 +2042,9 @@ async def word_live_update_fields(
     file_path: Optional[str] = None,
     save_after: bool = True,
     close_if_opened: bool = True,
+    targets: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
-    """Recalculate all Word TOCs, Tables of Figures/Tables, captions, and header/footer fields via live Microsoft Word so page numbers and hyperlinks populate before saving."""
+    """Recalculate all Word fields (captions, cross-references, citations, bibliographies, footnotes/endnotes, headers/footers) and TOCs/Tables of Figures via live Microsoft Word in two-pass order. Optional targets subset: ['fields','footnotes','headers_footers','toc','tof']."""
     try:
         if file_path and str(file_path).strip():
             _reject_internal_temp_live_open(file_path, "Microsoft Word", "save_document")
@@ -1942,6 +2068,7 @@ async def word_live_update_fields(
             file_path=file_path,
             save_after=save_after,
             close_if_opened=close_if_opened,
+            targets=targets,
         )
     except Exception as exc:
         return _error_response("word_live_update_fields", exc)
@@ -3220,7 +3347,7 @@ async def excel_view_capabilities() -> Dict[str, Any]:
 # Never imported or registered in standard/local mode.
 # ======================================================================
 
-if _ACTIVE_MODE == "frontier":
+if _ACTIVE_MODE == "frontier" or _PROFILE_REPORT_BUILDER:
     from frontier.register import register_frontier_tools as _register_frontier_tools
 
     _FRONTIER_TOOLS = _register_frontier_tools(

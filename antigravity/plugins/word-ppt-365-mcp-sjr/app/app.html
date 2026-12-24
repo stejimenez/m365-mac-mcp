@@ -458,7 +458,7 @@
 
   const PROTOCOL_VERSION = "2026-01-26";
   const RAW_VERSION = "{{VERSION}}";
-  const APP_VERSION = RAW_VERSION.indexOf("VERSION") === -1 ? RAW_VERSION : "3.6.3";
+  const APP_VERSION = RAW_VERSION.indexOf("VERSION") === -1 ? RAW_VERSION : "3.6.4";
   const CUSTOM_SENTINEL = "__custom__";
 
   const TOOL_COUNTS = {
@@ -466,26 +466,30 @@
     "EXCEL,COMPACT|frontier|false": 23,
     "EXCEL,COMPACT|standard|true": 26,
     "EXCEL,COMPACT|standard|false": 17,
-    "EXCEL|frontier|true": 59,
-    "EXCEL|frontier|false": 39,
-    "EXCEL|standard|true": 53,
-    "EXCEL|standard|false": 33,
-    "WORD,POWERPOINT|frontier|true": 38,
-    "WORD,POWERPOINT|frontier|false": 29,
-    "WORD,POWERPOINT|standard|true": 38,
-    "WORD,POWERPOINT|standard|false": 29,
-    "WORD,POWERPOINT,CHARTS|frontier|true": 50,
-    "WORD,POWERPOINT,CHARTS|frontier|false": 41,
-    "WORD,POWERPOINT,CHARTS|standard|true": 50,
-    "WORD,POWERPOINT,CHARTS|standard|false": 41,
-    "WORD|frontier|true": 30,
-    "WORD|frontier|false": 21,
-    "WORD|standard|true": 30,
-    "WORD|standard|false": 21,
-    "WORD,CHARTS|frontier|true": 36,
-    "WORD,CHARTS|frontier|false": 27,
-    "WORD,CHARTS|standard|true": 36,
-    "WORD,CHARTS|standard|false": 27,
+    "EXCEL|frontier|true": 63,
+    "EXCEL|frontier|false": 43,
+    "EXCEL|standard|true": 57,
+    "EXCEL|standard|false": 37,
+    "REPORT_BUILDER|frontier|true": 19,
+    "REPORT_BUILDER|frontier|false": 18,
+    "REPORT_BUILDER|standard|true": 19,
+    "REPORT_BUILDER|standard|false": 18,
+    "WORD,POWERPOINT|frontier|true": 41,
+    "WORD,POWERPOINT|frontier|false": 32,
+    "WORD,POWERPOINT|standard|true": 41,
+    "WORD,POWERPOINT|standard|false": 32,
+    "WORD,POWERPOINT,CHARTS|frontier|true": 53,
+    "WORD,POWERPOINT,CHARTS|frontier|false": 44,
+    "WORD,POWERPOINT,CHARTS|standard|true": 53,
+    "WORD,POWERPOINT,CHARTS|standard|false": 44,
+    "WORD|frontier|true": 33,
+    "WORD|frontier|false": 24,
+    "WORD|standard|true": 33,
+    "WORD|standard|false": 24,
+    "WORD,CHARTS|frontier|true": 39,
+    "WORD,CHARTS|frontier|false": 30,
+    "WORD,CHARTS|standard|true": 39,
+    "WORD,CHARTS|standard|false": 30,
     "POWERPOINT|frontier|true": 9,
     "POWERPOINT|frontier|false": 9,
     "POWERPOINT|standard|true": 9,
@@ -494,34 +498,34 @@
     "POWERPOINT,CHARTS|frontier|false": 15,
     "POWERPOINT,CHARTS|standard|true": 15,
     "POWERPOINT,CHARTS|standard|false": 15,
-    "COMPACT|frontier|true": 54,
-    "COMPACT|frontier|false": 37,
-    "COMPACT|standard|true": 46,
-    "COMPACT|standard|false": 31,
-    "EXCEL,WORD|frontier|true": 88,
-    "EXCEL,WORD|frontier|false": 59,
-    "EXCEL,WORD|standard|true": 82,
-    "EXCEL,WORD|standard|false": 53,
-    "EXCEL,WORD,CHARTS|frontier|true": 94,
-    "EXCEL,WORD,CHARTS|frontier|false": 65,
-    "EXCEL,WORD,CHARTS|standard|true": 88,
-    "EXCEL,WORD,CHARTS|standard|false": 59,
-    "EXCEL,POWERPOINT|frontier|true": 67,
-    "EXCEL,POWERPOINT|frontier|false": 47,
-    "EXCEL,POWERPOINT|standard|true": 61,
-    "EXCEL,POWERPOINT|standard|false": 41,
-    "EXCEL,POWERPOINT,CHARTS|frontier|true": 73,
-    "EXCEL,POWERPOINT,CHARTS|frontier|false": 53,
-    "EXCEL,POWERPOINT,CHARTS|standard|true": 67,
-    "EXCEL,POWERPOINT,CHARTS|standard|false": 47,
-    "EXCEL,WORD,POWERPOINT|frontier|true": 96,
-    "EXCEL,WORD,POWERPOINT|frontier|false": 67,
-    "EXCEL,WORD,POWERPOINT|standard|true": 90,
-    "EXCEL,WORD,POWERPOINT|standard|false": 61,
-    "FULL|frontier|true": 108,
-    "FULL|frontier|false": 79,
-    "FULL|standard|true": 102,
-    "FULL|standard|false": 73
+    "COMPACT|frontier|true": 57,
+    "COMPACT|frontier|false": 40,
+    "COMPACT|standard|true": 49,
+    "COMPACT|standard|false": 34,
+    "EXCEL,WORD|frontier|true": 95,
+    "EXCEL,WORD|frontier|false": 66,
+    "EXCEL,WORD|standard|true": 89,
+    "EXCEL,WORD|standard|false": 60,
+    "EXCEL,WORD,CHARTS|frontier|true": 101,
+    "EXCEL,WORD,CHARTS|frontier|false": 72,
+    "EXCEL,WORD,CHARTS|standard|true": 95,
+    "EXCEL,WORD,CHARTS|standard|false": 66,
+    "EXCEL,POWERPOINT|frontier|true": 71,
+    "EXCEL,POWERPOINT|frontier|false": 51,
+    "EXCEL,POWERPOINT|standard|true": 65,
+    "EXCEL,POWERPOINT|standard|false": 45,
+    "EXCEL,POWERPOINT,CHARTS|frontier|true": 77,
+    "EXCEL,POWERPOINT,CHARTS|frontier|false": 57,
+    "EXCEL,POWERPOINT,CHARTS|standard|true": 71,
+    "EXCEL,POWERPOINT,CHARTS|standard|false": 51,
+    "EXCEL,WORD,POWERPOINT|frontier|true": 103,
+    "EXCEL,WORD,POWERPOINT|frontier|false": 74,
+    "EXCEL,WORD,POWERPOINT|standard|true": 97,
+    "EXCEL,WORD,POWERPOINT|standard|false": 68,
+    "FULL|frontier|true": 115,
+    "FULL|frontier|false": 86,
+    "FULL|standard|true": 109,
+    "FULL|standard|false": 80
   };
 
   class MiniMcpApp {
@@ -631,14 +635,15 @@
       ["standard", "standard (Local / Bionic Parity)"]
     ],
     profile: [
-      ["WORD,POWERPOINT", "WORD,POWERPOINT (Recommended: 38 Tools)"],
-      ["WORD,POWERPOINT,CHARTS", "WORD,POWERPOINT,CHARTS (Word + PPT + Native Charts: 50 Tools)"],
-      ["WORD", "WORD (Word Only: 30 Tools)"],
-      ["WORD,CHARTS", "WORD,CHARTS (Word + Native Charts: 36 Tools)"],
+      ["WORD,POWERPOINT", "WORD,POWERPOINT (Recommended: 41 Tools)"],
+      ["WORD,POWERPOINT,CHARTS", "WORD,POWERPOINT,CHARTS (Word + PPT + Native Charts: 53 Tools)"],
+      ["WORD", "WORD (Word Only: 33 Tools)"],
+      ["WORD,CHARTS", "WORD,CHARTS (Word + Native Charts: 39 Tools)"],
+      ["REPORT_BUILDER", "REPORT_BUILDER (Lean Excel Frontier + Word Batch/Charts/Audit: 19 Tools)"],
       ["POWERPOINT", "POWERPOINT (PowerPoint Only: 9 Tools)"],
       ["POWERPOINT,CHARTS", "POWERPOINT,CHARTS (PowerPoint + Native Charts: 15 Tools)"],
-      ["COMPACT", "COMPACT (Core Excel + Word + PPT, No Charts: 46 / 54)"],
-      ["FULL", "FULL (All Excel, Word, PPT & Charts: 102 / 108)"]
+      ["COMPACT", "COMPACT (Core Excel + Word + PPT, No Charts: 49 / 57)"],
+      ["FULL", "FULL (All Excel, Word, PPT & Charts: 109 / 115)"]
     ],
     reqTimeout: [
       ["30", "30 seconds"],
@@ -768,6 +773,7 @@
   function canonicalizeProfile(raw) {
     const cleaned = String(raw || "").trim().toUpperCase();
     if (!cleaned) return "";
+    if (cleaned === "REPORT_BUILDER" || cleaned === "REPORT-BUILDER" || cleaned === "REPORTBUILDER") return "REPORT_BUILDER";
     const aliases = {
       XLS: "EXCEL", XLSX: "EXCEL", DOC: "WORD", DOCX: "WORD",
       PPT: "POWERPOINT", PPTX: "POWERPOINT", CHART: "CHARTS", GRAPHS: "CHARTS"
@@ -794,7 +800,7 @@
   function updateSuiteVisibility() {
     const canon = canonicalizeProfile(readSmart("f-profile", "f-profile-custom"));
     const toks = new Set(canon ? canon.split(",") : []);
-    const showExcel = canon === "FULL" || canon === "COMPACT" || toks.has("EXCEL") ||
+    const showExcel = canon === "FULL" || canon === "COMPACT" || canon === "REPORT_BUILDER" || toks.has("EXCEL") ||
       $("f-live-sync").value !== "AUTO" ||
       $("f-formula-guard").value !== "literals_only" ||
       Boolean(readSmart("f-max-wb", "f-max-wb-custom")) ||
