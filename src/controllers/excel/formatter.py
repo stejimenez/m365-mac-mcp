@@ -40,6 +40,7 @@ from utils.sheet_layout import (
 )
 from utils.validators import (
     match_sheet_name,
+    normalize_hex_color,
     resolve_sheet_name,
     sanitize_for_json,
     validate_cell_ref,
@@ -754,100 +755,17 @@ class ExcelFormatterMixin:
             "scenarios", "copy_scenarios_from", "apply_scenario",
         ) + style_list_keys
 
-        # Pre-normalize universal aliases (e.g. {"operation": "auto_color_financial_model", "sheet_name": None})
-        # and expand workbook-wide operations (sheet_name=None/"*"/"all") across all worksheets.
-        expanded_ops: List[Dict[str, Any]] = []
-        pending_sheet_orders: List[Tuple[Any, Any]] = []
+        # Pre-normalize universal aliases and expand workbook-wide operations
+        expanded_ops, pending_sheet_orders = self._expand_batch_format_ops(
+            operations,
+            all_sheet_names=all_sheet_names,
+            range_specific_keys=range_specific_keys,
+            sheet_level_flags=sheet_level_flags,
+            known_op_keys=known_op_keys,
+            op_warnings=op_warnings,
+        )
         applied_sheet_order: Optional[List[str]] = None
         applied_active_sheet: Optional[str] = None
-        for raw_op in operations:
-            if not isinstance(raw_op, dict):
-                raise ValueError("Each item in operations must be a JSON object/dict")
-            op = dict(raw_op)
-
-            # Universal alias: {"operation": "auto_color_financial_model" | "auto_fit_columns" | "freeze_panes", ...}
-            op_alias = op.pop("operation", None) or op.pop("action", None)
-            if isinstance(op_alias, str) and op_alias.strip():
-                alias_key = op_alias.strip().lower().replace("-", "_").replace(" ", "_")
-                if alias_key in ("auto_color_financial_model", "auto_color", "wall_street_format"):
-                    op["auto_color_financial_model"] = True
-                elif alias_key in ("auto_fit_columns", "autofit", "auto_fit"):
-                    op["auto_fit_columns"] = True
-                elif alias_key in ("sheet_order", "reorder_sheets", "reorder_worksheets"):
-                    if "order" in op and "sheet_order" not in op:
-                        op["sheet_order"] = op.pop("order")
-                elif alias_key in ("freeze_panes", "freeze"):
-                    raw_sn = op.get("sheet_name")
-                    if (
-                        isinstance(raw_sn, str)
-                        and raw_sn not in all_sheet_names
-                        and re.match(r"^[A-Za-z]{1,3}\d+$", raw_sn.strip())
-                    ):
-                        op["freeze_panes"] = raw_sn.strip()
-                        op["sheet_name"] = None
-                    else:
-                        op["freeze_panes"] = str(op.pop("cell", None) or op.pop("value", None) or "auto")
-                else:
-                    op["operation"] = op_alias  # keep unknown alias so warning surfaces cleanly
-
-            # Workbook-level tab ordering / active-sheet sync (defer mutation until all ops validate)
-            if op.get("sheet_order") is not None or op.get("active_sheet") is not None:
-                wb_sheet_order = op.pop("sheet_order", None)
-                wb_active_sheet = op.pop("active_sheet", None)
-                pending_sheet_orders.append((wb_sheet_order, wb_active_sheet))
-                has_other_work = (
-                    any(op.get(k) is not None for k in range_specific_keys)
-                    or any(op.get(k) is not None for k in sheet_level_flags)
-                )
-                if not has_other_work:
-                    unknown_wb_keys = sorted(k for k in op.keys() if k not in known_op_keys)
-                    if unknown_wb_keys:
-                        op_warnings.append(
-                            f"Workbook sheet_order op: ignored unrecognized keys {unknown_wb_keys}"
-                        )
-                    continue
-
-            req_sheet = self._extract_batch_sheet_name(op)
-            # Extract sheet prefix from embedded 'Sheet!A1:B2' range if sheet_name was omitted
-            if not req_sheet:
-                for rk in ("range", "cells", "cell_range", "range_ref"):
-                    rv = op.get(rk)
-                    if isinstance(rv, str) and "!" in rv and "," not in rv:
-                        sp_raw, cell_part = rv.rsplit("!", 1)
-                        sp = sp_raw
-                        if sp.strip().startswith("'") and sp.strip().endswith("'") and len(sp.strip()) >= 2:
-                            sp_q = sp.strip()
-                            sp = sp_q[1:-1].replace("''", "'")
-                        resolved_sp = match_sheet_name(sp, all_sheet_names)
-                        if resolved_sp:
-                            req_sheet = resolved_sp
-                            op["sheet_name"] = resolved_sp
-                            op[rk] = cell_part.strip()
-                            break
-
-            has_range_specific = any(op.get(k) is not None for k in range_specific_keys)
-            has_sheet_flags = any(op.get(k) is not None for k in sheet_level_flags)
-
-            if req_sheet in (None, "", "*", "all", "ALL"):
-                if has_range_specific and len(all_sheet_names) > 1:
-                    raise ValueError(
-                        f"Multi-sheet workbook requires explicit 'sheet_name' on range formatting ops "
-                        f"(available sheets: {all_sheet_names}). Omit 'sheet_name' ONLY for workbook-wide "
-                        f"flags like {{'auto_color_financial_model': true, 'auto_fit_columns': true}}."
-                    )
-                if has_sheet_flags and not has_range_specific:
-                    for sname in all_sheet_names:
-                        sub = dict(op)
-                        sub["sheet_name"] = sname
-                        expanded_ops.append(sub)
-                    continue
-                if len(all_sheet_names) > 1:
-                    raise ValueError(
-                        f"batch_format_workbook: operation requires explicit 'sheet_name' in multi-sheet workbook "
-                        f"(available sheets: {all_sheet_names}). Omit 'sheet_name' ONLY for workbook-wide "
-                        f"flags like {{'auto_color_financial_model': true, 'auto_fit_columns': true, 'freeze_panes': 'auto'}}."
-                    )
-            expanded_ops.append(op)
 
         for wb_sheet_order, wb_active_sheet in pending_sheet_orders:
             applied_sheet_order, applied_active_sheet = self._apply_sheet_order(
@@ -1398,119 +1316,10 @@ class ExcelFormatterMixin:
                 )
 
             # Floating worksheet image cloning (fixed-size AbsoluteAnchor by default + SHA-256 deduplication)
-            images_cloned = 0
-            images_skipped_dups = 0
             raw_clone = op.get("clone_images_from") if op.get("clone_images_from") is not None else op.get("copy_images_from")
-            if raw_clone is not None:
-                clone_specs = raw_clone if isinstance(raw_clone, list) else [raw_clone]
-                for cspec in clone_specs:
-                    if isinstance(cspec, str):
-                        src_name = cspec
-                        img_indices = None
-                        anchor_override = None
-                        anchor_mode = "absolute"
-                        x_px = None
-                        y_px = None
-                        width_px = None
-                        height_px = None
-                        replace_existing = False
-                        deduplicate = True
-                    elif isinstance(cspec, dict):
-                        src_name = cspec.get("source_sheet") or cspec.get("sheet_name") or cspec.get("sheet")
-                        if not src_name:
-                            raise ValueError("clone_images_from dict requires 'source_sheet'")
-                        img_indices = cspec.get("image_indices")
-                        if img_indices is None and cspec.get("image_index") is not None:
-                            img_indices = [int(cspec["image_index"])]
-                        anchor_override = cspec.get("anchor") or cspec.get("target_cell")
-                        anchor_mode = str(cspec.get("anchor_mode") or ("one_cell" if anchor_override else "absolute")).strip().lower()
-                        x_px = cspec.get("x_px")
-                        y_px = cspec.get("y_px")
-                        width_px = cspec.get("width_px")
-                        height_px = cspec.get("height_px")
-                        replace_existing = bool(cspec.get("replace_images", cspec.get("replace_existing", False)))
-                        deduplicate = bool(cspec.get("deduplicate", True))
-                    else:
-                        raise ValueError("clone_images_from must be a source sheet name, dict, or list of dicts")
-
-                    src_ws = self._get_sheet(entry, str(src_name))
-                    if src_ws is ws:
-                        continue
-                    src_images = list(getattr(src_ws, "_images", []) or [])
-                    if not src_images:
-                        op_warnings.append(f"clone_images_from: source sheet '{src_ws.title}' has no images.")
-                        continue
-                    if replace_existing:
-                        ws._images.clear()
-                    existing_hashes: set[str] = set()
-                    if deduplicate and ws._images:
-                        for ex_im in ws._images:
-                            existing_hashes.add(hashlib.sha256(self._safe_image_bytes(ex_im)).hexdigest())
-
-                    selected = (
-                        [src_images[i] for i in img_indices if 0 <= int(i) < len(src_images)]
-                        if img_indices is not None
-                        else src_images
-                    )
-                    for src_img in selected:
-                        img_bytes = self._safe_image_bytes(src_img)
-                        img_hash = hashlib.sha256(img_bytes).hexdigest()
-                        if deduplicate and img_hash in existing_hashes:
-                            images_skipped_dups += 1
-                            continue
-
-                        x_emu, y_emu, cx_emu, cy_emu = self._compute_image_abs_geometry(src_ws, src_img)
-                        nat_w = float(getattr(src_img, "width", 0) or 1)
-                        nat_h = float(getattr(src_img, "height", 0) or 1)
-                        if width_px is not None and height_px is not None:
-                            cx_emu = int(pixels_to_EMU(float(width_px)))
-                            cy_emu = int(pixels_to_EMU(float(height_px)))
-                        elif width_px is not None:
-                            w_f = float(width_px)
-                            cx_emu = int(pixels_to_EMU(w_f))
-                            cy_emu = int(pixels_to_EMU(w_f * (nat_h / nat_w)))
-                        elif height_px is not None:
-                            h_f = float(height_px)
-                            cy_emu = int(pixels_to_EMU(h_f))
-                            cx_emu = int(pixels_to_EMU(h_f * (nat_w / nat_h)))
-                        if x_px is not None:
-                            x_emu = int(pixels_to_EMU(float(x_px)))
-                        if y_px is not None:
-                            y_emu = int(pixels_to_EMU(float(y_px)))
-
-                        cloned = OpenpyxlImage(io.BytesIO(img_bytes))
-                        cloned.width = src_img.width
-                        cloned.height = src_img.height
-
-                        if anchor_mode == "two_cell" and not anchor_override:
-                            cloned.anchor = deepcopy(src_img.anchor)
-                            ws.add_image(cloned)
-                        elif anchor_mode == "one_cell" or anchor_override:
-                            if anchor_override:
-                                c_let, r_num = coordinate_from_string(validate_cell_ref(str(anchor_override)))
-                                marker = AnchorMarker(
-                                    col=column_index_from_string(c_let) - 1,
-                                    colOff=0,
-                                    row=r_num - 1,
-                                    rowOff=0,
-                                )
-                            else:
-                                src_frm = getattr(src_img.anchor, "_from", None)
-                                marker = deepcopy(src_frm) if src_frm is not None else AnchorMarker(col=0, colOff=0, row=0, rowOff=0)
-                            cloned.anchor = OneCellAnchor(
-                                _from=marker,
-                                ext=XDRPositiveSize2D(cx=max(1, int(cx_emu)), cy=max(1, int(cy_emu))),
-                            )
-                            ws.add_image(cloned)
-                        else:
-                            # Default: AbsoluteAnchor locks exact pixel (x, y) & size (cx, cy) independent of column widths
-                            cloned.anchor = AbsoluteAnchor(
-                                pos=XDRPoint2D(x=max(0, int(x_emu)), y=max(0, int(y_emu))),
-                                ext=XDRPositiveSize2D(cx=max(1, int(cx_emu)), cy=max(1, int(cy_emu))),
-                            )
-                            ws.add_image(cloned)
-                        existing_hashes.add(img_hash)
-                        images_cloned += 1
+            images_cloned, images_skipped_dups = self._apply_batch_image_clones(
+                entry, ws, raw_clone, op_warnings
+            )
 
             if "show_gridlines" in op and op["show_gridlines"] is not None:
                 ws.views.sheetView[0].showGridLines = bool(op["show_gridlines"])
@@ -1562,108 +1371,9 @@ class ExcelFormatterMixin:
                     ws.print_options.horizontalCentered = bool(raw_ps["center_horizontally"])
 
             # Conditional formatting rules (cell_is, contains_text, formula, color_scale, data_bar)
-            cf_applied = 0
-            for raw_cf_spec in (op.get("conditional_formatting") or []):
-                if not isinstance(raw_cf_spec, dict):
-                    raise ValueError("Each conditional_formatting entry must be a dict")
-                cf_spec = dict(raw_cf_spec)
-                # Normalize nested shorthand specs like {"range": "L94:AY94", "cell_is": {"operator": "notEqual", "formula": 0, ...}}
-                for nested_cf_type in ("cell_is", "contains_text", "formula", "color_scale", "data_bar"):
-                    if isinstance(cf_spec.get(nested_cf_type), dict):
-                        nested_val = cf_spec.pop(nested_cf_type)
-                        cf_spec.setdefault("type", nested_cf_type)
-                        for nk, nv in nested_val.items():
-                            cf_spec.setdefault(nk, nv)
-                        break
-                cf_range = validate_range_ref(str(cf_spec.get("range") or cf_spec.get("cell_range") or ""))
-                cf_type = str(cf_spec.get("type", "cell_is")).strip().lower().replace("-", "_")
-
-                def _build_cf_style(spec: Dict[str, Any]):
-                    merged = dict(spec)
-                    for sub_k in ("style", "formatting"):
-                        if isinstance(spec.get(sub_k), dict):
-                            for sk, sv in spec[sub_k].items():
-                                merged.setdefault(sk, sv)
-                    font_sub = merged.get("font") if isinstance(merged.get("font"), dict) else {}
-                    fill_sub = merged.get("fill") if isinstance(merged.get("fill"), dict) else {}
-                    f_color = self._normalize_hex_color(
-                        merged.get("font_color") or font_sub.get("color") or merged.get("color")
-                    )
-                    b_color = self._normalize_hex_color(
-                        merged.get("bg_color")
-                        or merged.get("fill_color")
-                        or fill_sub.get("bg_color")
-                        or fill_sub.get("fg_color")
-                        or fill_sub.get("color")
-                        or (merged.get("fill") if isinstance(merged.get("fill"), str) else None)
-                    )
-                    has_bold = ("bold" in merged) or ("bold" in font_sub)
-                    has_italic = ("italic" in merged) or ("italic" in font_sub)
-                    bold_v = bool(merged["bold"]) if "bold" in merged else (bool(font_sub["bold"]) if "bold" in font_sub else None)
-                    italic_v = bool(merged["italic"]) if "italic" in merged else (bool(font_sub["italic"]) if "italic" in font_sub else None)
-                    cf_font = (
-                        Font(
-                            color=f_color,
-                            bold=bold_v,
-                            italic=italic_v,
-                        )
-                        if (f_color or has_bold or has_italic)
-                        else None
-                    )
-                    cf_fill = (
-                        PatternFill(start_color=b_color, end_color=b_color, fill_type="solid")
-                        if b_color
-                        else None
-                    )
-                    return cf_font, cf_fill
-
-                if cf_type == "color_scale":
-                    min_c = self._normalize_hex_color(cf_spec.get("min_color") or "#F8696B") or "F8696B"
-                    max_c = self._normalize_hex_color(cf_spec.get("max_color") or "#63BE7B") or "63BE7B"
-                    mid_c = self._normalize_hex_color(cf_spec.get("mid_color")) if cf_spec.get("mid_color") else None
-                    if mid_c:
-                        rule_obj = ColorScaleRule(
-                            start_type="min", start_color=min_c,
-                            mid_type="percentile", mid_value=50, mid_color=mid_c,
-                            end_type="max", end_color=max_c,
-                        )
-                    else:
-                        rule_obj = ColorScaleRule(
-                            start_type="min", start_color=min_c,
-                            end_type="max", end_color=max_c,
-                        )
-                elif cf_type == "data_bar":
-                    bar_c = self._normalize_hex_color(cf_spec.get("color") or cf_spec.get("bg_color") or "#638EC6") or "638EC6"
-                    rule_obj = DataBarRule(start_type="min", end_type="max", color=bar_c)
-                elif cf_type in ("contains_text", "text"):
-                    needle = str(cf_spec.get("text") or cf_spec.get("value") or "").replace('"', '""')
-                    if not needle:
-                        raise ValueError("contains_text conditional_formatting requires 'text'")
-                    top_left = cf_range.split(":")[0]
-                    cf_font, cf_fill = _build_cf_style(cf_spec)
-                    rule_obj = FormulaRule(
-                        formula=[f'ISNUMBER(SEARCH("{needle}",{top_left}))'],
-                        font=cf_font,
-                        fill=cf_fill,
-                    )
-                elif cf_type == "formula":
-                    raw_f = cf_spec.get("formula")
-                    if not raw_f:
-                        raise ValueError("formula conditional_formatting requires 'formula'")
-                    f_list = [str(x).lstrip("=") for x in (raw_f if isinstance(raw_f, list) else [raw_f])]
-                    cf_font, cf_fill = _build_cf_style(cf_spec)
-                    rule_obj = FormulaRule(formula=f_list, font=cf_font, fill=cf_fill)
-                else:
-                    op_name = str(cf_spec.get("operator") or "lessThan")
-                    raw_f = cf_spec.get("formula", cf_spec.get("value"))
-                    if raw_f is None:
-                        raise ValueError("cell_is conditional_formatting requires 'formula' or 'value'")
-                    f_list = [str(x) for x in (raw_f if isinstance(raw_f, list) else [raw_f])]
-                    cf_font, cf_fill = _build_cf_style(cf_spec)
-                    rule_obj = CellIsRule(operator=op_name, formula=f_list, font=cf_font, fill=cf_fill)
-
-                ws.conditional_formatting.add(cf_range, rule_obj)
-                cf_applied += 1
+            cf_applied = self._apply_batch_conditional_formatting(
+                ws, op.get("conditional_formatting") or []
+            )
 
             comments_updated = 0
             comments_deleted = 0
@@ -1779,6 +1489,326 @@ class ExcelFormatterMixin:
         if op_warnings:
             out["warnings"] = op_warnings
         return sanitize_for_json(out), sheets_modified
+
+    def _expand_batch_format_ops(
+        self,
+        operations: List[Dict[str, Any]],
+        *,
+        all_sheet_names: List[str],
+        range_specific_keys: Tuple[str, ...],
+        sheet_level_flags: Tuple[str, ...],
+        known_op_keys: set[str],
+        op_warnings: List[str],
+    ) -> Tuple[List[Dict[str, Any]], List[Tuple[Any, Any]]]:
+        """Normalize universal op aliases, extract workbook-level sheet_order ops, and expand workbook-wide flags."""
+        expanded_ops: List[Dict[str, Any]] = []
+        pending_sheet_orders: List[Tuple[Any, Any]] = []
+        for raw_op in operations:
+            if not isinstance(raw_op, dict):
+                raise ValueError("Each item in operations must be a JSON object/dict")
+            op = dict(raw_op)
+
+            op_alias = op.pop("operation", None) or op.pop("action", None)
+            if isinstance(op_alias, str) and op_alias.strip():
+                alias_key = op_alias.strip().lower().replace("-", "_").replace(" ", "_")
+                if alias_key in ("auto_color_financial_model", "auto_color", "wall_street_format"):
+                    op["auto_color_financial_model"] = True
+                elif alias_key in ("auto_fit_columns", "autofit", "auto_fit"):
+                    op["auto_fit_columns"] = True
+                elif alias_key in ("sheet_order", "reorder_sheets", "reorder_worksheets"):
+                    if "order" in op and "sheet_order" not in op:
+                        op["sheet_order"] = op.pop("order")
+                elif alias_key in ("freeze_panes", "freeze"):
+                    raw_sn = op.get("sheet_name")
+                    if (
+                        isinstance(raw_sn, str)
+                        and raw_sn not in all_sheet_names
+                        and re.match(r"^[A-Za-z]{1,3}\d+$", raw_sn.strip())
+                    ):
+                        op["freeze_panes"] = raw_sn.strip()
+                        op["sheet_name"] = None
+                    else:
+                        op["freeze_panes"] = str(op.pop("cell", None) or op.pop("value", None) or "auto")
+                else:
+                    op["operation"] = op_alias
+
+            if op.get("sheet_order") is not None or op.get("active_sheet") is not None:
+                wb_sheet_order = op.pop("sheet_order", None)
+                wb_active_sheet = op.pop("active_sheet", None)
+                pending_sheet_orders.append((wb_sheet_order, wb_active_sheet))
+                has_other_work = (
+                    any(op.get(k) is not None for k in range_specific_keys)
+                    or any(op.get(k) is not None for k in sheet_level_flags)
+                )
+                if not has_other_work:
+                    unknown_wb_keys = sorted(k for k in op.keys() if k not in known_op_keys)
+                    if unknown_wb_keys:
+                        op_warnings.append(
+                            f"Workbook sheet_order op: ignored unrecognized keys {unknown_wb_keys}"
+                        )
+                    continue
+
+            req_sheet = self._extract_batch_sheet_name(op)
+            if not req_sheet:
+                for rk in ("range", "cells", "cell_range", "range_ref"):
+                    rv = op.get(rk)
+                    if isinstance(rv, str) and "!" in rv and "," not in rv:
+                        sp_raw, cell_part = rv.rsplit("!", 1)
+                        sp = sp_raw
+                        if sp.strip().startswith("'") and sp.strip().endswith("'") and len(sp.strip()) >= 2:
+                            sp_q = sp.strip()
+                            sp = sp_q[1:-1].replace("''", "'")
+                        resolved_sp = match_sheet_name(sp, all_sheet_names)
+                        if resolved_sp:
+                            req_sheet = resolved_sp
+                            op["sheet_name"] = resolved_sp
+                            op[rk] = cell_part.strip()
+                            break
+
+            has_range_specific = any(op.get(k) is not None for k in range_specific_keys)
+            has_sheet_flags = any(op.get(k) is not None for k in sheet_level_flags)
+
+            if req_sheet in (None, "", "*", "all", "ALL"):
+                if has_range_specific and len(all_sheet_names) > 1:
+                    raise ValueError(
+                        f"Multi-sheet workbook requires explicit 'sheet_name' on range formatting ops "
+                        f"(available sheets: {all_sheet_names}). Omit 'sheet_name' ONLY for workbook-wide "
+                        f"flags like {{'auto_color_financial_model': true, 'auto_fit_columns': true}}."
+                    )
+                if has_sheet_flags and not has_range_specific:
+                    for sname in all_sheet_names:
+                        sub = dict(op)
+                        sub["sheet_name"] = sname
+                        expanded_ops.append(sub)
+                    continue
+                if len(all_sheet_names) > 1:
+                    raise ValueError(
+                        f"batch_format_workbook: operation requires explicit 'sheet_name' in multi-sheet workbook "
+                        f"(available sheets: {all_sheet_names}). Omit 'sheet_name' ONLY for workbook-wide "
+                        f"flags like {{'auto_color_financial_model': true, 'auto_fit_columns': true, 'freeze_panes': 'auto'}}."
+                    )
+            expanded_ops.append(op)
+        return expanded_ops, pending_sheet_orders
+
+    def _apply_batch_image_clones(
+        self,
+        entry: Dict[str, Any],
+        ws: Any,
+        raw_clone: Any,
+        op_warnings: List[str],
+    ) -> Tuple[int, int]:
+        """Clone floating worksheet images with SHA-256 deduplication and anchor preservation."""
+        images_cloned = 0
+        images_skipped_dups = 0
+        if raw_clone is None:
+            return images_cloned, images_skipped_dups
+        clone_specs = raw_clone if isinstance(raw_clone, list) else [raw_clone]
+        for cspec in clone_specs:
+            if isinstance(cspec, str):
+                src_name = cspec
+                img_indices = None
+                anchor_override = None
+                anchor_mode = "absolute"
+                x_px = y_px = width_px = height_px = None
+                replace_existing = False
+                deduplicate = True
+            elif isinstance(cspec, dict):
+                src_name = cspec.get("source_sheet") or cspec.get("sheet_name") or cspec.get("sheet")
+                if not src_name:
+                    raise ValueError("clone_images_from dict requires 'source_sheet'")
+                img_indices = cspec.get("image_indices")
+                if img_indices is None and cspec.get("image_index") is not None:
+                    img_indices = [int(cspec["image_index"])]
+                anchor_override = cspec.get("anchor") or cspec.get("target_cell")
+                anchor_mode = str(cspec.get("anchor_mode") or ("one_cell" if anchor_override else "absolute")).strip().lower()
+                x_px = cspec.get("x_px")
+                y_px = cspec.get("y_px")
+                width_px = cspec.get("width_px")
+                height_px = cspec.get("height_px")
+                replace_existing = bool(cspec.get("replace_images", cspec.get("replace_existing", False)))
+                deduplicate = bool(cspec.get("deduplicate", True))
+            else:
+                raise ValueError("clone_images_from must be a source sheet name, dict, or list of dicts")
+
+            src_ws = self._get_sheet(entry, str(src_name))
+            if src_ws is ws:
+                continue
+            src_images = list(getattr(src_ws, "_images", []) or [])
+            if not src_images:
+                op_warnings.append(f"clone_images_from: source sheet '{src_ws.title}' has no images.")
+                continue
+            if replace_existing:
+                ws._images.clear()
+            existing_hashes: set[str] = set()
+            if deduplicate and ws._images:
+                for ex_im in ws._images:
+                    existing_hashes.add(hashlib.sha256(self._safe_image_bytes(ex_im)).hexdigest())
+
+            selected = (
+                [src_images[i] for i in img_indices if 0 <= int(i) < len(src_images)]
+                if img_indices is not None
+                else src_images
+            )
+            for src_img in selected:
+                img_bytes = self._safe_image_bytes(src_img)
+                img_hash = hashlib.sha256(img_bytes).hexdigest()
+                if deduplicate and img_hash in existing_hashes:
+                    images_skipped_dups += 1
+                    continue
+
+                x_emu, y_emu, cx_emu, cy_emu = self._compute_image_abs_geometry(src_ws, src_img)
+                nat_w = float(getattr(src_img, "width", 0) or 1)
+                nat_h = float(getattr(src_img, "height", 0) or 1)
+                if width_px is not None and height_px is not None:
+                    cx_emu = int(pixels_to_EMU(float(width_px)))
+                    cy_emu = int(pixels_to_EMU(float(height_px)))
+                elif width_px is not None:
+                    w_f = float(width_px)
+                    cx_emu = int(pixels_to_EMU(w_f))
+                    cy_emu = int(pixels_to_EMU(w_f * (nat_h / nat_w)))
+                elif height_px is not None:
+                    h_f = float(height_px)
+                    cy_emu = int(pixels_to_EMU(h_f))
+                    cx_emu = int(pixels_to_EMU(h_f * (nat_w / nat_h)))
+                if x_px is not None:
+                    x_emu = int(pixels_to_EMU(float(x_px)))
+                if y_px is not None:
+                    y_emu = int(pixels_to_EMU(float(y_px)))
+
+                cloned = OpenpyxlImage(io.BytesIO(img_bytes))
+                cloned.width = src_img.width
+                cloned.height = src_img.height
+
+                if anchor_mode == "two_cell" and not anchor_override:
+                    cloned.anchor = deepcopy(src_img.anchor)
+                    ws.add_image(cloned)
+                elif anchor_mode == "one_cell" or anchor_override:
+                    if anchor_override:
+                        c_let, r_num = coordinate_from_string(validate_cell_ref(str(anchor_override)))
+                        marker = AnchorMarker(
+                            col=column_index_from_string(c_let) - 1,
+                            colOff=0,
+                            row=r_num - 1,
+                            rowOff=0,
+                        )
+                    else:
+                        src_frm = getattr(src_img.anchor, "_from", None)
+                        marker = deepcopy(src_frm) if src_frm is not None else AnchorMarker(col=0, colOff=0, row=0, rowOff=0)
+                    cloned.anchor = OneCellAnchor(
+                        _from=marker,
+                        ext=XDRPositiveSize2D(cx=max(1, int(cx_emu)), cy=max(1, int(cy_emu))),
+                    )
+                    ws.add_image(cloned)
+                else:
+                    cloned.anchor = AbsoluteAnchor(
+                        pos=XDRPoint2D(x=max(0, int(x_emu)), y=max(0, int(y_emu))),
+                        ext=XDRPositiveSize2D(cx=max(1, int(cx_emu)), cy=max(1, int(cy_emu))),
+                    )
+                    ws.add_image(cloned)
+                existing_hashes.add(img_hash)
+                images_cloned += 1
+        return images_cloned, images_skipped_dups
+
+    def _apply_batch_conditional_formatting(self, ws: Any, cf_specs: List[Any]) -> int:
+        """Apply conditional formatting rules (cell_is, contains_text, formula, color_scale, data_bar)."""
+        cf_applied = 0
+        for raw_cf_spec in cf_specs:
+            if not isinstance(raw_cf_spec, dict):
+                raise ValueError("Each conditional_formatting entry must be a dict")
+            cf_spec = dict(raw_cf_spec)
+            for nested_cf_type in ("cell_is", "contains_text", "formula", "color_scale", "data_bar"):
+                if isinstance(cf_spec.get(nested_cf_type), dict):
+                    nested_val = cf_spec.pop(nested_cf_type)
+                    cf_spec.setdefault("type", nested_cf_type)
+                    for nk, nv in nested_val.items():
+                        cf_spec.setdefault(nk, nv)
+                    break
+            cf_range = validate_range_ref(str(cf_spec.get("range") or cf_spec.get("cell_range") or ""))
+            cf_type = str(cf_spec.get("type", "cell_is")).strip().lower().replace("-", "_")
+
+            def _build_cf_style(spec: Dict[str, Any]):
+                merged = dict(spec)
+                for sub_k in ("style", "formatting"):
+                    if isinstance(spec.get(sub_k), dict):
+                        for sk, sv in spec[sub_k].items():
+                            merged.setdefault(sk, sv)
+                font_sub = merged.get("font") if isinstance(merged.get("font"), dict) else {}
+                fill_sub = merged.get("fill") if isinstance(merged.get("fill"), dict) else {}
+                f_color = self._normalize_hex_color(
+                    merged.get("font_color") or font_sub.get("color") or merged.get("color")
+                )
+                b_color = self._normalize_hex_color(
+                    merged.get("bg_color")
+                    or merged.get("fill_color")
+                    or fill_sub.get("bg_color")
+                    or fill_sub.get("fg_color")
+                    or fill_sub.get("color")
+                    or (merged.get("fill") if isinstance(merged.get("fill"), str) else None)
+                )
+                has_bold = ("bold" in merged) or ("bold" in font_sub)
+                has_italic = ("italic" in merged) or ("italic" in font_sub)
+                bold_v = bool(merged["bold"]) if "bold" in merged else (bool(font_sub["bold"]) if "bold" in font_sub else None)
+                italic_v = bool(merged["italic"]) if "italic" in merged else (bool(font_sub["italic"]) if "italic" in font_sub else None)
+                cf_font = (
+                    Font(color=f_color, bold=bold_v, italic=italic_v)
+                    if (f_color or has_bold or has_italic)
+                    else None
+                )
+                cf_fill = (
+                    PatternFill(start_color=b_color, end_color=b_color, fill_type="solid")
+                    if b_color
+                    else None
+                )
+                return cf_font, cf_fill
+
+            if cf_type == "color_scale":
+                min_c = self._normalize_hex_color(cf_spec.get("min_color") or "#F8696B") or "F8696B"
+                max_c = self._normalize_hex_color(cf_spec.get("max_color") or "#63BE7B") or "63BE7B"
+                mid_c = self._normalize_hex_color(cf_spec.get("mid_color")) if cf_spec.get("mid_color") else None
+                if mid_c:
+                    rule_obj = ColorScaleRule(
+                        start_type="min", start_color=min_c,
+                        mid_type="percentile", mid_value=50, mid_color=mid_c,
+                        end_type="max", end_color=max_c,
+                    )
+                else:
+                    rule_obj = ColorScaleRule(
+                        start_type="min", start_color=min_c,
+                        end_type="max", end_color=max_c,
+                    )
+            elif cf_type == "data_bar":
+                bar_c = self._normalize_hex_color(cf_spec.get("color") or cf_spec.get("bg_color") or "#638EC6") or "638EC6"
+                rule_obj = DataBarRule(start_type="min", end_type="max", color=bar_c)
+            elif cf_type in ("contains_text", "text"):
+                needle = str(cf_spec.get("text") or cf_spec.get("value") or "").replace('"', '""')
+                if not needle:
+                    raise ValueError("contains_text conditional_formatting requires 'text'")
+                top_left = cf_range.split(":")[0]
+                cf_font, cf_fill = _build_cf_style(cf_spec)
+                rule_obj = FormulaRule(
+                    formula=[f'ISNUMBER(SEARCH("{needle}",{top_left}))'],
+                    font=cf_font,
+                    fill=cf_fill,
+                )
+            elif cf_type == "formula":
+                raw_f = cf_spec.get("formula")
+                if not raw_f:
+                    raise ValueError("formula conditional_formatting requires 'formula'")
+                f_list = [str(x).lstrip("=") for x in (raw_f if isinstance(raw_f, list) else [raw_f])]
+                cf_font, cf_fill = _build_cf_style(cf_spec)
+                rule_obj = FormulaRule(formula=f_list, font=cf_font, fill=cf_fill)
+            else:
+                op_name = str(cf_spec.get("operator") or "lessThan")
+                raw_f = cf_spec.get("formula", cf_spec.get("value"))
+                if raw_f is None:
+                    raise ValueError("cell_is conditional_formatting requires 'formula' or 'value'")
+                f_list = [str(x) for x in (raw_f if isinstance(raw_f, list) else [raw_f])]
+                cf_font, cf_fill = _build_cf_style(cf_spec)
+                rule_obj = CellIsRule(operator=op_name, formula=f_list, font=cf_font, fill=cf_fill)
+
+            ws.conditional_formatting.add(cf_range, rule_obj)
+            cf_applied += 1
+        return cf_applied
 
     async def list_cell_styles(self, workbook_id: str) -> Dict[str, Any]:
         """List workbook named styles and built-in Excel financial-model style presets."""
@@ -1899,15 +1929,10 @@ class ExcelFormatterMixin:
     @staticmethod
     def _normalize_hex_color(color: Any) -> Optional[str]:
         """Normalize a hex color string ('#1F4E79', '1f4e79', 'FF1F4E79') for openpyxl."""
-        if color is None:
-            return None
-        raw = str(color).strip().lstrip("#").upper()
-        if len(raw) == 3 and all(ch in "0123456789ABCDEF" for ch in raw):
-            return "".join(ch * 2 for ch in raw)
-        if len(raw) in (6, 8) and all(ch in "0123456789ABCDEF" for ch in raw):
-            return raw
-        logger.warning(f"Ignoring invalid hex color: '{color}'")
-        return None
+        res = normalize_hex_color(color, allow_argb=True)
+        if color is not None and res is None:
+            logger.warning(f"Ignoring invalid hex color: '{color}'")
+        return res
 
     @classmethod
     def _make_side(cls, spec: Any, default_color: str = "000000") -> Side:

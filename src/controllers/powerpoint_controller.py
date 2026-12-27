@@ -30,6 +30,7 @@ from utils.validators import (
     assert_safe_write_path,
     atomic_save_via_temp,
     normalize_bcp47_language,
+    normalize_hex_color,
     resolve_file_path,
 )
 
@@ -534,11 +535,7 @@ class PowerPointController(HandleLockMixin):
 
     @staticmethod
     def _parse_rgb(raw: Any, fallback: str = "1F4E79") -> RGBColor:
-        s = str(raw or fallback).strip().lstrip("#").upper()
-        if len(s) == 3 and re.fullmatch(r"[0-9A-F]{3}", s):
-            s = "".join(ch * 2 for ch in s)
-        if len(s) != 6 or not re.fullmatch(r"[0-9A-F]{6}", s):
-            s = fallback
+        s = normalize_hex_color(raw) or fallback
         return RGBColor(int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16))
 
     async def save_presentation(

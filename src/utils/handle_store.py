@@ -95,7 +95,7 @@ class HandleLockMixin:
                 ),
                 None,
             )
-            if evict_id is None:
+            if evict_id is None and self._current_session_id() is None:
                 evict_id = next(
                     (hid for hid, entry in store.items() if not entry.get("dirty")),
                     None,

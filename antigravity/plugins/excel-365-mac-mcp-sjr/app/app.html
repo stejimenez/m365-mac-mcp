@@ -368,6 +368,17 @@
             <select id="f-blocked-dirs"></select>
             <input id="f-blocked-dirs-custom" class="custom-input" type="text" placeholder="~/FolderA:~/FolderB" hidden/>
           </div>
+
+          <div class="field">
+            <label for="f-tool-manifest"><span>Pinned Tool Manifest</span><span class="env-code">M365_MCP_TOOL_MANIFEST</span></label>
+            <select id="f-tool-manifest"></select>
+            <input id="f-tool-manifest-custom" class="custom-input" type="text" placeholder="/path/to/tool_manifest.json" hidden/>
+          </div>
+          <div class="field">
+            <label for="f-allowed-clients"><span>Allowed MCP Clients</span><span class="env-code">M365_MCP_ALLOWED_CLIENTS</span></label>
+            <select id="f-allowed-clients"></select>
+            <input id="f-allowed-clients-custom" class="custom-input" type="text" placeholder="antigravity,bionic" hidden/>
+          </div>
         </div>
       </details>
 
@@ -459,7 +470,7 @@
 
   const PROTOCOL_VERSION = "2026-01-26";
   const RAW_VERSION = "{{VERSION}}";
-  const APP_VERSION = RAW_VERSION.indexOf("VERSION") === -1 ? RAW_VERSION : "3.6.4";
+  const APP_VERSION = RAW_VERSION.indexOf("VERSION") === -1 ? RAW_VERSION : "3.6.5";
   const CUSTOM_SENTINEL = "__custom__";
 
   const TOOL_COUNTS = {
@@ -1171,6 +1182,13 @@
       ["", `Default (${d.defaultTemplateProfilesFile || "~/.gemini/config/m365_template_profiles.json"})`]
     ];
 
+    const manifestOpts = [["", "Unset (Runtime Lock Only)"]];
+    const allowedClientsOpts = [
+      ["", "Any Local Client (Unset)"],
+      ["antigravity", "Antigravity Only"],
+      ["antigravity,bionic", "Antigravity + Bionic"]
+    ];
+
     const srv = state.server || {};
     loadedProfilesFile = srv.M365_MCP_TEMPLATE_PROFILES_FILE || "";
     installed = Boolean(srv.installed);
@@ -1199,7 +1217,13 @@
     populateSmart("f-temp-dir", "f-temp-dir-custom", tempOpts, srv.M365_MCP_TEMP_DIR || "", "Custom directory...");
     populateSmart("f-output-dir", "f-output-dir-custom", outOpts, srv.M365_MCP_OUTPUT_DIR || "", "Custom directory...");
     populateSmart("f-blocked-dirs", "f-blocked-dirs-custom", blockedOpts, srv.M365_MCP_BLOCKED_DIRS || "", "Custom colon-separated paths...");
+    populateSmart("f-tool-manifest", "f-tool-manifest-custom", manifestOpts, srv.M365_MCP_TOOL_MANIFEST || "", "Path to pinned tool_manifest.json...");
+    populateSmart("f-allowed-clients", "f-allowed-clients-custom", allowedClientsOpts, srv.M365_MCP_ALLOWED_CLIENTS || "", "Comma-separated MCP client names...");
     populateSmart("f-profiles-file", "f-profiles-file-custom", profilesFileOpts, srv.M365_MCP_TEMPLATE_PROFILES_FILE || "", "Custom profiles .json path...");
+
+    if (Array.isArray(state.securityWarnings) && state.securityWarnings.length > 0) {
+      setStatus("error", "Security alert: " + state.securityWarnings.map((w) => w.detail).join(" | "));
+    }
 
     if (state.templateProfiles) applyTemplateProfilesState(state.templateProfiles);
 
@@ -1265,7 +1289,9 @@
         M365_MCP_TEMPLATE_PROFILES_FILE: readSmart("f-profiles-file", "f-profiles-file-custom"),
         M365_MCP_TEMP_DIR: readSmart("f-temp-dir", "f-temp-dir-custom"),
         M365_MCP_OUTPUT_DIR: readSmart("f-output-dir", "f-output-dir-custom"),
-        M365_MCP_BLOCKED_DIRS: readSmart("f-blocked-dirs", "f-blocked-dirs-custom")
+        M365_MCP_BLOCKED_DIRS: readSmart("f-blocked-dirs", "f-blocked-dirs-custom"),
+        M365_MCP_TOOL_MANIFEST: readSmart("f-tool-manifest", "f-tool-manifest-custom"),
+        M365_MCP_ALLOWED_CLIENTS: readSmart("f-allowed-clients", "f-allowed-clients-custom")
       };
       const res = await app.callServerTool({ name: "save_excel_mcp_settings", arguments: { settings } });
       const sc = (res && res.structuredContent) || {};

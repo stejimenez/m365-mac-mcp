@@ -4,9 +4,7 @@ from __future__ import annotations
 
 import copy
 import io
-import os
 import re
-import uuid
 import warnings
 import xml.etree.ElementTree as ET
 import zipfile
@@ -444,6 +442,58 @@ def _splice_scenarios_into_sheet_xml(sheet_bytes: bytes, scenarios_bytes: bytes)
     return cleaned
 
 
+def collect_scenarios_patches(
+    zin: zipfile.ZipFile,
+    wb: Any,
+    scenarios_by_sheet: Optional[Dict[str, Dict[str, Any]]],
+    replacements: Dict[str, bytes],
+) -> None:
+    """Collect lossless, numFmtId-remapped <scenarios> XML patches into `replacements`."""
+    if not scenarios_by_sheet:
+        return
+    active_titles = {ws.title for ws in wb.worksheets}
+    live_scenarios = {
+        title: st
+        for title, st in scenarios_by_sheet.items()
+        if title in active_titles and st and st.get("scenarios")
+    }
+    if not live_scenarios:
+        return
+
+    names = set(zin.namelist())
+    styles_bytes = replacements.get("xl/styles.xml")
+    if styles_bytes is None:
+        styles_bytes = zin.read("xl/styles.xml") if "xl/styles.xml" in names else b""
+    id_to_code = _parse_styles_numfmts(styles_bytes)
+    # Prefer custom IDs (>=164) on exact match, then built-ins
+    code_to_id: Dict[str, int] = {}
+    for nid, code in sorted(id_to_code.items(), key=lambda kv: (0 if kv[0] < 164 else 1, kv[0])):
+        if code not in code_to_id or nid >= 164:
+            code_to_id[code] = nid
+    max_existing_id = max((nid for nid in id_to_code if nid >= 164), default=163)
+    next_custom_id_box = [max_existing_id + 1]
+    added_numfmts: List[Tuple[int, str]] = []
+
+    sheet_paths = _map_sheet_titles_to_zip_parts(zin)
+    any_patched = False
+    for title, st in live_scenarios.items():
+        sheet_part = sheet_paths.get(title)
+        if not sheet_part or sheet_part not in names:
+            continue
+        scen_bytes = _build_scenarios_xml_bytes(
+            st, code_to_id, next_custom_id_box, added_numfmts
+        )
+        if scen_bytes:
+            cur_sheet_bytes = replacements.get(sheet_part)
+            if cur_sheet_bytes is None:
+                cur_sheet_bytes = zin.read(sheet_part)
+            replacements[sheet_part] = _splice_scenarios_into_sheet_xml(cur_sheet_bytes, scen_bytes)
+            any_patched = True
+
+    if any_patched and added_numfmts and styles_bytes:
+        replacements["xl/styles.xml"] = _append_missing_numfmts_to_styles(styles_bytes, added_numfmts)
+
+
 def finalize_saved_scenarios_in_zip(
     xlsx_path: Any,
     wb: Any,
@@ -455,71 +505,12 @@ def finalize_saved_scenarios_in_zip(
     p = Path(xlsx_path)
     if not p.is_file():
         return
-
-    active_titles = {ws.title for ws in wb.worksheets}
-    live_scenarios = {
-        title: st
-        for title, st in scenarios_by_sheet.items()
-        if title in active_titles and st and st.get("scenarios")
-    }
-    if not live_scenarios:
-        return
+    from controllers.excel.comments_ooxml import apply_xlsx_zip_patches
 
     with zipfile.ZipFile(p, "r") as zin:
-        names = set(zin.namelist())
-        styles_bytes = zin.read("xl/styles.xml") if "xl/styles.xml" in names else b""
-        id_to_code = _parse_styles_numfmts(styles_bytes)
-        # Prefer custom IDs (>=164) on exact match, then built-ins
-        code_to_id: Dict[str, int] = {}
-        for nid, code in sorted(id_to_code.items(), key=lambda kv: (0 if kv[0] < 164 else 1, kv[0])):
-            if code not in code_to_id or nid >= 164:
-                code_to_id[code] = nid
-        max_existing_id = max((nid for nid in id_to_code if nid >= 164), default=163)
-        next_custom_id_box = [max_existing_id + 1]
-        added_numfmts: List[Tuple[int, str]] = []
-
-        sheet_paths = _map_sheet_titles_to_zip_parts(zin)
-        patched_sheets: Dict[str, bytes] = {}
-        for title, st in live_scenarios.items():
-            sheet_part = sheet_paths.get(title)
-            if not sheet_part or sheet_part not in names:
-                continue
-            scen_bytes = _build_scenarios_xml_bytes(
-                st, code_to_id, next_custom_id_box, added_numfmts
-            )
-            if scen_bytes:
-                patched_sheets[sheet_part] = _splice_scenarios_into_sheet_xml(
-                    zin.read(sheet_part), scen_bytes
-                )
-
-        if not patched_sheets:
-            return
-
-        new_styles_bytes = (
-            _append_missing_numfmts_to_styles(styles_bytes, added_numfmts)
-            if added_numfmts and styles_bytes
-            else None
-        )
-
-        tmp_path = p.parent / f".{p.name}.scen.{uuid.uuid4().hex[:8]}.tmp"
-        try:
-            with zipfile.ZipFile(tmp_path, "w", zipfile.ZIP_DEFLATED) as zout:
-                for item in zin.infolist():
-                    fname = item.filename
-                    if fname in patched_sheets:
-                        zout.writestr(item, patched_sheets[fname])
-                    elif fname == "xl/styles.xml" and new_styles_bytes is not None:
-                        zout.writestr(item, new_styles_bytes)
-                    else:
-                        zout.writestr(item, zin.read(fname))
-            os.replace(str(tmp_path), str(p))
-        except BaseException:
-            if tmp_path.exists():
-                try:
-                    tmp_path.unlink()
-                except OSError:
-                    pass
-            raise
+        replacements: Dict[str, bytes] = {}
+        collect_scenarios_patches(zin, wb, scenarios_by_sheet, replacements)
+        apply_xlsx_zip_patches(p, zin, replacements)
 
 
 def collect_sheet_scenarios(sheet_state: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:

@@ -19,6 +19,8 @@ from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from lxml import etree
 
+from utils.ooxml_preserve import parse_xml_safe
+
 W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 XML_NS = "http://www.w3.org/XML/1998/namespace"
 BIB_NS = "http://schemas.openxmlformats.org/officeDocument/2006/bibliography"
@@ -659,7 +661,7 @@ def _get_or_create_bibliography_part(doc):
         if rel.reltype == RELATIONSHIP_TYPE.CUSTOM_XML:
             part = rel.target_part
             try:
-                root = etree.fromstring(part.blob)
+                root = parse_xml_safe(part.blob)
                 if root.tag == f"{{{BIB_NS}}}Sources":
                     return part, root
             except Exception:
@@ -832,7 +834,7 @@ def format_citation_placeholder(
     for rel in doc.part.rels.values():
         if rel.reltype == RELATIONSHIP_TYPE.CUSTOM_XML:
             try:
-                root = etree.fromstring(rel.target_part.blob)
+                root = parse_xml_safe(rel.target_part.blob)
                 if root.tag != f"{{{BIB_NS}}}Sources":
                     continue
                 for src_el in root.findall(f"{{{BIB_NS}}}Source"):
@@ -880,7 +882,7 @@ def audit_docx_static(docx_path: Path) -> Dict[str, Any]:
     """Inspect a saved .docx zip for chart axes, consecutive/trailing page breaks, and table/heading guards."""
     chart_axes: List[Dict[str, Any]] = []
     structural_warnings: List[Dict[str, Any]] = []
-    safe_parser = etree.XMLParser(resolve_entities=False, no_network=True)
+    safe_parser = etree.XMLParser(resolve_entities=False, no_network=True, load_dtd=False)
 
     with zipfile.ZipFile(docx_path, "r") as zf:
         names = set(zf.namelist())

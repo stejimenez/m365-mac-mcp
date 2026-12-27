@@ -16,11 +16,16 @@ INIT_WS_PY = ANTIGRAVITY_DIR / "skills" / "sjr-agwsofficeinit" / "scripts" / "in
 
 
 def _load_module(name: str, path: Path):
-    spec = importlib.util.spec_from_file_location(name, path)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
+    prev_dont_write = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        spec = importlib.util.spec_from_file_location(name, path)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+    finally:
+        sys.dont_write_bytecode = prev_dont_write
 
 
 def test_antigravity_folder_anonymization_and_style_compliance():
@@ -105,6 +110,8 @@ def test_antigravity_installer_fresh_preserve_reset_and_uninstall(tmp_path):
     word_cfg_p = cfg_dir / "plugins" / "word-ppt-365-mcp-sjr" / "mcp_config.json"
     skill_md_p = cfg_dir / "skills" / "sjr-agwsofficeinit" / "SKILL.md"
     assert excel_cfg_p.is_file() and word_cfg_p.is_file() and skill_md_p.is_file()
+    assert not list(cfg_dir.rglob("__pycache__")), "Installer must never copy __pycache__ into installed plugins/skills"
+    assert not list(cfg_dir.rglob("*.pyc")), "Installer must never copy .pyc bytecode into installed plugins/skills"
     assert stat.S_IMODE(excel_cfg_p.stat().st_mode) == 0o600
     assert stat.S_IMODE(word_cfg_p.stat().st_mode) == 0o600
 
@@ -198,7 +205,7 @@ def test_sjr_agwsofficeinit_workspace_guards_and_hidden_rule_generation(tmp_path
     assert not (ws_flat / "AGENTS.md").exists()
     assert not (ws_flat / "inputs").exists()
     rule_txt = rule_p.read_text(encoding="utf-8")
-    assert "UNIVERSAL STERLING ENGINE v3.6.4 + FRONTIER" in rule_txt
+    assert "UNIVERSAL STERLING ENGINE v3.6.5 + FRONTIER" in rule_txt
     assert "excel_frontier_diff" in rule_txt
     assert "excel_live_reorder_sheets" in rule_txt
     assert "excel_live_recalc_and_save" in rule_txt
@@ -526,6 +533,9 @@ def test_settings_apps_env_and_profile_drift_guard(tmp_path):
         "M365_MCP_HTTP_PATH",
         "M365_MCP_HTTP_STATELESS",
         "M365_MCP_AUTH_TOKEN",
+        "M365_MCP_JWT_SECRET",
+        "M365_MCP_AUTH_TOKENS_FILE",
+        "M365_MCP_REQUIRE_USER_IDENTITY",
         "M365_MCP_ALLOWED_HOSTS",
         "M365_MCP_ALLOWED_ORIGINS",
         "M365_MCP_ALLOW_UNAUTHENTICATED_REMOTE",

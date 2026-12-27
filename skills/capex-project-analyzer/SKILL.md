@@ -1,10 +1,10 @@
 ---
 name: capex-project-analyzer
-version: 2.3.1K
-description: "[v2.3.1K] IFRS/FASB/SOX CapEx workbook (NPV, IRR, MIRR, Payback, sensitivity, chart, Smart Magnitude)."
+version: 3.6.5A
+description: "[v3.6.5A] IFRS/FASB/SOX CapEx workbook (NPV, IRR, MIRR, Payback, sensitivity, chart, Smart Magnitude)."
 ---
 
-# CapEx Project Analyzer (IFRS / FASB / SOX) (v2.3.1K)
+# CapEx Project Analyzer (IFRS / FASB / SOX) (v3.6.5A)
 
 ## 1. Scope
 4 tabs (`Executive Summary`, `Assumptions`, `Project Cash Flows`, `Sensitivity & Charts`), R1–R4 headers, chart, live KPIs.
@@ -19,7 +19,7 @@ description: "[v2.3.1K] IFRS/FASB/SOX CapEx workbook (NPV, IRR, MIRR, Payback, s
    - **`Project Cash Flows` (`A6:H6`=`["Line Item",0,1,2,3,4,5,6]`; MUST write `A7:A22` labels in Col A):**
      - `R7` Revenue: `B7=0`, `C7` `=Assumptions!$B$12`, `D7:H7` `=C7*(1+Assumptions!$B$13)` | `R8` OpEx: `B8=0`, `C8:H8` `=C7*(1-Assumptions!$B$14)` | `R9` EBITDA: `B9=0`, `C9:H9` `=C7-C8`
      - `R10` Depr: `B10=0`, `C10:H10` `=IF(C$6<=Assumptions!$B$9,Assumptions!$B$10/Assumptions!$B$9,0)` | `R11` EBIT: `B11=0`, `C11:H11` `=C9-C10` | `R12` Tax: `B12=0`, `C12:H12` `=C11*Assumptions!$B$15`
-     - `R13` NOPAT: `B13=0`, `C13:H13` `=C11-C12` | `R14` +D&A: `B14=0`, `C14:H14` `=C10` | `R15` -ΔNWC: `B15=0`, `C15` `=-C7*Assumptions!$B$17`, `D15:G15` `=-(D7-C7)*Assumptions!$B$17`, `H15` `=G7*Assumptions!$B$17`
+     - `R13` NOPAT: `B13=0`, `C13:H13` `=C11-C12` | `R14` +D&A: `B14=0`, `C14:H14` `=C10` | `R15` -Chg NWC: `B15=0`, `C15` `=-C7*Assumptions!$B$17`, `D15:G15` `=-(D7-C7)*Assumptions!$B$17`, `H15` `=G7*Assumptions!$B$17`
      - `R16` -CapEx: `B16` `=-Assumptions!$B$10`, `C16:H16=0` | `R17` +Salvage: `B17:G17=0`, `H17` `=Assumptions!$B$18-(Assumptions!$B$18-MAX(0,Assumptions!$B$10-SUM(C10:H10)))*Assumptions!$B$15`
      - `R18` **UFCF**: `B18` `=B16`, `C18:H18` `=C13+C14+C15+C16+C17` | `R19` Cum UFCF: `B19` `=B18`, `C19:H19` `=B19+C18` | `R20` Disc: `B20=1`, `C20:H20` `=1/(1+Assumptions!$B$16)^C$6` | `R21` PV: `B21` `=B18`, `C21:H21` `=C18*C20` | `R22` Cum PV: `B22` `=B21`, `C22:H22` `=B22+C21`
    - **`Executive Summary` (`A6:B13`):** `B7` NPV `=NPV(Assumptions!$B$16,'Project Cash Flows'!C18:H18)+'Project Cash Flows'!B18`; `B8` IRR `=IRR('Project Cash Flows'!B18:H18)`; `B9` MIRR `=MIRR('Project Cash Flows'!B18:H18,Assumptions!$B$16,Assumptions!$B$16)`; `B10` PI `=(B7+Assumptions!$B$10)/Assumptions!$B$10`; `B11` Payback `=IF(MAX('Project Cash Flows'!B19:H19)<0,">6 yrs",COUNTIF('Project Cash Flows'!B19:H19,"<0")-1-INDEX('Project Cash Flows'!B19:H19,COUNTIF('Project Cash Flows'!B19:H19,"<0"))/INDEX('Project Cash Flows'!B18:H18,COUNTIF('Project Cash Flows'!B19:H19,"<0")+1))`; `B12` Disc Payback (same on `'Project Cash Flows'!B22:H22` & `'Project Cash Flows'!B21:H21`); `B13` Decision `=IF(B7>0,"Go","No-Go")`.

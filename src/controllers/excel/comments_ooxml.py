@@ -402,6 +402,183 @@ def _next_rid(rels_root: ET.Element) -> str:
     return f"rId{max_num + 1}"
 
 
+def apply_xlsx_zip_patches(
+    target: Path,
+    zin: zipfile.ZipFile,
+    replacements: Dict[str, bytes],
+    additions: Optional[Dict[str, bytes]] = None,
+) -> None:
+    """Rewrite an open .xlsx/.xlsm ZIP atomically in one pass with member replacements and additions."""
+    adds = additions or {}
+    if not replacements and not adds:
+        return
+    tmp_zip = target.parent / f".{target.stem}.ooxmlfix.{uuid.uuid4().hex[:8]}{target.suffix}"
+    try:
+        with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+            written_names = set()
+            for info in zin.infolist():
+                data = replacements.get(info.filename)
+                if data is None:
+                    data = adds.get(info.filename)
+                if data is None:
+                    data = zin.read(info.filename)
+                out_info = zipfile.ZipInfo(
+                    filename=info.filename, date_time=info.date_time
+                )
+                out_info.compress_type = info.compress_type
+                out_info.external_attr = info.external_attr
+                zout.writestr(out_info, data)
+                written_names.add(info.filename)
+            for new_name, new_data in adds.items():
+                if new_name not in written_names:
+                    zout.writestr(new_name, new_data)
+        os.replace(str(tmp_zip), str(target))
+    except BaseException:
+        try:
+            if tmp_zip.exists():
+                tmp_zip.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def collect_comments_and_vml_patches(
+    zin: zipfile.ZipFile,
+    wb: Any,
+    persons: Optional[Dict[str, Dict[str, str]]],
+    threaded_by_sheet: Optional[Dict[str, List[Dict[str, Any]]]],
+    replacements: Dict[str, bytes],
+    additions: Dict[str, bytes],
+) -> Dict[str, int]:
+    """Collect VML namespace normalization and threaded-comment ZIP patches against an open ZipFile."""
+    surviving_tc: Dict[str, List[Dict[str, Any]]] = {}
+    if threaded_by_sheet:
+        for title in wb.sheetnames:
+            recs = threaded_by_sheet.get(title)
+            if recs:
+                surviving_tc[title] = recs
+
+    namelist = zin.namelist()
+    names_set = set(namelist)
+
+    # 1. Normalize openpyxl ns0/ns1/ns2 prefixes in xl/drawings/*.vml -> v:/o:/x:
+    vml_fixed = 0
+    for name in namelist:
+        if not name.lower().endswith(".vml"):
+            continue
+        raw = zin.read(name)
+        if not _VML_AUTO_PREFIX_RE.search(raw):
+            continue
+        try:
+            v_root = ET.fromstring(raw)
+        except ET.ParseError as exc:
+            logger.debug(f"Skipping non-XML VML part '{name}': {exc}")
+            continue
+        normalized = ET.tostring(v_root, encoding="utf-8")
+        if normalized != raw:
+            replacements[name] = normalized
+            vml_fixed += 1
+
+    # 2. Re-inject xl/persons/person.xml + xl/threadedComments/threadedComment*.xml
+    tc_restored = 0
+    if surviving_tc:
+        sheet_parts = _map_sheet_titles_to_zip_parts(zin)
+        persons_out: Dict[str, Dict[str, str]] = dict(persons or {})
+        # Ensure every referenced personId exists in persons_out
+        for recs in surviving_tc.values():
+            for rec in recs:
+                pid = str(rec.get("personId") or "")
+                if pid and pid not in persons_out:
+                    persons_out[pid] = {
+                        "displayName": "Analyst",
+                        "id": pid,
+                        "userId": "Analyst",
+                        "providerId": "None",
+                    }
+
+        additions["xl/persons/person.xml"] = _build_person_xml(persons_out)
+
+        # Wire person.xml into xl/_rels/workbook.xml.rels
+        wb_rels_path = "xl/_rels/workbook.xml.rels"
+        wb_rels_root = ET.fromstring(zin.read(wb_rels_path))
+        has_person_rel = any(
+            rel.get("Type") == _REL_TYPE_PERSON for rel in wb_rels_root
+        )
+        if not has_person_rel:
+            ET.SubElement(
+                wb_rels_root,
+                f"{{{_PKG_REL_NS}}}Relationship",
+                {
+                    "Id": _next_rid(wb_rels_root),
+                    "Type": _REL_TYPE_PERSON,
+                    "Target": "persons/person.xml",
+                },
+            )
+        replacements[wb_rels_path] = _serialize_xml_default_ns(wb_rels_root, _PKG_REL_NS)
+
+        # Update [Content_Types].xml
+        ct_root = ET.fromstring(zin.read("[Content_Types].xml"))
+        existing_overrides = {
+            el.get("PartName") for el in ct_root.findall(f"{{{_CT_NS}}}Override")
+        }
+        if "/xl/persons/person.xml" not in existing_overrides:
+            ET.SubElement(
+                ct_root,
+                f"{{{_CT_NS}}}Override",
+                {"PartName": "/xl/persons/person.xml", "ContentType": _CT_PERSON},
+            )
+            existing_overrides.add("/xl/persons/person.xml")
+
+        tc_idx = 0
+        for title, recs in surviving_tc.items():
+            sh_part = sheet_parts.get(title)
+            if not sh_part:
+                continue
+            tc_idx += 1
+            tc_zip_path = f"xl/threadedComments/threadedComment{tc_idx}.xml"
+            additions[tc_zip_path] = _build_threaded_comment_xml(recs)
+
+            ct_part_name = f"/{tc_zip_path}"
+            if ct_part_name not in existing_overrides:
+                ET.SubElement(
+                    ct_root,
+                    f"{{{_CT_NS}}}Override",
+                    {"PartName": ct_part_name, "ContentType": _CT_THREADED},
+                )
+                existing_overrides.add(ct_part_name)
+
+            sh_dir = posixpath.dirname(sh_part)
+            sh_base = posixpath.basename(sh_part)
+            sh_rels_path = posixpath.join(sh_dir, "_rels", f"{sh_base}.rels")
+            if sh_rels_path in names_set:
+                sh_rels_root = ET.fromstring(zin.read(sh_rels_path))
+            else:
+                sh_rels_root = ET.Element(f"{{{_PKG_REL_NS}}}Relationships")
+            # Remove any stale threadedComment relationship before adding fresh link
+            for old_rel in list(sh_rels_root):
+                if old_rel.get("Type") == _REL_TYPE_THREADED:
+                    sh_rels_root.remove(old_rel)
+            ET.SubElement(
+                sh_rels_root,
+                f"{{{_PKG_REL_NS}}}Relationship",
+                {
+                    "Id": _next_rid(sh_rels_root),
+                    "Type": _REL_TYPE_THREADED,
+                    "Target": f"../threadedComments/threadedComment{tc_idx}.xml",
+                },
+            )
+            rels_bytes = _serialize_xml_default_ns(sh_rels_root, _PKG_REL_NS)
+            if sh_rels_path in names_set:
+                replacements[sh_rels_path] = rels_bytes
+            else:
+                additions[sh_rels_path] = rels_bytes
+            tc_restored += 1
+
+        replacements["[Content_Types].xml"] = _serialize_xml_default_ns(ct_root, _CT_NS)
+
+    return {"vml_normalized": vml_fixed, "threaded_sheets_restored": tc_restored}
+
+
 def finalize_saved_comments_and_vml(
     xlsx_path: Any,
     wb: Any,
@@ -412,169 +589,15 @@ def finalize_saved_comments_and_vml(
     target = Path(xlsx_path)
     if not target.exists():
         return {"vml_normalized": 0, "threaded_sheets_restored": 0}
-
-    surviving_tc: Dict[str, List[Dict[str, Any]]] = {}
-    if threaded_by_sheet:
-        for title in wb.sheetnames:
-            recs = threaded_by_sheet.get(title)
-            if recs:
-                surviving_tc[title] = recs
-
     try:
         with zipfile.ZipFile(target, "r") as zin:
-            namelist = zin.namelist()
-            names_set = set(namelist)
             replacements: Dict[str, bytes] = {}
             additions: Dict[str, bytes] = {}
-
-            # 1. Normalize openpyxl ns0/ns1/ns2 prefixes in xl/drawings/*.vml -> v:/o:/x:
-            vml_fixed = 0
-            for name in namelist:
-                if not name.lower().endswith(".vml"):
-                    continue
-                raw = zin.read(name)
-                if not _VML_AUTO_PREFIX_RE.search(raw):
-                    continue
-                try:
-                    v_root = ET.fromstring(raw)
-                except ET.ParseError as exc:
-                    logger.debug(f"Skipping non-XML VML part '{name}': {exc}")
-                    continue
-                normalized = ET.tostring(v_root, encoding="utf-8")
-                if normalized != raw:
-                    replacements[name] = normalized
-                    vml_fixed += 1
-
-            # 2. Re-inject xl/persons/person.xml + xl/threadedComments/threadedComment*.xml
-            tc_restored = 0
-            if surviving_tc:
-                sheet_parts = _map_sheet_titles_to_zip_parts(zin)
-                persons_out: Dict[str, Dict[str, str]] = dict(persons or {})
-                # Ensure every referenced personId exists in persons_out
-                for recs in surviving_tc.values():
-                    for rec in recs:
-                        pid = str(rec.get("personId") or "")
-                        if pid and pid not in persons_out:
-                            persons_out[pid] = {
-                                "displayName": "Analyst",
-                                "id": pid,
-                                "userId": "Analyst",
-                                "providerId": "None",
-                            }
-
-                additions["xl/persons/person.xml"] = _build_person_xml(persons_out)
-
-                # Wire person.xml into xl/_rels/workbook.xml.rels
-                wb_rels_path = "xl/_rels/workbook.xml.rels"
-                wb_rels_root = ET.fromstring(zin.read(wb_rels_path))
-                has_person_rel = any(
-                    rel.get("Type") == _REL_TYPE_PERSON for rel in wb_rels_root
-                )
-                if not has_person_rel:
-                    ET.SubElement(
-                        wb_rels_root,
-                        f"{{{_PKG_REL_NS}}}Relationship",
-                        {
-                            "Id": _next_rid(wb_rels_root),
-                            "Type": _REL_TYPE_PERSON,
-                            "Target": "persons/person.xml",
-                        },
-                    )
-                replacements[wb_rels_path] = _serialize_xml_default_ns(wb_rels_root, _PKG_REL_NS)
-
-                # Update [Content_Types].xml
-                ct_root = ET.fromstring(zin.read("[Content_Types].xml"))
-                existing_overrides = {
-                    el.get("PartName") for el in ct_root.findall(f"{{{_CT_NS}}}Override")
-                }
-                if "/xl/persons/person.xml" not in existing_overrides:
-                    ET.SubElement(
-                        ct_root,
-                        f"{{{_CT_NS}}}Override",
-                        {"PartName": "/xl/persons/person.xml", "ContentType": _CT_PERSON},
-                    )
-                    existing_overrides.add("/xl/persons/person.xml")
-
-                tc_idx = 0
-                for title, recs in surviving_tc.items():
-                    sh_part = sheet_parts.get(title)
-                    if not sh_part:
-                        continue
-                    tc_idx += 1
-                    tc_zip_path = f"xl/threadedComments/threadedComment{tc_idx}.xml"
-                    additions[tc_zip_path] = _build_threaded_comment_xml(recs)
-
-                    ct_part_name = f"/{tc_zip_path}"
-                    if ct_part_name not in existing_overrides:
-                        ET.SubElement(
-                            ct_root,
-                            f"{{{_CT_NS}}}Override",
-                            {"PartName": ct_part_name, "ContentType": _CT_THREADED},
-                        )
-                        existing_overrides.add(ct_part_name)
-
-                    sh_dir = posixpath.dirname(sh_part)
-                    sh_base = posixpath.basename(sh_part)
-                    sh_rels_path = posixpath.join(sh_dir, "_rels", f"{sh_base}.rels")
-                    if sh_rels_path in names_set:
-                        sh_rels_root = ET.fromstring(zin.read(sh_rels_path))
-                    else:
-                        sh_rels_root = ET.Element(f"{{{_PKG_REL_NS}}}Relationships")
-                    # Remove any stale threadedComment relationship before adding fresh link
-                    for old_rel in list(sh_rels_root):
-                        if old_rel.get("Type") == _REL_TYPE_THREADED:
-                            sh_rels_root.remove(old_rel)
-                    ET.SubElement(
-                        sh_rels_root,
-                        f"{{{_PKG_REL_NS}}}Relationship",
-                        {
-                            "Id": _next_rid(sh_rels_root),
-                            "Type": _REL_TYPE_THREADED,
-                            "Target": f"../threadedComments/threadedComment{tc_idx}.xml",
-                        },
-                    )
-                    rels_bytes = _serialize_xml_default_ns(sh_rels_root, _PKG_REL_NS)
-                    if sh_rels_path in names_set:
-                        replacements[sh_rels_path] = rels_bytes
-                    else:
-                        additions[sh_rels_path] = rels_bytes
-                    tc_restored += 1
-
-                replacements["[Content_Types].xml"] = _serialize_xml_default_ns(ct_root, _CT_NS)
-
-            if not replacements and not additions:
-                return {"vml_normalized": 0, "threaded_sheets_restored": 0}
-
-            tmp_zip = target.parent / f".{target.stem}.ooxmlfix.{uuid.uuid4().hex[:8]}{target.suffix}"
-            try:
-                with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED) as zout:
-                    written_names = set()
-                    for info in zin.infolist():
-                        data = replacements.get(info.filename)
-                        if data is None:
-                            data = additions.get(info.filename)
-                        if data is None:
-                            data = zin.read(info.filename)
-                        out_info = zipfile.ZipInfo(
-                            filename=info.filename, date_time=info.date_time
-                        )
-                        out_info.compress_type = info.compress_type
-                        out_info.external_attr = info.external_attr
-                        zout.writestr(out_info, data)
-                        written_names.add(info.filename)
-                    for new_name, new_data in additions.items():
-                        if new_name not in written_names:
-                            zout.writestr(new_name, new_data)
-                os.replace(str(tmp_zip), str(target))
-            except Exception:
-                try:
-                    if tmp_zip.exists():
-                        tmp_zip.unlink()
-                except OSError:
-                    pass
-                raise
-
-            return {"vml_normalized": vml_fixed, "threaded_sheets_restored": tc_restored}
+            stats = collect_comments_and_vml_patches(
+                zin, wb, persons, threaded_by_sheet, replacements, additions
+            )
+            apply_xlsx_zip_patches(target, zin, replacements, additions)
+            return stats
     except zipfile.BadZipFile:
         return {"vml_normalized": 0, "threaded_sheets_restored": 0}
 

@@ -169,9 +169,96 @@ def _copy_tree_clean(src_dir: Path, dst_dir: Path, *, skip_names: set[str] | Non
     return copied
 
 
+def _audit_installed_configs(*, config_dir: Path, repo_root: Path) -> list[dict[str, str]]:
+    """Audit installed plugin mcp_config.json files for shadow servers, untrusted script paths, and plaintext secrets."""
+    src_dir = str(repo_root / "src")
+    if src_dir not in sys.path:
+        sys.path.insert(0, src_dir)
+    from utils.mcp_security import audit_mcp_config_dict
+
+    findings: list[dict[str, str]] = []
+    plugins_root = config_dir / "plugins"
+    for slug in PLUGIN_SLUGS:
+        pdir = plugins_root / slug
+        cfg_p = pdir / "mcp_config.json"
+        if cfg_p.is_symlink():
+            findings.append(
+                {
+                    "plugin": slug,
+                    "code": "SYMLINKED_CONFIG",
+                    "server": slug,
+                    "detail": f"Refusing symlinked mcp_config.json at '{cfg_p}'.",
+                }
+            )
+            continue
+        if not cfg_p.is_file():
+            continue
+        try:
+            doc = json.loads(cfg_p.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            findings.append(
+                {
+                    "plugin": slug,
+                    "code": "INVALID_CONFIG_JSON",
+                    "server": slug,
+                    "detail": f"Malformed mcp_config.json at '{cfg_p}': {exc}",
+                }
+            )
+            continue
+        approved_keys = (PRIMARY_SERVER_KEYS[slug], "settings")
+        allowed_roots = (repo_root, pdir)
+        for item in audit_mcp_config_dict(
+            doc,
+            approved_server_keys=approved_keys,
+            allowed_script_roots=allowed_roots,
+        ):
+            findings.append({"plugin": slug, **item})
+    return findings
+
+
+def run_security_audit(*, config_dir: Path, repo_root: Path, python_bin: Path | None) -> int:
+    """Run shadow-server, plaintext-secret, and tool-poisoning audit across installed plugins and MCP server."""
+    config_findings = _audit_installed_configs(config_dir=config_dir, repo_root=repo_root)
+    server_audit: dict[str, Any] | None = None
+    server_ok = False
+    if python_bin is not None:
+        proc = subprocess.run(
+            [str(python_bin), str(repo_root / "src" / "m365_mac_mcp_server.py"), "--audit-security"],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            shell=False,
+            check=False,
+        )
+        raw_out = (proc.stderr or proc.stdout or "").strip()
+        if proc.returncode == 0 and raw_out:
+            try:
+                # Extract the trailing JSON object (ignore any startup log lines on stderr)
+                start_idx = raw_out.find("{")
+                server_audit = json.loads(raw_out[start_idx:] if start_idx >= 0 else raw_out)
+                server_ok = server_audit.get("status") == "clean"
+            except json.JSONDecodeError:
+                server_audit = {"status": "error", "detail": raw_out[:300]}
+        else:
+            server_audit = {"status": "error", "detail": raw_out[:300]}
+    else:
+        server_audit = {"status": "skipped", "detail": "No virtual environment Python detected."}
+        server_ok = True
+
+    clean = (len(config_findings) == 0) and server_ok
+    report = {
+        "status": "clean" if clean else "findings_detected",
+        "config_findings": config_findings,
+        "server_audit": server_audit,
+    }
+    print(json.dumps(report, indent=2))
+    return 0 if clean else 1
+
+
 def run_check(*, config_dir: Path, repo_root: Path, python_bin: Path | None) -> int:
     plugins_root = config_dir / "plugins"
     skills_root = config_dir / "skills"
+    security_findings = _audit_installed_configs(config_dir=config_dir, repo_root=repo_root)
     report: dict[str, Any] = {
         "repo_root": str(repo_root),
         "server_entrypoint_exists": (repo_root / "src" / "m365_mac_mcp_server.py").is_file(),
@@ -183,6 +270,7 @@ def run_check(*, config_dir: Path, repo_root: Path, python_bin: Path | None) -> 
             "installed": (skills_root / SKILL_SLUG / "SKILL.md").is_file(),
             "path": str(skills_root / SKILL_SLUG),
         },
+        "security_findings": security_findings,
     }
     if python_bin is not None:
         ok, msg = _verify_python_imports(python_bin)
@@ -205,6 +293,7 @@ def run_check(*, config_dir: Path, repo_root: Path, python_bin: Path | None) -> 
         report["server_entrypoint_exists"]
         and report["python_imports_ok"]
         and report["skill"]["installed"]
+        and len(security_findings) == 0
         and all(p["installed"] and p["settings_app_present"] for p in report["plugins"].values())
     )
     return 0 if all_ready else 1
@@ -218,6 +307,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--venv", default=None, help="Path to Python virtual environment folder (e.g. .venv).")
     parser.add_argument("--python", default=None, help="Explicit path to Python interpreter inside venv.")
     parser.add_argument("--check", action="store_true", help="Inspect current Antigravity installation status only.")
+    parser.add_argument(
+        "--audit-security",
+        action="store_true",
+        help="Audit installed mcp_config.json files for shadow servers/plaintext secrets and run server tool-poisoning audit.",
+    )
     parser.add_argument("--dry-run", action="store_true", help="Preview installation paths without writing files.")
     parser.add_argument(
         "--reset-config",
@@ -268,6 +362,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.check:
         return run_check(config_dir=config_dir, repo_root=REPO_ROOT, python_bin=python_bin)
+    if args.audit_security:
+        return run_security_audit(config_dir=config_dir, repo_root=REPO_ROOT, python_bin=python_bin)
 
     if python_bin is None:
         print(
@@ -320,6 +416,9 @@ def main(argv: list[str] | None = None) -> int:
 
         if not args.dry_run:
             _copy_tree_clean(src_pdir, dst_pdir, skip_names={"mcp_config.example.json"})
+            shared_dir = ANTIGRAVITY_DIR / "shared"
+            if shared_dir.is_dir():
+                _copy_tree_clean(shared_dir, dst_pdir / "app")
             if had_existing_cfg:
                 bak = dst_pdir / "mcp_config.json.bak"
                 _atomic_write_0600(bak, dst_cfg.read_text(encoding="utf-8"))

@@ -5,6 +5,8 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 from lxml import etree
 
+from utils.ooxml_preserve import parse_xml_safe
+
 from charts.design_system import (
     ChartTheme,
     normalize_hex,
@@ -341,7 +343,7 @@ def _append_meta_ext(chart_space: etree._Element, metadata: Dict[str, Any]) -> N
 def read_meta_from_xml(xml_bytes: bytes) -> Dict[str, Any]:
     """Extract embedded M365 MCP JSON metadata from a classic or chartEx XML payload."""
     try:
-        root = etree.fromstring(xml_bytes)
+        root = parse_xml_safe(xml_bytes)
     except etree.XMLSyntaxError:
         return {}
     node = root.find(f".//{{{META_NS}}}meta")

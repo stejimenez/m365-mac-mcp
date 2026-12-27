@@ -1155,6 +1155,129 @@ class AppleScriptExcelIOMixin:
             out["formulas_updated"] = int(parts[2])
         return out
 
+    @staticmethod
+    def _hex_to_rgb_csv(raw_color: Any) -> Optional[str]:
+        if raw_color is None:
+            return None
+        s = str(raw_color).strip()
+        if not s:
+            return None
+        if s.lower() == "none":
+            return "none"
+        s = s.lstrip("#")
+        if len(s) == 8:
+            s = s[2:]
+        if len(s) == 6 and all(ch in "0123456789abcdefABCDEF" for ch in s):
+            return f"{int(s[0:2], 16)},{int(s[2:4], 16)},{int(s[4:6], 16)}"
+        return None
+
+    @classmethod
+    def _encode_live_cell_style(cls, spec: Dict[str, Any]) -> str:
+        """Encode optional live Excel style attributes into semicolon-delimited key=val tokens."""
+        merged: Dict[str, Any] = {}
+        for nk in ("style", "formatting"):
+            if isinstance(spec.get(nk), dict):
+                merged.update(spec[nk])
+        merged.update(spec)
+        tokens: List[str] = []
+        if "bold" in merged and merged["bold"] is not None:
+            tokens.append(f"b={'1' if merged['bold'] else '0'}")
+        if "italic" in merged and merged["italic"] is not None:
+            tokens.append(f"i={'1' if merged['italic'] else '0'}")
+        raw_fs = merged.get("font_size")
+        if raw_fs is not None:
+            tokens.append(f"fs={int(round(float(raw_fs)))}")
+        raw_fn = merged.get("font_name") or merged.get("font_family")
+        if raw_fn:
+            clean_fn = str(raw_fn).replace(";", "").replace("=", "").strip()
+            if clean_fn:
+                tokens.append(f"fn={clean_fn}")
+        raw_fc = merged.get("font_color", merged.get("color"))
+        fc_rgb = cls._hex_to_rgb_csv(raw_fc)
+        if fc_rgb and fc_rgb != "none":
+            tokens.append(f"fc={fc_rgb}")
+        raw_bg = merged.get("bg_color", merged.get("fill_color", merged.get("background_color")))
+        bg_rgb = cls._hex_to_rgb_csv(raw_bg)
+        if bg_rgb:
+            tokens.append(f"bg={bg_rgb}")
+        raw_ha = merged.get(
+            "horizontal",
+            merged.get("horizontal_alignment", merged.get("align", merged.get("h_align"))),
+        )
+        if raw_ha is None and isinstance(merged.get("alignment"), str):
+            raw_ha = merged["alignment"]
+        if raw_ha:
+            ha_low = str(raw_ha).strip().lower()
+            if ha_low == "middle":
+                ha_low = "center"
+            if ha_low in ("left", "center", "right", "justify", "general"):
+                tokens.append(f"ha={ha_low}")
+        if any(k in merged for k in ("wrap_text", "wrap", "text_wrap")):
+            raw_wr = merged.get("wrap_text", merged.get("wrap", merged.get("text_wrap")))
+            if raw_wr is not None:
+                tokens.append(f"wr={'1' if raw_wr else '0'}")
+        return ";".join(tokens)
+
+    def _parse_live_batch_blocked(self, raw_resp: str, guard_mode: str) -> Dict[str, Any]:
+        blocked_raw = raw_resp.split(_GS, 1)[1]
+        blocked_list: List[Dict[str, Any]] = []
+        for row_s in blocked_raw.split(_RS):
+            if not row_s:
+                continue
+            p = row_s.split(_US)
+            if len(p) >= 3:
+                blocked_list.append({
+                    "sheet": p[0],
+                    "cell": p[1],
+                    "existing_formula": p[2],
+                    "proposed_value": p[3] if len(p) > 3 else "",
+                })
+        return self._formula_guard_response(guard_mode, blocked_list)
+
+    @staticmethod
+    def _parse_live_batch_chunk_rows(
+        rows_raw: str,
+        chunk_ops: List[Dict[str, Any]],
+        results_acc: List[Dict[str, Any]],
+    ) -> int:
+        written = 0
+        if not rows_raw:
+            return 0
+        parsed_rows = [r for r in rows_raw.split(_RS) if r]
+        for idx, row in enumerate(parsed_rows):
+            parts = row.split(_US)
+            if len(parts) < 3:
+                continue
+            meta = chunk_ops[idx] if idx < len(chunk_ops) else None
+            grp_rng = meta.get("group_range") if meta else None
+            cell_cnt = int(meta["cell_count"]) if meta else 1
+            if grp_rng and len(parts) >= 4:
+                written += cell_cnt
+                results_acc.append({
+                    "sheet_name": parts[0],
+                    "range": grp_rng,
+                    "cells_updated": cell_cnt,
+                    "first_cell_value": parts[2],
+                    "last_cell_value": parts[3],
+                })
+            elif grp_rng:
+                written += cell_cnt
+                results_acc.append({
+                    "sheet_name": parts[0],
+                    "range": grp_rng,
+                    "cells_updated": cell_cnt,
+                    "first_cell_value": parts[2],
+                    "last_cell_value": parts[2],
+                })
+            else:
+                written += 1
+                results_acc.append({
+                    "sheet_name": parts[0],
+                    "cell": parts[1],
+                    "evaluated_value": parts[2],
+                })
+        return written
+
     async def batch_write_live_excel_cells(
         self,
         cells: Any,
@@ -1170,69 +1293,7 @@ class AppleScriptExcelIOMixin:
           - A list of dicts: `[{'cell': 'G2', 'value': '=...', 'sheet_name': 'Income Statement', 'number_format': '0.0%'}, {'range': 'E42:AN42', 'value': '=E40+E29', 'sheet_name': 'Investment CF'}]`
         """
         _MAX_LIVE_RANGE_CELLS = 500
-
-        def _hex_to_rgb_csv(raw_color: Any) -> Optional[str]:
-            if raw_color is None:
-                return None
-            s = str(raw_color).strip()
-            if not s:
-                return None
-            if s.lower() == "none":
-                return "none"
-            s = s.lstrip("#")
-            if len(s) == 8:
-                s = s[2:]
-            if len(s) == 6 and all(ch in "0123456789abcdefABCDEF" for ch in s):
-                return f"{int(s[0:2], 16)},{int(s[2:4], 16)},{int(s[4:6], 16)}"
-            return None
-
-        def _encode_live_style(spec: Dict[str, Any]) -> str:
-            merged: Dict[str, Any] = {}
-            for nk in ("style", "formatting"):
-                if isinstance(spec.get(nk), dict):
-                    merged.update(spec[nk])
-            merged.update(spec)
-            tokens: List[str] = []
-            if "bold" in merged and merged["bold"] is not None:
-                tokens.append(f"b={'1' if merged['bold'] else '0'}")
-            if "italic" in merged and merged["italic"] is not None:
-                tokens.append(f"i={'1' if merged['italic'] else '0'}")
-            raw_fs = merged.get("font_size")
-            if raw_fs is not None:
-                tokens.append(f"fs={int(round(float(raw_fs)))}")
-            raw_fn = merged.get("font_name") or merged.get("font_family")
-            if raw_fn:
-                clean_fn = str(raw_fn).replace(";", "").replace("=", "").strip()
-                if clean_fn:
-                    tokens.append(f"fn={clean_fn}")
-            raw_fc = merged.get("font_color", merged.get("color"))
-            fc_rgb = _hex_to_rgb_csv(raw_fc)
-            if fc_rgb and fc_rgb != "none":
-                tokens.append(f"fc={fc_rgb}")
-            raw_bg = merged.get("bg_color", merged.get("fill_color", merged.get("background_color")))
-            bg_rgb = _hex_to_rgb_csv(raw_bg)
-            if bg_rgb:
-                tokens.append(f"bg={bg_rgb}")
-            raw_ha = merged.get(
-                "horizontal",
-                merged.get(
-                    "horizontal_alignment",
-                    merged.get("align", merged.get("h_align")),
-                ),
-            )
-            if raw_ha is None and isinstance(merged.get("alignment"), str):
-                raw_ha = merged["alignment"]
-            if raw_ha:
-                ha_low = str(raw_ha).strip().lower()
-                if ha_low == "middle":
-                    ha_low = "center"
-                if ha_low in ("left", "center", "right", "justify", "general"):
-                    tokens.append(f"ha={ha_low}")
-            if any(k in merged for k in ("wrap_text", "wrap", "text_wrap")):
-                raw_wr = merged.get("wrap_text", merged.get("wrap", merged.get("text_wrap")))
-                if raw_wr is not None:
-                    tokens.append(f"wr={'1' if raw_wr else '0'}")
-            return ";".join(tokens)
+        _encode_live_style = self._encode_live_cell_style
 
         if isinstance(cells, str):
             raw_cells_str = cells.strip()
@@ -1830,65 +1891,6 @@ class AppleScriptExcelIOMixin:
         end run
         """ + _AS_RANGE_WRITE_HELPERS
 
-        def _parse_blocked(raw_resp: str) -> Dict[str, Any]:
-            blocked_raw = raw_resp.split(_GS, 1)[1]
-            blocked_list: List[Dict[str, Any]] = []
-            for row_s in blocked_raw.split(_RS):
-                if not row_s:
-                    continue
-                p = row_s.split(_US)
-                if len(p) >= 3:
-                    blocked_list.append({
-                        "sheet": p[0],
-                        "cell": p[1],
-                        "existing_formula": p[2],
-                        "proposed_value": p[3] if len(p) > 3 else "",
-                    })
-            return self._formula_guard_response(guard_mode, blocked_list)
-
-        def _parse_chunk_rows(
-            rows_raw: str,
-            chunk_ops: List[Dict[str, Any]],
-            results_acc: List[Dict[str, Any]],
-        ) -> int:
-            written = 0
-            if not rows_raw:
-                return 0
-            parsed_rows = [r for r in rows_raw.split(_RS) if r]
-            for idx, row in enumerate(parsed_rows):
-                parts = row.split(_US)
-                if len(parts) < 3:
-                    continue
-                meta = chunk_ops[idx] if idx < len(chunk_ops) else None
-                grp_rng = meta.get("group_range") if meta else None
-                cell_cnt = int(meta["cell_count"]) if meta else 1
-                if grp_rng and len(parts) >= 4:
-                    written += cell_cnt
-                    results_acc.append({
-                        "sheet_name": parts[0],
-                        "range": grp_rng,
-                        "cells_updated": cell_cnt,
-                        "first_cell_value": parts[2],
-                        "last_cell_value": parts[3],
-                    })
-                elif grp_rng:
-                    written += cell_cnt
-                    results_acc.append({
-                        "sheet_name": parts[0],
-                        "range": grp_rng,
-                        "cells_updated": cell_cnt,
-                        "first_cell_value": parts[2],
-                        "last_cell_value": parts[2],
-                    })
-                else:
-                    written += 1
-                    results_acc.append({
-                        "sheet_name": parts[0],
-                        "cell": parts[1],
-                        "evaluated_value": parts[2],
-                    })
-            return written
-
         _MAX_IPCS_SINGLE_CALL = 220
         _CHUNK_IPC_BUDGET = 180
         total_est_ipcs = sum(op["est_ipcs"] for op in normalized_ops)
@@ -1901,13 +1903,13 @@ class AppleScriptExcelIOMixin:
                 timeout=45.0,
             )
             if raw.startswith(f"BLOCKED{_GS}"):
-                return _parse_blocked(raw)
+                return self._parse_live_batch_blocked(raw, guard_mode)
             sections = raw.split(_GS)
             wb_name = sections[0] if sections else (workbook_name or "")
             rows_raw = sections[1] if len(sections) > 1 else ""
             fml_updated_str = sections[2] if len(sections) > 2 else "0"
             results: List[Dict[str, Any]] = []
-            total_cells_written = _parse_chunk_rows(rows_raw, normalized_ops, results)
+            total_cells_written = self._parse_live_batch_chunk_rows(rows_raw, normalized_ops, results)
             out: Dict[str, Any] = {
                 "status": "success",
                 "workbook_name": wb_name,
@@ -1919,13 +1921,32 @@ class AppleScriptExcelIOMixin:
                 out["formulas_updated"] = int(fml_updated_str)
             return sanitize_for_json(out)
 
-        # High-IPC batch: split into bounded chunks with atomic guard pre-check and guaranteed UI restore
+        return await self._execute_chunked_live_batch_writes(
+            script=script,
+            normalized_ops=normalized_ops,
+            workbook_name=workbook_name,
+            recalculate=recalculate,
+            guard_mode=guard_mode,
+            chunk_ipc_budget=_CHUNK_IPC_BUDGET,
+        )
+
+    async def _execute_chunked_live_batch_writes(
+        self,
+        *,
+        script: str,
+        normalized_ops: List[Dict[str, Any]],
+        workbook_name: Optional[str],
+        recalculate: bool,
+        guard_mode: str,
+        chunk_ipc_budget: int = 180,
+    ) -> Dict[str, Any]:
+        """Execute high-IPC live batch writes in bounded chunks with atomic Formula Guard pre-check and UI restore."""
         chunks: List[List[Dict[str, Any]]] = []
         cur_chunk: List[Dict[str, Any]] = []
         cur_ipcs = 0
         for op in normalized_ops:
             op_cost = op["est_ipcs"]
-            if cur_chunk and (cur_ipcs + op_cost > _CHUNK_IPC_BUDGET):
+            if cur_chunk and (cur_ipcs + op_cost > chunk_ipc_budget):
                 chunks.append(cur_chunk)
                 cur_chunk = []
                 cur_ipcs = 0
@@ -1944,7 +1965,7 @@ class AppleScriptExcelIOMixin:
                     timeout=30.0,
                 )
                 if g_raw.startswith(f"BLOCKED{_GS}"):
-                    return _parse_blocked(g_raw)
+                    return self._parse_live_batch_blocked(g_raw, guard_mode)
                 g_secs = g_raw.split(_GS)
                 if len(g_secs) > 1 and g_secs[1].isdigit():
                     total_fml_updated += int(g_secs[1])
@@ -2106,7 +2127,7 @@ class AppleScriptExcelIOMixin:
                 if c_secs and c_secs[0]:
                     wb_name = c_secs[0]
                 c_rows_raw = c_secs[1] if len(c_secs) > 1 else ""
-                total_cells_written += _parse_chunk_rows(c_rows_raw, chunk, results)
+                total_cells_written += self._parse_live_batch_chunk_rows(c_rows_raw, chunk, results)
             all_succeeded = True
         finally:
             if all_succeeded:

@@ -8,6 +8,7 @@ import datetime
 import math
 import os
 import re
+import sys
 import tempfile
 from decimal import Decimal
 from pathlib import Path
@@ -29,6 +30,11 @@ _MAX_TRACKED_SESSIONS = 128
 
 
 def _is_path_inside(child: Path, parent: Path) -> bool:
+    if sys.platform == "darwin":
+        # APFS is case-insensitive by default; Path.is_relative_to() is case-sensitive on POSIX.
+        c_parts = tuple(p.casefold() for p in child.parts)
+        p_parts = tuple(p.casefold() for p in parent.parts)
+        return len(c_parts) >= len(p_parts) and c_parts[: len(p_parts)] == p_parts
     try:
         return child == parent or child.is_relative_to(parent)
     except AttributeError:
@@ -655,3 +661,18 @@ def normalize_bcp47_language(raw: Optional[str]) -> Optional[str]:
         else:
             norm_parts.append(p.lower())
     return "-".join(norm_parts)
+
+
+_HEX_CHARS = frozenset("0123456789ABCDEF")
+
+
+def normalize_hex_color(color: Any, *, allow_argb: bool = False) -> Optional[str]:
+    """Normalize a hex color ('#1F4E79', 'FFF', or optional 8-char ARGB) to uppercase hex."""
+    if color is None:
+        return None
+    raw = str(color).strip().lstrip("#").upper()
+    if len(raw) == 3 and all(ch in _HEX_CHARS for ch in raw):
+        return "".join(ch * 2 for ch in raw)
+    if (len(raw) == 6 or (allow_argb and len(raw) == 8)) and all(ch in _HEX_CHARS for ch in raw):
+        return raw
+    return None

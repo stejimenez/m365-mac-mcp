@@ -51,6 +51,28 @@ from integrations.applescript_bridge import AppleScriptBridge
 from utils.config import Config, match_template_profile
 from utils.handle_store import HandleLockMixin
 from utils.logger import setup_logger
+from utils.mcp_security import (
+    append_chained_audit_record,
+    audit_tool_surface,
+    build_local_stdio_actor,
+    check_client_allowed,
+    compute_tool_manifest,
+    diff_tool_manifests,
+    get_current_actor,
+    load_auth_tokens_registry,
+    mint_hs256_jwt,
+    parse_allowed_clients,
+    redact_secrets,
+    reset_current_actor,
+    resolve_secret_value,
+    set_current_actor,
+    validate_skill_content,
+    validate_tool_metadata,
+    verify_hs256_jwt,
+    verify_registry_token,
+    verify_tool_manifest_file,
+    write_tool_manifest,
+)
 from utils.validators import (
     get_background_mode,
     get_blocked_write_dirs,
@@ -346,9 +368,97 @@ class _M365MCPServer(_ServerClass):  # type: ignore[misc,valid-type]
 
         return coerced if coerced is not None else arguments
 
+    @staticmethod
+    def _extract_client_info(ctx: Any) -> tuple[Optional[str], Optional[str]]:
+        """Extract MCP clientInfo (name, version) from initialize handshake when available."""
+        session = getattr(ctx, "session", None)
+        if session is None:
+            return None, None
+        cparams = getattr(session, "client_params", None)
+        if cparams is None:
+            return None, None
+        cinfo = getattr(cparams, "clientInfo", None) or getattr(cparams, "client_info", None)
+        if cinfo is None:
+            return None, None
+        cname = getattr(cinfo, "name", None)
+        cver = getattr(cinfo, "version", None)
+        return (str(cname).strip() if cname else None), (str(cver).strip() if cver else None)
+
+    def freeze_tool_manifest(
+        self,
+        *,
+        server_version: str = "",
+        profile: str = "",
+        mode: str = "",
+    ) -> Dict[str, Any]:
+        """Validate all registered tools for poisoning and freeze canonical SHA-256 surface manifest."""
+        tools_map = getattr(getattr(self, "_tool_manager", None), "_tools", None) or {}
+        instructions = getattr(self, "instructions", None)
+        audit = audit_tool_surface(tools_map, instructions=instructions)
+        if not audit["clean"]:
+            raise ValueError("Tool surface poisoning check failed: " + "; ".join(audit["findings"]))
+        manifest = compute_tool_manifest(
+            tools_map,
+            instructions=instructions,
+            server_name=getattr(self, "name", "m365-mac-mcp"),
+            server_version=server_version,
+            profile=profile,
+            mode=mode,
+        )
+        self._locked_tool_manifest = manifest
+        return manifest
+
+    def get_locked_tool_manifest(self) -> Optional[Dict[str, Any]]:
+        """Return the frozen startup tool manifest snapshot."""
+        return getattr(self, "_locked_tool_manifest", None)
+
+    def get_tool_surface_sha256(self) -> str:
+        """Return the canonical SHA-256 digest of the registered tool surface."""
+        locked = getattr(self, "_locked_tool_manifest", None)
+        if isinstance(locked, dict) and isinstance(locked.get("surface_sha256"), str):
+            return locked["surface_sha256"]
+        tools_map = getattr(getattr(self, "_tool_manager", None), "_tools", None) or {}
+        return compute_tool_manifest(tools_map, instructions=getattr(self, "instructions", None))["surface_sha256"]
+
+    def verify_runtime_tool_surface(self) -> None:
+        """Fail closed if any tool description, schema, annotation, or membership mutated after startup."""
+        locked = getattr(self, "_locked_tool_manifest", None)
+        if not isinstance(locked, dict):
+            return
+        tools_map = getattr(getattr(self, "_tool_manager", None), "_tools", None) or {}
+        current = compute_tool_manifest(
+            tools_map,
+            instructions=getattr(self, "instructions", None),
+            server_name=locked.get("server_name", "m365-mac-mcp"),
+            server_version=locked.get("server_version", ""),
+            profile=locked.get("profile", ""),
+            mode=locked.get("mode", ""),
+        )
+        diff = diff_tool_manifests(locked, current)
+        if not diff["matched"]:
+            logger.error(
+                "SECURITY ALERT: Runtime tool surface drift detected (rug-pull guard): "
+                f"added={diff['added']} removed={diff['removed']} modified={diff['modified']} "
+                f"instructions_changed={diff['instructions_changed']}"
+            )
+            raise RuntimeError(
+                "MCP tool surface drift detected after startup (rug-pull guard blocked tools/list). "
+                f"added={diff['added']}, removed={diff['removed']}, modified={diff['modified']}."
+            )
+
+    async def list_tools(self) -> Any:
+        self.verify_runtime_tool_surface()
+        return await super().list_tools()
+
     async def call_tool(
         self, name: str, arguments: Optional[Dict[str, Any]] = None, *args: Any, **kwargs: Any
     ) -> Any:
+        self.verify_runtime_tool_surface()
+        actor = get_current_actor()
+        if isinstance(actor, dict) and actor.get("scope") == "read" and name not in _READ_ONLY_TOOLS:
+            raise PermissionError(
+                f"Tool '{name}' denied: caller '{actor.get('actor', 'unknown')}' has read-only scope."
+            )
         raw_args = arguments or {}
         if name == "read_range":
             _validate_read_range_kwargs(raw_args)
@@ -357,7 +467,28 @@ class _M365MCPServer(_ServerClass):  # type: ignore[misc,valid-type]
 
     async def _handle_call_tool(self, ctx: Any, params: Any) -> Any:
         sess_key = self._extract_session_key(ctx)
+        client_name, client_version = self._extract_client_info(ctx)
+        allowed_clients = parse_allowed_clients(os.environ.get("M365_MCP_ALLOWED_CLIENTS"))
+        check_client_allowed(client_name, allowed_clients)
+
         tok = set_current_session_id(sess_key) if sess_key is not None else None
+        existing_actor = get_current_actor()
+        if existing_actor is None:
+            actor_ctx = build_local_stdio_actor(
+                session_id=sess_key,
+                client_name=client_name,
+                client_version=client_version,
+            )
+            actor_tok = set_current_actor(actor_ctx)
+        else:
+            merged_actor = dict(existing_actor)
+            if sess_key and "session_id" not in merged_actor:
+                merged_actor["session_id"] = sess_key
+            if client_name and "client_name" not in merged_actor:
+                merged_actor["client_name"] = client_name
+            if client_version and "client_version" not in merged_actor:
+                merged_actor["client_version"] = client_version
+            actor_tok = set_current_actor(merged_actor)
         try:
             tool_name = getattr(params, "name", "")
             tool_args = getattr(params, "arguments", None) or {}
@@ -368,6 +499,7 @@ class _M365MCPServer(_ServerClass):  # type: ignore[misc,valid-type]
                 await _sync_client_roots_from_context(ctx)
             return await super()._handle_call_tool(ctx, params)
         finally:
+            reset_current_actor(actor_tok)
             if tok is not None:
                 reset_current_session_id(tok)
 
@@ -645,48 +777,58 @@ def _compact_json_schema(node: Any, is_properties_map: bool = False) -> None:
 
 
 def _append_debug_log(tool_name: str, args: tuple, kwargs: Dict[str, Any], result: Any, elapsed_ms: float) -> None:
-    """Opt-in JSONL wire logger (active only when M365_MCP_DEBUG_LOG is set)."""
+    """Opt-in hash-chained, actor-attributed JSONL audit/debug logger (active when M365_MCP_DEBUG_LOG is set)."""
     log_path_raw = os.environ.get("M365_MCP_DEBUG_LOG", "").strip()
     if not log_path_raw:
         return
     try:
-        log_path = Path(os.path.expanduser(log_path_raw))
-        log_path.parent.mkdir(parents=True, exist_ok=True)
         arg_summary: Dict[str, Any] = {}
         if args:
-            arg_summary["_args"] = sanitize_for_json(list(args))
+            arg_summary["_args"] = redact_secrets(sanitize_for_json(list(args)))
         if kwargs:
-            arg_summary.update(sanitize_for_json(kwargs))
+            arg_summary.update(redact_secrets(sanitize_for_json(kwargs)))
         args_str = json.dumps(arg_summary, separators=(",", ":"), ensure_ascii=False, default=str)
         if len(args_str) > 1500:
             args_str = args_str[:1500] + "...<truncated>"
 
+        actor = get_current_actor() or build_local_stdio_actor()
         record: Dict[str, Any] = {
             "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
             "tool": tool_name,
             "ms": round(elapsed_ms, 1),
+            "actor": actor.get("actor", "unknown"),
+            "auth_method": actor.get("auth_method", "unknown"),
+            "shared_key": bool(actor.get("shared_key", False)),
+            "tool_surface_sha256": mcp.get_tool_surface_sha256()[:16],
             "args": args_str,
         }
+        for attr_key in ("token_id", "scope", "session_id", "client_name", "os_user", "ppid", "remote_ip"):
+            if actor.get(attr_key):
+                record[attr_key] = actor[attr_key]
         if isinstance(result, dict):
             if "status" in result:
                 record["status"] = result["status"]
             if "error" in result:
-                record["error"] = str(result["error"])[:500]
+                record["error"] = redact_secrets(str(result["error"])[:500])
             if "warning" in result:
-                record["warning"] = str(result["warning"])[:500]
+                record["warning"] = redact_secrets(str(result["warning"])[:500])
             if "warnings" in result:
-                record["warnings"] = result["warnings"]
+                raw_w = result["warnings"]
+                if isinstance(raw_w, list):
+                    record["warnings"] = [redact_secrets(str(item)[:300]) for item in raw_w[:10]]
+                else:
+                    record["warnings"] = redact_secrets(str(raw_w)[:500])
             if "blocked_count" in result:
                 record["blocked_count"] = result["blocked_count"]
+        safe_result = redact_secrets(result) if isinstance(result, str) else redact_secrets(sanitize_for_json(result))
         res_str = (
-            result
-            if isinstance(result, str)
-            else json.dumps(sanitize_for_json(result), separators=(",", ":"), ensure_ascii=False, default=str)
+            safe_result
+            if isinstance(safe_result, str)
+            else json.dumps(safe_result, separators=(",", ":"), ensure_ascii=False, default=str)
         )
         record["response_preview"] = res_str[:1200] + ("...<truncated>" if len(res_str) > 1200 else "")
-        with log_path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(record, separators=(",", ":"), ensure_ascii=False) + "\n")
-    except (OSError, TypeError, ValueError):
+        append_chained_audit_record(log_path_raw, record)
+    except (OSError, PermissionError, TypeError, ValueError):
         pass
 
 
@@ -813,6 +955,7 @@ def _tool(app: str = "core", compact: bool = True, charts: bool = False):
             charts_allowed = (not charts) or (_PROFILE_CHARTS and not _PROFILE_COMPACT)
             should_register = app_allowed and compact_allowed and charts_allowed and live_allowed
         if should_register:
+            validate_tool_metadata(fn.__name__, inspect.getdoc(fn), None)
             _REGISTERED_TOOL_NAMES.append(fn.__name__)
             wrapped = _wrap_compact_json(fn)
             annotations = _build_tool_annotations(fn.__name__)
@@ -829,6 +972,11 @@ def _tool(app: str = "core", compact: bool = True, charts: bool = False):
             if isinstance(tools_map, dict) and fn.__name__ in tools_map:
                 _compact_json_schema(tools_map[fn.__name__].parameters)
                 _enrich_tool_schema(fn.__name__, tools_map[fn.__name__].parameters)
+                validate_tool_metadata(
+                    fn.__name__,
+                    tools_map[fn.__name__].description,
+                    tools_map[fn.__name__].parameters,
+                )
         # Return original fn so direct Python callers/tests continue receiving structured dicts
         return fn
     return decorator
@@ -3721,21 +3869,38 @@ async def list_active_presentations() -> Union[List[Dict[str, Any]], Dict[str, A
 
 _SKILLS_DIR = Path(__file__).resolve().parent.parent / "skills"
 _SKILLS_CACHE: tuple[tuple[tuple[str, int], ...], List[Dict[str, str]]] = ((), [])
+_TOOL_MANIFEST_VERIFIED = False
 
 
 def _discover_finance_skills() -> List[Dict[str, str]]:
-    """Scan skills/*/SKILL.md from disk with mtime caching so models always see current versions."""
+    """Scan skills/*/SKILL.md from disk with symlink/escape guards and mtime caching."""
     global _SKILLS_CACHE
     if not _SKILLS_DIR.is_dir():
         return []
+    skills_root_resolved = _SKILLS_DIR.resolve()
     files = sorted(_SKILLS_DIR.glob("*/SKILL.md"))
-    sig = tuple((str(p), p.stat().st_mtime_ns) for p in files if p.exists())
+    safe_files: List[Path] = []
+    for p in files:
+        if p.is_symlink() or p.parent.is_symlink():
+            logger.warning(f"Skipping symlinked skill file: '{p}'.")
+            continue
+        try:
+            resolved = p.resolve()
+            if not resolved.is_relative_to(skills_root_resolved):
+                logger.warning(f"Skipping skill escaping skills directory: '{p}'.")
+                continue
+        except Exception:
+            continue
+        if p.exists():
+            safe_files.append(p)
+    sig = tuple((str(p), p.stat().st_mtime_ns) for p in safe_files)
     if sig and sig == _SKILLS_CACHE[0]:
         return _SKILLS_CACHE[1]
     skills: List[Dict[str, str]] = []
-    for skill_md in files:
+    for skill_md in safe_files:
         try:
             txt = skill_md.read_text(encoding="utf-8")
+            validate_skill_content(skill_md.parent.name, txt)
             fm = txt.split("---", 2)[1] if txt.startswith("---") and txt.count("---") >= 2 else ""
             name_m = re.search(r"^name:\s*(.+?)\s*$", fm, re.MULTILINE)
             ver_m = re.search(r"^version:\s*(.+?)\s*$", fm, re.MULTILINE)
@@ -3745,7 +3910,8 @@ def _discover_finance_skills() -> List[Dict[str, str]]:
             desc = (desc_m.group(1).strip().strip('"').strip("'") if desc_m else "")
             desc = re.sub(r"^\[v[^\]]+\]\s*", "", desc)
             skills.append({"name": slug, "version": ver, "summary": desc[:110], "_path": str(skill_md)})
-        except Exception:
+        except Exception as exc:
+            logger.warning(f"Skipping skill '{skill_md.parent.name}' due to integrity/parse error: {exc}")
             continue
     _SKILLS_CACHE = (sig, skills)
     return skills
@@ -3785,6 +3951,8 @@ async def check_office_status(
             "available_formula_guard_modes": ["literals_only", "strict", "off"],
             "background_mode": get_background_mode(),
             "available_background_modes": ["no_focus", "strict", "off"],
+            "tool_surface_sha256": mcp.get_tool_surface_sha256(),
+            "tool_manifest_verified": bool(_TOOL_MANIFEST_VERIFIED),
         }
         if active_proj_dir is not None:
             profile_info["active_project_dir"] = str(active_proj_dir)
@@ -3820,7 +3988,11 @@ async def check_office_status(
             if matched is None:
                 matched = next((s for s in discovered if query in s["name"].lower()), None)
             if matched is not None:
-                raw_skill_txt = Path(matched["_path"]).read_text(encoding="utf-8")
+                matched_path = Path(matched["_path"])
+                if matched_path.is_symlink() or matched_path.parent.is_symlink():
+                    raise PermissionError(f"Refusing to load symlinked skill '{matched['name']}'.")
+                raw_skill_txt = matched_path.read_text(encoding="utf-8")
+                validate_skill_content(matched["name"], raw_skill_txt)
                 payload["loaded_skill"] = {
                     "name": matched["name"],
                     "version": matched["version"],
@@ -3867,16 +4039,91 @@ async def get_server_status() -> str:
     return json.dumps(status, separators=(",", ":"), ensure_ascii=False, default=str)
 
 
+# Freeze canonical SHA-256 tool surface manifest after all tools are registered (anti-poisoning + anti-rug-pull lock)
+mcp.freeze_tool_manifest(
+    server_version=_SERVER_VERSION,
+    profile=_ACTIVE_PROFILE_LABEL,
+    mode=_ACTIVE_MODE,
+)
+
+
 _VALID_TRANSPORTS = ("stdio", "streamable-http", "sse")
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
 class _BearerAuthMiddleware:
-    """Lightweight ASGI Bearer-token guard for opt-in HTTP MCP transports."""
+    """ASGI authentication & per-human attribution middleware for opt-in HTTP MCP transports.
 
-    def __init__(self, app: Any, token: str) -> None:
+    Supports (in priority order):
+    1. Short-lived per-human HS256 JWTs (`jwt_secret`) with required `sub`, `exp`, `scope`, `jti`.
+    2. Hashed per-human expiring/revocable token registry (`tokens_file`, hot-reloaded on mtime change).
+    3. Legacy static Bearer token (`token`), rejected when `require_user_identity=True`.
+    """
+
+    def __init__(
+        self,
+        app: Any,
+        token: Optional[str] = None,
+        *,
+        jwt_secret: Optional[str] = None,
+        tokens_file: Optional[str] = None,
+        require_user_identity: bool = False,
+    ) -> None:
         self.app = app
-        self._expected_token = token.encode("utf-8")
+        self._expected_token = token.encode("utf-8") if token else None
+        self._jwt_secret = jwt_secret or None
+        self._tokens_file = Path(tokens_file).expanduser() if tokens_file else None
+        self._require_user_identity = bool(require_user_identity)
+        self._registry_mtime_ns: Optional[int] = None
+        self._registry_cache: Dict[str, Dict[str, Any]] = {}
+        if self._tokens_file is not None:
+            self._load_registry()
+
+    def _load_registry(self) -> Dict[str, Dict[str, Any]]:
+        if self._tokens_file is None:
+            return {}
+        mtime_ns = self._tokens_file.stat().st_mtime_ns
+        if mtime_ns != self._registry_mtime_ns:
+            self._registry_cache = load_auth_tokens_registry(self._tokens_file)
+            self._registry_mtime_ns = mtime_ns
+        return self._registry_cache
+
+    def _authenticate(self, raw_token_bytes: bytes) -> Optional[Dict[str, Any]]:
+        try:
+            raw_token = raw_token_bytes.decode("utf-8").strip()
+        except UnicodeDecodeError:
+            return None
+        if not raw_token:
+            return None
+
+        # 1. Short-lived per-human HS256 JWT
+        if self._jwt_secret and raw_token.count(".") == 2:
+            try:
+                return verify_hs256_jwt(raw_token, self._jwt_secret)
+            except (PermissionError, ValueError):
+                return None
+
+        # 2. Hashed per-human expiring/revocable token registry
+        if self._tokens_file is not None:
+            try:
+                registry = self._load_registry()
+                actor = verify_registry_token(raw_token, registry)
+                if actor is not None:
+                    return actor
+            except (OSError, PermissionError, ValueError) as exc:
+                logger.error(f"Auth token registry verification error: {exc}")
+                return None
+
+        # 3. Legacy static shared Bearer token (disabled when M365_MCP_REQUIRE_USER_IDENTITY=true)
+        if self._expected_token is not None and not self._require_user_identity:
+            if hmac.compare_digest(raw_token_bytes, self._expected_token):
+                return {
+                    "actor": "static-shared-token",
+                    "auth_method": "static_bearer",
+                    "scope": "write",
+                    "shared_key": True,
+                }
+        return None
 
     async def __call__(self, scope: Dict[str, Any], receive: Any, send: Any) -> None:
         if scope.get("type") != "http":
@@ -3890,13 +4137,18 @@ class _BearerAuthMiddleware:
                 break
 
         parts = auth_header.strip().split(None, 1) if auth_header else []
-        is_valid = (
-            len(parts) == 2
-            and parts[0].lower() == b"bearer"
-            and hmac.compare_digest(parts[1], self._expected_token)
+        actor = (
+            self._authenticate(parts[1])
+            if (len(parts) == 2 and parts[0].lower() == b"bearer")
+            else None
         )
-        if not is_valid:
-            body = b'{"error":"Unauthorized","detail":"Valid Authorization: Bearer <token> header required."}'
+        if actor is None:
+            detail = (
+                "Valid per-human Authorization: Bearer <jwt-or-user-token> header required."
+                if self._require_user_identity
+                else "Valid Authorization: Bearer <token> header required."
+            )
+            body = json.dumps({"error": "Unauthorized", "detail": detail}, separators=(",", ":")).encode("utf-8")
             await send(
                 {
                     "type": "http.response.start",
@@ -3911,11 +4163,18 @@ class _BearerAuthMiddleware:
             await send({"type": "http.response.body", "body": body})
             return
 
-        await self.app(scope, receive, send)
+        client_addr = scope.get("client")
+        if isinstance(client_addr, (tuple, list)) and client_addr:
+            actor = {**actor, "remote_ip": str(client_addr[0])}
+        actor_tok = set_current_actor(actor)
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            reset_current_actor(actor_tok)
 
 
 def _resolve_transport_settings(argv: Optional[List[str]] = None) -> Dict[str, Any]:
-    """Resolve transport settings from CLI flags (highest priority) and M365_MCP_* env vars.
+    """Resolve transport and security settings from CLI flags (highest priority) and M365_MCP_* env vars.
 
     Defaults to ``stdio`` with zero flags/env vars so existing stdio clients
     (Antigravity, Bionic, LM Studio, Gemini CLI, Claude Desktop) are 100% unaffected.
@@ -3952,6 +4211,45 @@ def _resolve_transport_settings(argv: Optional[List[str]] = None) -> Dict[str, A
         default=None,
         help="Run Streamable HTTP in stateless mode (default: stateful sessions).",
     )
+    parser.add_argument(
+        "--export-tool-manifest",
+        default=None,
+        help="Write canonical SHA-256 tool surface manifest JSON (0600) to this path and exit.",
+    )
+    parser.add_argument(
+        "--verify-tool-manifest",
+        default=None,
+        help="Verify startup tool surface against an approved manifest JSON file (or M365_MCP_TOOL_MANIFEST).",
+    )
+    parser.add_argument(
+        "--audit-security",
+        action="store_true",
+        default=False,
+        help="Run tool poisoning & manifest fingerprint audit and exit.",
+    )
+    parser.add_argument(
+        "--mint-token",
+        action="store_true",
+        default=False,
+        help="Mint a short-lived per-human HS256 JWT using M365_MCP_JWT_SECRET and exit.",
+    )
+    parser.add_argument(
+        "--sub",
+        default=None,
+        help="Human subject identity for --mint-token (e.g. alice@example.com).",
+    )
+    parser.add_argument(
+        "--ttl",
+        type=int,
+        default=3600,
+        help="Token lifetime in seconds for --mint-token (1..86400, default 3600).",
+    )
+    parser.add_argument(
+        "--scope",
+        choices=("read", "write"),
+        default="write",
+        help="Token scope for --mint-token: 'read' (read-only tools) or 'write' (all tools).",
+    )
     args = parser.parse_args(argv)
 
     raw_transport = (args.transport or os.environ.get("M365_MCP_TRANSPORT") or "stdio").strip().lower()
@@ -3986,7 +4284,21 @@ def _resolve_transport_settings(argv: Optional[List[str]] = None) -> Dict[str, A
             "on",
         )
 
-    auth_token = os.environ.get("M365_MCP_AUTH_TOKEN", "").strip() or None
+    auth_token, auth_token_source = resolve_secret_value(
+        os.environ.get("M365_MCP_AUTH_TOKEN", ""), label="M365_MCP_AUTH_TOKEN"
+    )
+    jwt_secret, jwt_secret_source = resolve_secret_value(
+        os.environ.get("M365_MCP_JWT_SECRET", ""), label="M365_MCP_JWT_SECRET"
+    )
+    if jwt_secret is not None and len(jwt_secret) < 16:
+        raise ValueError("M365_MCP_JWT_SECRET must be at least 16 characters.")
+    auth_tokens_file = os.environ.get("M365_MCP_AUTH_TOKENS_FILE", "").strip() or None
+    require_user_identity = os.environ.get("M365_MCP_REQUIRE_USER_IDENTITY", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
     raw_allowed = os.environ.get("M365_MCP_ALLOWED_HOSTS", "").strip()
     allowed_hosts = [h.strip() for h in raw_allowed.split(",") if h.strip()] if raw_allowed else []
     raw_origins = os.environ.get("M365_MCP_ALLOWED_ORIGINS", "").strip()
@@ -3997,12 +4309,42 @@ def _resolve_transport_settings(argv: Optional[List[str]] = None) -> Dict[str, A
         "yes",
         "on",
     )
+    tool_manifest_path = (
+        args.verify_tool_manifest
+        or os.environ.get("M365_MCP_TOOL_MANIFEST", "").strip()
+        or None
+    )
 
-    if raw_transport != "stdio" and host not in _LOOPBACK_HOSTS and not auth_token and not allow_unauth_remote:
-        raise PermissionError(
-            f"Refusing to bind HTTP MCP server to non-loopback host '{host}' without M365_MCP_AUTH_TOKEN. "
-            f"Keep M365_MCP_HOST=127.0.0.1 (recommended) or set M365_MCP_AUTH_TOKEN before binding remotely."
-        )
+    is_cli_utility = bool(args.export_tool_manifest or args.audit_security or args.mint_token)
+    has_user_auth = bool(jwt_secret or auth_tokens_file)
+    has_any_auth = has_user_auth or (bool(auth_token) and not require_user_identity)
+
+    if not is_cli_utility and raw_transport != "stdio":
+        if require_user_identity and not has_user_auth:
+            raise PermissionError(
+                "M365_MCP_REQUIRE_USER_IDENTITY=true rejects anonymous/shared static keys. "
+                "Configure M365_MCP_JWT_SECRET (short-lived HS256 JWTs) or M365_MCP_AUTH_TOKENS_FILE (per-human registry)."
+            )
+        if host not in _LOOPBACK_HOSTS and not has_any_auth and not allow_unauth_remote:
+            raise PermissionError(
+                f"Refusing to bind HTTP MCP server to non-loopback host '{host}' without authentication. "
+                "Keep M365_MCP_HOST=127.0.0.1 (recommended) or configure M365_MCP_JWT_SECRET, "
+                "M365_MCP_AUTH_TOKENS_FILE, or M365_MCP_AUTH_TOKEN before binding remotely."
+            )
+        if auth_token and not has_user_auth and auth_token_source == "env":
+            logger.warning(
+                "SECURITY WARNING: Using a static shared M365_MCP_AUTH_TOKEN from environment without per-human attribution. "
+                "Prefer M365_MCP_JWT_SECRET (short-lived per-human HS256 JWTs) or M365_MCP_AUTH_TOKENS_FILE, "
+                "or store secrets via 'keychain:<service>' / 'file:/path/to/0600-secret'."
+            )
+
+    auth_modes: List[str] = []
+    if jwt_secret:
+        auth_modes.append(f"jwt({jwt_secret_source})")
+    if auth_tokens_file:
+        auth_modes.append("token_registry")
+    if auth_token and not require_user_identity:
+        auth_modes.append(f"static_bearer({auth_token_source})")
 
     return {
         "transport": raw_transport,
@@ -4011,8 +4353,19 @@ def _resolve_transport_settings(argv: Optional[List[str]] = None) -> Dict[str, A
         "http_path": http_path,
         "stateless_http": stateless_http,
         "auth_token": auth_token,
+        "jwt_secret": jwt_secret,
+        "auth_tokens_file": auth_tokens_file,
+        "require_user_identity": require_user_identity,
+        "auth_mode": "+".join(auth_modes) if auth_modes else "none",
         "allowed_hosts": allowed_hosts,
         "allowed_origins": allowed_origins,
+        "tool_manifest_path": tool_manifest_path,
+        "export_tool_manifest": args.export_tool_manifest,
+        "audit_security": bool(args.audit_security),
+        "mint_token": bool(args.mint_token),
+        "mint_sub": args.sub,
+        "mint_ttl": args.ttl,
+        "mint_scope": args.scope,
     }
 
 
@@ -4067,19 +4420,22 @@ def _build_transport_security(
 
 
 def _run_http_server(settings: Dict[str, Any]) -> None:
-    """Run opt-in Streamable HTTP or SSE server with optional Bearer auth and DNS-rebinding config."""
+    """Run opt-in Streamable HTTP or SSE server with optional Bearer/JWT/registry auth and DNS-rebinding config."""
     transport = settings["transport"]
     host = settings["host"]
     port = settings["port"]
     http_path = settings["http_path"]
-    auth_token = settings["auth_token"]
+    auth_token = settings.get("auth_token")
+    jwt_secret = settings.get("jwt_secret")
+    auth_tokens_file = settings.get("auth_tokens_file")
+    require_user_identity = bool(settings.get("require_user_identity", False))
     transport_security = _build_transport_security(
         host,
         settings["allowed_hosts"],
         settings.get("allowed_origins"),
     )
 
-    if auth_token:
+    if jwt_secret or auth_tokens_file or auth_token:
         import anyio
         import uvicorn
 
@@ -4096,7 +4452,13 @@ def _run_http_server(settings: Dict[str, Any]) -> None:
                 transport_security=transport_security,
                 host=host,
             )
-        protected_app = _BearerAuthMiddleware(app, auth_token)
+        protected_app = _BearerAuthMiddleware(
+            app,
+            auth_token,
+            jwt_secret=jwt_secret,
+            tokens_file=auth_tokens_file,
+            require_user_identity=require_user_identity,
+        )
         uvicorn_cfg = uvicorn.Config(
             protected_app,
             host=host,
@@ -4129,18 +4491,103 @@ def _run_http_server(settings: Dict[str, Any]) -> None:
 
 
 def main(argv: Optional[List[str]] = None) -> None:
-    """Start the m365-mac-mcp server (stdio by default; opt-in streamable-http / sse)."""
+    """Start the m365-mac-mcp server (stdio by default; opt-in streamable-http / sse) or run security CLI utilities."""
+    global _TOOL_MANIFEST_VERIFIED
     settings = _resolve_transport_settings(argv)
+
+    # CLI utility modes (exit cleanly without starting MCP stdio/HTTP transport)
+    if settings.get("export_tool_manifest"):
+        manifest = mcp.get_locked_tool_manifest() or mcp.freeze_tool_manifest(
+            server_version=_SERVER_VERSION,
+            profile=_ACTIVE_PROFILE_LABEL,
+            mode=_ACTIVE_MODE,
+        )
+        written = write_tool_manifest(settings["export_tool_manifest"], manifest)
+        print(
+            json.dumps(
+                {
+                    "status": "exported",
+                    "manifest_path": str(written),
+                    "tool_count": manifest["tool_count"],
+                    "surface_sha256": manifest["surface_sha256"],
+                },
+                indent=2,
+            ),
+            file=sys.stderr,
+        )
+        return
+
+    if settings.get("mint_token"):
+        jwt_secret = settings.get("jwt_secret")
+        if not jwt_secret:
+            raise PermissionError(
+                "Set M365_MCP_JWT_SECRET (direct, 'file:/path/to/0600-secret', or 'keychain:<service>') before running --mint-token."
+            )
+        token = mint_hs256_jwt(
+            jwt_secret,
+            sub=str(settings.get("mint_sub") or ""),
+            ttl_seconds=int(settings.get("mint_ttl", 3600)),
+            scope=str(settings.get("mint_scope") or "write"),
+        )
+        print(
+            json.dumps(
+                {
+                    "status": "minted",
+                    "sub": settings.get("mint_sub"),
+                    "scope": settings.get("mint_scope"),
+                    "ttl_seconds": int(settings.get("mint_ttl", 3600)),
+                    "token": token,
+                },
+                indent=2,
+            ),
+            file=sys.stderr,
+        )
+        return
+
+    if settings.get("audit_security"):
+        tools_map = getattr(getattr(mcp, "_tool_manager", None), "_tools", None) or {}
+        poison_audit = audit_tool_surface(tools_map, instructions=getattr(mcp, "instructions", None))
+        manifest = mcp.get_locked_tool_manifest() or mcp.freeze_tool_manifest(
+            server_version=_SERVER_VERSION,
+            profile=_ACTIVE_PROFILE_LABEL,
+            mode=_ACTIVE_MODE,
+        )
+        report: Dict[str, Any] = {
+            "status": "clean" if poison_audit["clean"] else "failed",
+            "server_version": _SERVER_VERSION,
+            "profile": _ACTIVE_PROFILE_LABEL,
+            "mode": _ACTIVE_MODE,
+            "tool_count": manifest["tool_count"],
+            "surface_sha256": manifest["surface_sha256"],
+            "poisoning_audit": poison_audit,
+        }
+        if settings.get("tool_manifest_path"):
+            diff = verify_tool_manifest_file(settings["tool_manifest_path"], manifest)
+            report["manifest_verification"] = diff
+        print(json.dumps(report, indent=2), file=sys.stderr)
+        return
+
+    # Startup anti-rug-pull manifest verification (when M365_MCP_TOOL_MANIFEST or --verify-tool-manifest is set)
+    if settings.get("tool_manifest_path"):
+        manifest = mcp.get_locked_tool_manifest() or mcp.freeze_tool_manifest(
+            server_version=_SERVER_VERSION,
+            profile=_ACTIVE_PROFILE_LABEL,
+            mode=_ACTIVE_MODE,
+        )
+        verify_tool_manifest_file(settings["tool_manifest_path"], manifest)
+        _TOOL_MANIFEST_VERIFIED = True
+
     transport = settings["transport"]
     endpoint_note = (
         f" endpoint='http://{settings['host']}:{settings['port']}{settings['http_path']}'"
-        f" auth={'bearer' if settings['auth_token'] else 'none'}"
+        f" auth={settings.get('auth_mode', 'none')}"
         if transport != "stdio"
         else ""
     )
     logger.info(
-        f"Starting Microsoft 365 for Mac MCP (m365-mac-mcp, {transport}{endpoint_note}) — "
+        f"Starting Microsoft 365 for Mac MCP (m365-mac-mcp, {transport}{endpoint_note}): "
         f"profile='{_ACTIVE_PROFILE_LABEL}', mode='{_ACTIVE_MODE}', tools={len(_REGISTERED_TOOL_NAMES)}, "
+        f"surface_sha256='{mcp.get_tool_surface_sha256()[:16]}', manifest_verified={_TOOL_MANIFEST_VERIFIED}, "
         f"live_sync='{excel.get_live_sync_mode()}', formula_guard='{excel.get_formula_guard_mode()}', "
         f"background_mode='{get_background_mode()}'. "
         f"Valid M365_MCP_PROFILE: {', '.join(_AVAILABLE_PROFILES)}; "

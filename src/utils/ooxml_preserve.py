@@ -61,11 +61,22 @@ def _resolve_rel_target(rels_part: str, target: str) -> str:
     return posixpath.normpath(joined).lstrip("/")
 
 
+def parse_xml_safe(raw: bytes) -> etree._Element:
+    """Parse XML bytes rejecting DOCTYPE/ENTITY declarations (blocks XXE and attribute-entity expansion)."""
+    upper = raw.upper()
+    if b"<!DOCTYPE" in upper or b"<!ENTITY" in upper:
+        raise etree.XMLSyntaxError("Disallowed DOCTYPE/ENTITY declaration in OOXML.", 0, 1, 1)
+    return etree.fromstring(
+        raw,
+        parser=etree.XMLParser(resolve_entities=False, no_network=True, load_dtd=False),
+    )
+
+
 def _parse_content_types(raw: bytes) -> Tuple[Dict[str, str], Dict[str, str]]:
     overrides: Dict[str, str] = {}
     defaults: Dict[str, str] = {}
     try:
-        root = etree.fromstring(raw)
+        root = parse_xml_safe(raw)
     except etree.XMLSyntaxError:
         return overrides, defaults
     for child in root:
@@ -88,7 +99,7 @@ def _parse_content_types(raw: bytes) -> Tuple[Dict[str, str], Dict[str, str]]:
 def _parse_rels(raw: bytes) -> List[Tuple[str, str, str, str]]:
     out: List[Tuple[str, str, str, str]] = []
     try:
-        root = etree.fromstring(raw)
+        root = parse_xml_safe(raw)
     except etree.XMLSyntaxError:
         return out
     for child in root:
@@ -236,7 +247,7 @@ def reconcile_ooxml_package(
                     if ext in used_exts and ext not in cur_defaults
                 ]
                 if overrides_to_add or defaults_to_add:
-                    ct_root = etree.fromstring(cur_ct_raw)
+                    ct_root = parse_xml_safe(cur_ct_raw)
                     replace_pns = {pn for pn, _ in overrides_to_add}
                     for child in list(ct_root):
                         if isinstance(child.tag, str) and child.tag.rsplit("}", 1)[-1] == "Override" and child.get("PartName") in replace_pns:
@@ -275,7 +286,7 @@ def reconcile_ooxml_package(
                     cur_keys.add((rtype, resolved))
                     to_add.append((use_id, rtype, tgt, tmode))
                 if to_add:
-                    rel_root = etree.fromstring(cur_raw)
+                    rel_root = parse_xml_safe(cur_raw)
                     for use_id, rtype, tgt, tmode in to_add:
                         el = etree.SubElement(rel_root, f"{{{_REL_NS}}}Relationship")
                         el.set("Id", use_id)

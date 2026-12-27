@@ -7,6 +7,7 @@ import os
 import re
 import time
 import uuid
+import zipfile
 from pathlib import Path
 from typing import (
     Any,
@@ -43,16 +44,17 @@ from utils.validators import (
 )
 
 from controllers.excel.comments_ooxml import (
+    apply_xlsx_zip_patches,
+    collect_comments_and_vml_patches,
     extract_workbook_comments_from_zip,
-    finalize_saved_comments_and_vml,
     sync_openpyxl_fallback_comments,
 )
 from controllers.excel.extensions_ooxml import (
-    finalize_saved_extensions_in_zip,
+    collect_extensions_patches,
     rewrite_extensions_sheet_rename,
 )
 from controllers.excel.scenarios_ooxml import (
-    finalize_saved_scenarios_in_zip,
+    collect_scenarios_patches,
     load_workbook_scenario_safe,
 )
 
@@ -119,11 +121,23 @@ class ExcelIOMixin:
             if saved_ws_scenarios is not None:
                 for _ws, _orig_sc in saved_ws_scenarios.items():
                     _ws.scenarios = _orig_sc
-        finalize_saved_comments_and_vml(target_path, wb, persons=persons, threaded_by_sheet=threaded)
-        if isinstance(scenarios_map, dict):
-            finalize_saved_scenarios_in_zip(target_path, wb, scenarios_map)
-        if isinstance(extensions_map, dict):
-            finalize_saved_extensions_in_zip(target_path, wb, extensions_map)
+        # Combine comments/VML, scenarios, and worksheet extensions into one atomic ZIP rewrite pass
+        target = Path(target_path)
+        if target.is_file():
+            try:
+                with zipfile.ZipFile(target, "r") as zin:
+                    replacements: Dict[str, bytes] = {}
+                    additions: Dict[str, bytes] = {}
+                    collect_comments_and_vml_patches(
+                        zin, wb, persons, threaded, replacements, additions
+                    )
+                    if isinstance(scenarios_map, dict):
+                        collect_scenarios_patches(zin, wb, scenarios_map, replacements)
+                    if isinstance(extensions_map, dict):
+                        collect_extensions_patches(zin, wb, extensions_map, replacements)
+                    apply_xlsx_zip_patches(target, zin, replacements, additions)
+            except zipfile.BadZipFile:
+                pass
 
     async def create_workbook(
         self,

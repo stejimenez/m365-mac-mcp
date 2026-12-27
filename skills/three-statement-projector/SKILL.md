@@ -1,10 +1,10 @@
 ---
 name: three-statement-projector
-version: 2.3.1D
-description: "[v2.3.1D] Build dynamic IFRS/FASB multi-year 3-statement Excel projections with Base/Bull/Bear scenarios, Smart Magnitude & live Balance Check = 0."
+version: 3.6.5A
+description: "[v3.6.5A] Build dynamic IFRS/FASB multi-year 3-statement Excel projections with Base/Bull/Bear scenarios, Smart Magnitude & live Balance Check = 0."
 ---
 
-# 3-Statement Financial Projector (IFRS / FASB / SOX) (v2.3.1D)
+# 3-Statement Financial Projector (IFRS / FASB / SOX) (v3.6.5A)
 
 ## 1. Trigger & Scope
 - **Triggers:** *"Project FY26–FY30 with Base/Bull/Bear scenarios"*, *"Build a 5-year 3-statement forecast from these historicals."*
@@ -23,7 +23,7 @@ description: "[v2.3.1D] Build dynamic IFRS/FASB multi-year 3-statement Excel pro
 4. **Write Projections (1 `batch_write_ranges` Call/Sheet — Labels/Inputs + `fill_formula` across projected columns, ZERO mental math):** Across `Assumptions`, `Income Statement`, `Balance Sheet`, and `Cash Flow`:
    - **IS:** Dynamic Revenue, COGS, OpEx, EBIT, Taxes (`IAS 12`/`ASC 740`), Net Income.
    - **BS:** Working capital via DSO/DIO/DPO, PP&E roll-forward (`Prior + CapEx - D&A` per `IAS 16`/`ASC 360`), Retained Earnings (`Prior RE + 'Income Statement'!NI - Distributions`), **Cash linked to `'Cash Flow'!Ending Cash`**, and `Balance Check = Assets - L&E`.
-   - **CF:** Net Income link, `+D&A`, Working Capital deltas (`-ΔAR`, `-ΔInv`, `+ΔAP`), CapEx, Financing, Net Change in Cash, Ending Cash.
+   - **CF:** Net Income link, `+D&A`, Working Capital deltas (`-Chg AR`, `-Chg Inv`, `+Chg AP`), CapEx, Financing, Net Change in Cash, Ending Cash.
 5. **Format, Save & Close:** Call `batch_format_workbook(operations=[{"auto_color_financial_model": true, "auto_fit_columns": true, "freeze_panes": "auto"}])` (auto-detects multi-table headers/totals on ANY row/col & applies Smart Magnitude), then `save_workbook` (resolve any `sanity_warnings`) and `close_workbook(workbook_id=...)`.
 
 ## 4. Accounting (IFRS / FASB), SOX & Formula Guardrails

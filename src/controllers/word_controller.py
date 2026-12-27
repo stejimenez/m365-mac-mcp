@@ -42,13 +42,14 @@ from utils.config import (
 )
 from utils.handle_store import HandleLockMixin
 from utils.logger import setup_logger
-from utils.ooxml_preserve import reconcile_ooxml_package, snapshot_ooxml_package
+from utils.ooxml_preserve import parse_xml_safe, reconcile_ooxml_package, snapshot_ooxml_package
 from utils.validators import (
     assert_safe_write_path,
     atomic_save_via_temp,
     get_client_project_dir,
     is_within_trusted_project_dir,
     normalize_bcp47_language,
+    normalize_hex_color,
     resolve_file_path,
     sanitize_for_json,
 )
@@ -2217,7 +2218,7 @@ class WordController(HandleLockMixin):
                 if rel.reltype == RELATIONSHIP_TYPE.FOOTNOTES:
                     fn_part = rel.target_part
                     is_xml_part = hasattr(fn_part, "_element") and fn_part._element is not None
-                    fn_root = fn_part._element if is_xml_part else etree.fromstring(fn_part.blob)
+                    fn_root = fn_part._element if is_xml_part else parse_xml_safe(fn_part.blob)
                     for fn_node in fn_root.findall(qn("w:footnote")):
                         if fn_node.get(qn("w:id")) in ("-1", "0"):
                             continue
@@ -2565,7 +2566,7 @@ class WordController(HandleLockMixin):
                 root = fn_part._element
                 is_xml_part = True
             else:
-                root = etree.fromstring(fn_part.blob)
+                root = parse_xml_safe(fn_part.blob)
                 is_xml_part = False
         else:
             root = etree.Element(f"{{{w_ns}}}footnotes", nsmap={"w": w_ns, "r": r_ns})
@@ -3049,15 +3050,10 @@ class WordController(HandleLockMixin):
     @staticmethod
     def _normalize_hex_color(color: Any) -> Optional[str]:
         """Normalize a hex color ('#1F4E79' or '1f4e79') to 6-char uppercase RGB."""
-        if color is None:
-            return None
-        raw = str(color).strip().lstrip("#").upper()
-        if len(raw) == 3 and all(ch in "0123456789ABCDEF" for ch in raw):
-            return "".join(ch * 2 for ch in raw)
-        if len(raw) == 6 and all(ch in "0123456789ABCDEF" for ch in raw):
-            return raw
-        logger.warning(f"Invalid hex color: {color}")
-        return None
+        res = normalize_hex_color(color)
+        if color is not None and res is None:
+            logger.warning(f"Invalid hex color: {color}")
+        return res
 
     _TC_PR_ORDER = (
         "cnfStyle", "tcW", "gridSpan", "hMerge", "vMerge", "tcBorders",

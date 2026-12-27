@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import os
 import re
-import uuid
 import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
@@ -453,18 +451,15 @@ def _splice_extensions_into_sheet_xml(
     return sheet_bytes
 
 
-def finalize_saved_extensions_in_zip(
-    xlsx_path: Any,
+def collect_extensions_patches(
+    zin: zipfile.ZipFile,
     wb: Any,
     extensions_by_sheet: Optional[Dict[str, Dict[str, Any]]],
+    replacements: Dict[str, bytes],
 ) -> None:
-    """Atomically inject preserved worksheet <extLst> blocks into a saved .xlsx/.xlsm ZIP."""
+    """Collect preserved worksheet <extLst> patches into `replacements`."""
     if not extensions_by_sheet:
         return
-    p = Path(xlsx_path)
-    if not p.is_file():
-        return
-
     active_titles = {ws.title for ws in wb.worksheets}
     blocks_by_sheet: Dict[str, List[Tuple[str, bytes]]] = {}
     for title, entry in extensions_by_sheet.items():
@@ -490,34 +485,32 @@ def finalize_saved_extensions_in_zip(
     if not blocks_by_sheet:
         return
 
-    with zipfile.ZipFile(p, "r") as zin:
-        names = set(zin.namelist())
-        sheet_paths = _map_sheet_titles_to_zip_parts(zin)
-        patched_sheets: Dict[str, bytes] = {}
-        for title, blocks in blocks_by_sheet.items():
-            sheet_part = sheet_paths.get(title)
-            if not sheet_part or sheet_part not in names:
-                continue
-            patched_sheets[sheet_part] = _splice_extensions_into_sheet_xml(
-                zin.read(sheet_part), blocks
-            )
-        if not patched_sheets:
-            return
+    names = set(zin.namelist())
+    sheet_paths = _map_sheet_titles_to_zip_parts(zin)
+    for title, blocks in blocks_by_sheet.items():
+        sheet_part = sheet_paths.get(title)
+        if not sheet_part or sheet_part not in names:
+            continue
+        cur_sheet_bytes = replacements.get(sheet_part)
+        if cur_sheet_bytes is None:
+            cur_sheet_bytes = zin.read(sheet_part)
+        replacements[sheet_part] = _splice_extensions_into_sheet_xml(cur_sheet_bytes, blocks)
 
-        tmp_path = p.parent / f".{p.name}.ext.{uuid.uuid4().hex[:8]}.tmp"
-        try:
-            with zipfile.ZipFile(tmp_path, "w", zipfile.ZIP_DEFLATED) as zout:
-                for item in zin.infolist():
-                    fname = item.filename
-                    if fname in patched_sheets:
-                        zout.writestr(item, patched_sheets[fname])
-                    else:
-                        zout.writestr(item, zin.read(fname))
-            os.replace(str(tmp_path), str(p))
-        except BaseException:
-            if tmp_path.exists():
-                try:
-                    tmp_path.unlink()
-                except OSError:
-                    pass
-            raise
+
+def finalize_saved_extensions_in_zip(
+    xlsx_path: Any,
+    wb: Any,
+    extensions_by_sheet: Optional[Dict[str, Dict[str, Any]]],
+) -> None:
+    """Atomically inject preserved worksheet <extLst> blocks into a saved .xlsx/.xlsm ZIP."""
+    if not extensions_by_sheet:
+        return
+    p = Path(xlsx_path)
+    if not p.is_file():
+        return
+    from controllers.excel.comments_ooxml import apply_xlsx_zip_patches
+
+    with zipfile.ZipFile(p, "r") as zin:
+        replacements: Dict[str, bytes] = {}
+        collect_extensions_patches(zin, wb, extensions_by_sheet, replacements)
+        apply_xlsx_zip_patches(p, zin, replacements)

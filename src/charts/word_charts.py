@@ -1444,8 +1444,7 @@ class WordChartManager:
                 try:
                     _, stderr = await asyncio.wait_for(proc.communicate(), timeout=30.0)
                 except (asyncio.TimeoutError, asyncio.CancelledError):
-                    proc.kill()
-                    await proc.wait()
+                    await self.wc.applescript._terminate_and_reap(proc, wait_timeout=2.0)
                     raise
                 if proc.returncode != 0 or not out_p.exists():
                     raise RuntimeError(f"macOS sips PDF->PNG conversion failed: {stderr.decode('utf-8', 'ignore').strip()}")

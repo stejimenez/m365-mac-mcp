@@ -9,6 +9,23 @@ This project follows [Semantic Versioning (`MAJOR.MINOR.PATCH`)](https://semver.
 
 ---
 
+## [v3.6.5] - 2026-12-27
+
+### Added
+- **MCP Security Primitives & Hardened Auth (`src/utils/mcp_security.py`, `src/m365_mac_mcp_server.py`, `tests/test_mcp_security.py`):**
+  - Added tool-poisoning detection on registered descriptions, schemas, instructions, and dynamically loaded skills, plus canonical SHA-256 startup tool-surface pinning (`--export-tool-manifest`, `--verify-tool-manifest`, `M365_MCP_TOOL_MANIFEST`) and runtime anti-rug-pull drift checks.
+  - Added opt-in per-human short-lived HS256 JWT (`M365_MCP_JWT_SECRET`, `--mint-token`) and hashed revocable token-registry (`M365_MCP_AUTH_TOKENS_FILE`) HTTP authentication, `file:` / `keychain:` secret-reference resolution, `M365_MCP_ALLOWED_CLIENTS` allowlist, tamper-evident hash-chained 0600 audit logs, and shadow-server / plaintext-secret config auditing (`--audit-security`).
+
+### Fixed & Hardened
+- **macOS Case-Insensitive Write-Fence Protection (`src/utils/validators.py`, `src/utils/mcp_security.py`):** Fixed APFS case-insensitive path comparisons in `_is_path_inside()` and `audit_mcp_config_dict()` so mixed-case or lowercase paths can never bypass MCP project-folder, `M365_MCP_BLOCKED_DIRS`, system-folder, or `M365_MCP_RESTRICT_WRITE_TO_PROJECT_DIR` write fences.
+- **XXE & DTD Entity-Expansion Hardening (`src/utils/ooxml_preserve.py`, `src/utils/word_ooxml.py`, `src/controllers/word_controller.py`, `src/charts/ooxml_classic.py`):** Added `parse_xml_safe()` (rejecting `<!DOCTYPE`/`<!ENTITY` and disabling entity resolution, DTD loading, and network access) across all 9 `lxml` XML parse call sites.
+- **Session-Isolated Handle Eviction (`src/utils/handle_store.py`):** Prevented `_evict_clean_handle()` from evicting another active MCP session's open workbook, document, or presentation under multi-session HTTP/SSE transport.
+- **Word Chart `sips` Cleanup (`src/charts/word_charts.py`):** Routed `/usr/bin/sips` timeout and cancellation cleanup through `_terminate_and_reap()` to avoid `ProcessLookupError` and unbounded wait hangs.
+- **Single-Pass Excel Post-Save ZIP Rewrite (`src/controllers/excel/io_lifecycle.py`, `comments_ooxml.py`, `scenarios_ooxml.py`, `extensions_ooxml.py`):** Merged VML/threaded comments, Scenario Manager, and `x14` worksheet extension patching into one atomic ZIP rewrite pass after `wb.save()`.
+- **Antigravity Settings App Deduplication & Refactoring (`antigravity/shared/`, `antigravity/install.py`, `src/controllers/excel/formatter.py`, `src/integrations/applescript/excel_io.py`):** Extracted shared `settings_core_base.py` and `settings_server_base.py` bundled by `antigravity/install.py` (~1,100 duplicated lines removed), centralized `normalize_hex_color()` in `src/utils/validators.py`, and split oversized batch formatter and live Excel writer functions into focused job helpers.
+
+---
+
 ## [v3.6.4] - 2026-12-24
 
 ### Added
